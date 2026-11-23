@@ -17,6 +17,7 @@ enum MySqlColType {
     LongSigned,
     VarcharBinary,
     TextLike,
+    Decimal,
     Datetime,
     Timestamp,
     Time,
@@ -55,10 +56,12 @@ fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
         && has_binary_flag
     {
         MySqlColType::VarcharBinary
+    } else if type_info_debug.contains("DECIMAL") || type_info_debug.contains("NUMERIC") {
+        // sqlx 0.9 decodes DECIMAL only as rust_decimal (not String/bytes); reading it
+        // as text returned NULL for every DECIMAL column and SUM()/AVG() result.
+        MySqlColType::Decimal
     } else if type_info_debug.contains("VARSTRING")
         || type_info_debug.contains("VARCHAR")
-        || type_info_debug.contains("DECIMAL")
-        || type_info_debug.contains("NUMERIC")
         || type_info_debug.contains("ENUM")
         || type_info_debug.contains("SET")
         || has_longtext_blob
@@ -89,6 +92,40 @@ fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
         MySqlColType::Json
     } else {
         MySqlColType::Fallback
+    }
+}
+
+/// DECIMAL -> JSON number, like SQLite/PostgreSQL REAL: integral values within i64
+/// stay integers, others become f64. A value f64 cannot represent finitely falls
+/// back to its exact string.
+pub(crate) fn decimal_to_json(d: rust_decimal::Decimal) -> Value {
+    use rust_decimal::prelude::ToPrimitive;
+    let n = d.normalize();
+    if n.scale() == 0 {
+        if let Some(i) = n.to_i64() {
+            return Value::Number(i.into());
+        }
+    }
+    n.to_f64()
+        .and_then(serde_json::Number::from_f64)
+        .map(Value::Number)
+        .unwrap_or_else(|| Value::String(d.to_string()))
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::decimal_to_json;
+    use rust_decimal::Decimal;
+    use serde_json::json;
+    use std::str::FromStr;
+
+    #[test]
+    fn decimal_becomes_number() {
+        assert_eq!(decimal_to_json(Decimal::from_str("1234.5678").unwrap()), json!(1234.5678));
+        assert_eq!(decimal_to_json(Decimal::from_str("98.7900").unwrap()), json!(98.79));
+        assert_eq!(decimal_to_json(Decimal::from_str("1.0000").unwrap()), json!(1));
+        assert_eq!(decimal_to_json(Decimal::from_str("0").unwrap()), json!(0));
+        assert_eq!(decimal_to_json(Decimal::from_str("-3.5").unwrap()), json!(-3.5));
     }
 }
 
@@ -144,6 +181,14 @@ pub fn mysqlrows_to_json(rows: Vec<MySqlRow>) -> Vec<Value> {
                             "VARSTRING with BINARY flag - Failed to get {} as Option<Vec<u8>>: {:?}",
                             name, e
                         );
+                        Value::Null
+                    }
+                },
+                MySqlColType::Decimal => match row.try_get::<Option<rust_decimal::Decimal>, _>(idx) {
+                    Ok(Some(d)) => decimal_to_json(d),
+                    Ok(None) => Value::Null,
+                    Err(e) => {
+                        eprintln!("Failed to get {} as Option<Decimal>: {:?}", name, e);
                         Value::Null
                     }
                 },

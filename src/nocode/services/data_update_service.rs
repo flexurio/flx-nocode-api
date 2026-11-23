@@ -513,9 +513,13 @@ pub async fn process_update_request(
                                 } else {
                                     row_values.push(InsertValue::Param(DbParam::Null));
                                 }
-                            } else if matches!(raw_val, Some(Value::Null))
-                                && col_def_opt.map(|c| c.nullable).unwrap_or(false)
+                            } else if col_def_opt.map(|c| c.nullable).unwrap_or(false)
+                                && (matches!(raw_val, None | Some(Value::Null))
+                                    || (str_val.is_empty() && is_temporal_type(&type_lower)))
                             {
+                                // Absent key / null -> NULL (was '' for absent keys), and '' on a
+                                // nullable date/time column -> NULL: MySQL strict mode rejects ''
+                                // for DATE/DATETIME/TIMESTAMP/TIME (error 1292).
                                 row_values.push(InsertValue::Param(DbParam::Null));
                             } else {
                                 row_values.push(InsertValue::Param(DbParam::Str(value_for_db)));
@@ -797,5 +801,25 @@ pub async fn process_update_request(
             HttpResponse::Conflict().json(web_err(e))
         }
         Err(e) => server_error(e),
+    }
+}
+
+/// DATE / DATETIME / TIMESTAMP / TIME column types (lower-cased `type_data`).
+fn is_temporal_type(type_lower: &str) -> bool {
+    type_lower.starts_with("date") || type_lower.starts_with("time") || type_lower.contains("timestamp")
+}
+
+#[cfg(test)]
+mod temporal_type_tests {
+    use super::is_temporal_type;
+
+    #[test]
+    fn detects_date_time_columns() {
+        for t in ["date", "datetime", "datetime(6)", "timestamp", "time"] {
+            assert!(is_temporal_type(t), "{t}");
+        }
+        for t in ["varchar(20)", "int", "text", "decimal(15,4)"] {
+            assert!(!is_temporal_type(t), "{t}");
+        }
     }
 }
