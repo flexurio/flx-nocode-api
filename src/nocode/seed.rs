@@ -98,6 +98,9 @@ pub fn is_admin_role(claims: &Claims) -> bool {
             || role_name.eq_ignore_ascii_case("administrator")
             || r_trimmed == "127"
             || r_trimmed == "*/127"
+            // `rl` entries are `name/bitmask` since roles carry names (FR-07); the
+            // admin bitmask keeps its meaning whatever the role name is.
+            || (r_trimmed.contains('/') && r_trimmed.rsplit('/').next().map(str::trim) == Some("127"))
     })
 }
 

@@ -348,7 +348,12 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         })
 }
 
-/// Comma-separated `flx_roles.role` entries of a user, as embedded in the JWT.
+/// Comma-separated `<flx_roles.endpoint>/<flx_roles.role>` entries of a user, as
+/// embedded in the JWT `rl` claim (e.g. `"plant_qa_manager/1,flx_roles/127"`).
+/// Every name-based check (`transitions[].roles`, `{user.roles}`, `{user.has_role:x}`,
+/// `$user.role`, `ADMIN_ROLES`, `audit_trail.readers`) reads the part before `/`;
+/// bitmask checks read the part after it. Rows without an endpoint keep the bare
+/// bitmask (legacy shape).
 pub async fn roles_for_user(state: &AppState, id_user_str: &str) -> String {
     let id_roles_filter = if let Ok(n) = id_user_str.parse::<i64>() {
         QV::I64(n)
@@ -356,18 +361,17 @@ pub async fn roles_for_user(state: &AppState, id_user_str: &str) -> String {
         QV::Str(id_user_str.to_string())
     };
     let q_roles = QQ::from("flx_roles")
-        .select(["role"])
+        .select(["endpoint", "role"])
         .r#where(QF::Eq("id_users".into(), id_roles_filter));
     let roles_rows = state.store.query(&q_roles).await.unwrap_or_default();
 
     let mut result = String::with_capacity(roles_rows.len() * 20);
     let mut first = true;
     for v in roles_rows {
-        if let Some(rl) = v.as_object().and_then(|o| o.get("role")) {
-            let piece = match rl {
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::String(s) => s.clone(),
-                _ => continue,
+        if let Some(obj) = v.as_object() {
+            let piece = match role_entry(obj.get("endpoint"), obj.get("role")) {
+                Some(p) => p,
+                None => continue,
             };
             if !first {
                 result.push(',');
@@ -377,6 +381,47 @@ pub async fn roles_for_user(state: &AppState, id_user_str: &str) -> String {
         }
     }
     result
+}
+
+/// One `rl` entry from a `flx_roles` row: `name/bitmask`, `name`, or the bare bitmask.
+/// Commas and slashes in the name are dropped because they delimit `rl`.
+pub(crate) fn role_entry(endpoint: Option<&serde_json::Value>, role: Option<&serde_json::Value>) -> Option<String> {
+    let mask = match role {
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    };
+    let name = endpoint
+        .and_then(|e| e.as_str())
+        .map(|s| s.trim().replace([',', '/'], ""))
+        .filter(|s| !s.is_empty());
+    match (name, mask) {
+        (Some(n), Some(m)) => Some(format!("{}/{}", n, m)),
+        (Some(n), None) => Some(n),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod role_entry_tests {
+    use super::role_entry;
+    use serde_json::json;
+
+    #[test]
+    fn name_and_bitmask() {
+        assert_eq!(role_entry(Some(&json!("plant_qa_manager")), Some(&json!(1))).as_deref(), Some("plant_qa_manager/1"));
+        assert_eq!(role_entry(Some(&json!("flx_roles")), Some(&json!("127"))).as_deref(), Some("flx_roles/127"));
+    }
+
+    #[test]
+    fn legacy_and_sanitised() {
+        assert_eq!(role_entry(None, Some(&json!(127))).as_deref(), Some("127"));
+        assert_eq!(role_entry(Some(&json!("")), Some(&json!(1))).as_deref(), Some("1"));
+        assert_eq!(role_entry(Some(&json!("a,b/c")), Some(&json!(1))).as_deref(), Some("abc/1"));
+        assert_eq!(role_entry(Some(&json!("qa")), None).as_deref(), Some("qa"));
+        assert_eq!(role_entry(None, None), None);
+    }
 }
 
 /// `POST /token/refresh` — `Authorization: Bearer <refresh token>`.

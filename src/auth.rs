@@ -573,6 +573,48 @@ fn validate_converter_token(auth_header: &str, exp_field: &str) -> Result<(), Bo
     Err(Box::new(HttpResponse::Unauthorized().json("Token verification not configured")))
 }
 
+/// Value of the `cs` claim from the first row of `CUSTOM_JWT_QUERY`. Rows come back
+/// as JSON objects keyed by column: a single column is used as is; with several
+/// columns a `cs` column wins, otherwise the first one. Numbers keep their digits
+/// (leading zeros only survive when the column is text). NULL gives "".
+pub(crate) fn custom_claim_value(row: &Value) -> String {
+    fn scalar(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        }
+    }
+    match row {
+        Value::Object(map) => map
+            .get("cs")
+            .or_else(|| map.values().next())
+            .map(scalar)
+            .unwrap_or_default(),
+        Value::Array(items) => items.first().map(scalar).unwrap_or_default(),
+        other => scalar(other),
+    }
+}
+
+#[cfg(test)]
+mod custom_claim_tests {
+    use super::custom_claim_value;
+    use serde_json::json;
+
+    #[test]
+    fn reads_row_object() {
+        assert_eq!(custom_claim_value(&json!({"nip": "QA-02"})), "QA-02");
+        assert_eq!(custom_claim_value(&json!({"nip": "0012"})), "0012");
+        assert_eq!(custom_claim_value(&json!({"nip": 12345})), "12345");
+        assert_eq!(custom_claim_value(&json!({"name": "x", "cs": "QA-02"})), "QA-02");
+        assert_eq!(custom_claim_value(&json!({"nip": null})), "");
+        assert_eq!(custom_claim_value(&json!("QA-02")), "QA-02");
+        assert_eq!(custom_claim_value(&json!(["QA-02"])), "QA-02");
+    }
+}
+
 // Handler untuk login dan generate token
 pub async fn create_token(
     id_user: String,
@@ -590,7 +632,9 @@ pub async fn create_token(
     let query = env::var("CUSTOM_JWT_QUERY").or_else(|_| env::var("CUSTOME_JWT_QUERY"));
     let mut addjwt = String::new();
     if let Ok(mut sql_query) = query {
-        sql_query = sql_query.to_lowercase();
+        // Keep the query as written: lowercasing broke case-sensitive identifiers
+        // (MySQL table names on Linux) and string literals.
+        sql_query = sql_query.trim().to_string();
 
         if !sql_query.is_empty() {
             // Replace the placeholder with `?` so query_with_params can bind it safely.
@@ -601,10 +645,7 @@ pub async fn create_token(
             // Optimize: Add timeout to prevent hanging on slow queries
             let query_future = state.db.query_with_params(&sql_query, vec![DbParam::Str(id_user.clone())]);
             addjwt = match tokio::time::timeout(std::time::Duration::from_millis(500), query_future).await {
-                Ok(Ok(results)) => results
-                    .first()
-                    .and_then(|value| value.as_str().map(|s| s.to_string()))
-                    .unwrap_or_default(),
+                Ok(Ok(results)) => results.first().map(custom_claim_value).unwrap_or_default(),
                 Ok(Err(e)) => {
                     eprintln!("Error executing custom JWT query: {}", e);
                     String::new()

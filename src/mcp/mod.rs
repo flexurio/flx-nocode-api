@@ -182,9 +182,11 @@ impl McpConfig {
     pub fn is_admin(&self, claims: Option<&crate::auth::Claims>) -> bool {
         claims.is_some_and(|c| {
             c.get_roles().iter().any(|r| {
+                let entry = r.trim();
+                let base = entry.split('/').next().unwrap_or(entry).trim();
                 self.admin_roles
                     .iter()
-                    .any(|a| a.eq_ignore_ascii_case(r.trim()))
+                    .any(|a| a.eq_ignore_ascii_case(entry) || a.eq_ignore_ascii_case(base))
             })
         })
     }
