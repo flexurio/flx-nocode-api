@@ -73,6 +73,10 @@ fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
         MySqlColType::Timestamp
     } else if type_info_debug.contains("TIME") {
         MySqlColType::Time
+    } else if type_info_debug.contains("FLOAT") || type_info_debug.contains("DOUBLE") {
+        // Before the BINARY branch: computed numeric columns (e.g. a view's CAST(... AS DOUBLE)
+        // or AVG()*2) carry the BINARY flag and were decoded as BLOB, failing and returning null.
+        MySqlColType::FloatDouble
     } else if type_info_debug.contains("VARBINARY")
         || (type_info_debug.contains("BINARY")
             && !type_info_debug.contains("VARSTRING")
@@ -84,8 +88,6 @@ fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
         MySqlColType::Binary
     } else if type_info_debug.contains("BLOB") {
         MySqlColType::Blob
-    } else if type_info_debug.contains("FLOAT") || type_info_debug.contains("DOUBLE") {
-        MySqlColType::FloatDouble
     } else if type_info_debug.contains("TINY") || type_info_debug.contains("BIT") {
         MySqlColType::TinyOrBit
     } else if type_info_debug.contains("JSON") {
@@ -211,7 +213,10 @@ pub fn mysqlrows_to_json(rows: Vec<MySqlRow>) -> Vec<Value> {
                 },
                 MySqlColType::Datetime => {
                     match row.try_get::<Option<chrono::NaiveDateTime>, _>(idx) {
-                        Ok(Some(dt)) => Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                        // Same text as SQLite returns for a DATETIME column. The old
+                        // "%Y-%m-%dT%H:%M:%SZ" claimed UTC for a zone-less value and differed by
+                        // backend, so clients comparing or re-sending values broke on MySQL only.
+                        Ok(Some(dt)) => Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string()),
                         Ok(None) => Value::Null,
                         Err(e) => {
                             eprintln!(

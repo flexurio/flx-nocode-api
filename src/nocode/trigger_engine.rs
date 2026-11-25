@@ -1757,6 +1757,15 @@ fn execute_action<'a>(
                                 }
                             }
 
+                            // An empty value (e.g. `{record.x}` where x is NULL) into a column whose current
+                            // value is a number or NULL binds NULL: '' into DOUBLE/INT/DATETIME fails on MySQL
+                            // strict mode (1265 / 1292) and is meaningless there anyway.
+                            if trimmed.is_empty()
+                                && existing_row.get(col).is_none_or(|v| v.is_null() || v.is_number())
+                            {
+                                update_params.push(DbParam::Null);
+                                continue;
+                            }
                             // Otherwise, treat as dynamic string / boolean / null / scalar
                             update_params.push(coerce_dbparam(trimmed));
                         }

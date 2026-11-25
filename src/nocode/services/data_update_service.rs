@@ -207,6 +207,7 @@ pub async fn process_update_request(
                 Value::String(s) => s.trim().to_string(),
                 v => v.to_string().trim().to_string(),
             };
+            let str_value = crate::nocode::pk_utils::mysql_temporal_text(&str_value, &col.type_data, matches!(state.db_type, crate::model::DbType::Mysql));
 
             if str_value.is_empty() {
                 continue;
@@ -463,6 +464,7 @@ pub async fn process_update_request(
                                 Some(Value::String(s)) => s.trim().to_string(),
                                 Some(v) => v.to_string().trim().to_string(),
                             };
+                            let str_val = crate::nocode::pk_utils::mysql_temporal_text(&str_val, col_def_opt.map(|c| c.type_data.as_str()).unwrap_or(""), matches!(state.db_type, crate::model::DbType::Mysql));
 
                             if !str_val.is_empty() {
                                 for fk in &detail_schema.foreign_keys {
@@ -560,6 +562,7 @@ pub async fn process_update_request(
                                 Value::String(s) => s.trim().to_string(),
                                 v => v.to_string().trim().to_string(),
                             };
+                            let str_val = crate::nocode::pk_utils::mysql_temporal_text(&str_val, &col_def.type_data, matches!(state.db_type, crate::model::DbType::Mysql));
 
                             if !str_val.is_empty() {
                                 for fk in &detail_schema.foreign_keys {
