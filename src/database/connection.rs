@@ -154,6 +154,16 @@ pub async fn initialize_database(cpu: usize) -> anyhow::Result<DbInitialization>
                             }
                             let sql = format!("SET SESSION innodb_lock_wait_timeout = {}", (stmt_ms / 1000).max(1));
                             let _ = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut *conn).await;
+                            // Optional MYSQL_SESSION_TIME_ZONE (e.g. "+00:00"): the engine stamps {now},
+                            // created_at and signatures in UTC, and SQLite's CURRENT_TIMESTAMP is UTC;
+                            // without this, MySQL CURRENT_TIMESTAMP/CURRENT_DATE in views and schedules
+                            // follow the server zone and day counts drift by the zone offset.
+                            if let Ok(tz) = std::env::var("MYSQL_SESSION_TIME_ZONE") {
+                                let tz = tz.trim();
+                                if !tz.is_empty() && tz.chars().all(|c| c.is_ascii_alphanumeric() || "+-:/_".contains(c)) {
+                                    sqlx::query("SET SESSION time_zone = ?").bind(tz.to_string()).execute(&mut *conn).await?;
+                                }
+                            }
                             Ok(())
                         })
                     });

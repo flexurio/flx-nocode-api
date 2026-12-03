@@ -659,7 +659,7 @@ pub fn check_transition_guards_detailed(
                 Some(trans) => {
                     if !trans.roles.is_empty() {
                         let role = caller.role.unwrap_or("");
-                        let is_role_ok = trans.roles.iter().any(|r| r.eq_ignore_ascii_case(role) || r == "*");
+                        let is_role_ok = transition_role_allowed(&trans.roles, role);
                         if !is_role_ok {
                             // FORBIDDEN_PREFIX -> HTTP 403. (A message starting with
                             // "Unauthorized" is classified as 401 by ApiError, which
@@ -1507,6 +1507,47 @@ pub async fn perform_update(
                  Err(format!("Error NCO-PUT (mongo): {}", e))
             }
         }
+    }
+}
+
+/// True when `rl` (comma-separated, each entry optionally `name/bitmask`) holds one of
+/// `allowed` by name (case-insensitive), or `allowed` contains `*`. The whole `rl`
+/// string is also accepted for single-role callers configured with the suffix.
+pub(crate) fn transition_role_allowed(allowed: &[String], rl: &str) -> bool {
+    if allowed.iter().any(|r| r == "*") {
+        return true;
+    }
+    rl.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|entry| {
+        let base = entry.split('/').next().unwrap_or(entry).trim();
+        allowed
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(entry) || r.eq_ignore_ascii_case(base))
+    })
+}
+
+#[cfg(test)]
+mod transition_role_tests {
+    use super::transition_role_allowed;
+
+    fn v(x: &[&str]) -> Vec<String> {
+        x.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn matches_name_in_multi_role_claim() {
+        let allowed = v(&["plant_qa_manager"]);
+        assert!(transition_role_allowed(&allowed, "plant_qa_officer/1,plant_qa_manager/1"));
+        assert!(transition_role_allowed(&allowed, "PLANT_QA_MANAGER/1"));
+        assert!(transition_role_allowed(&allowed, "plant_qa_manager"));
+        assert!(!transition_role_allowed(&allowed, "plant_qa_officer/1"));
+        assert!(!transition_role_allowed(&allowed, "1"));
+        assert!(!transition_role_allowed(&allowed, ""));
+    }
+
+    #[test]
+    fn wildcard_and_system() {
+        assert!(transition_role_allowed(&v(&["*"]), ""));
+        assert!(transition_role_allowed(&v(&["system"]), "system"));
     }
 }
 

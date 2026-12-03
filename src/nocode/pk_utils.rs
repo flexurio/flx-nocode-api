@@ -362,3 +362,59 @@ mod tests {
         assert_eq!(json_value_from_str_and_type("abc", "varchar"), serde_json::json!("abc"));
     }
 }
+
+/// MySQL DATE/DATETIME/TIMESTAMP reject RFC 3339 text such as `2026-11-17T07:00:00Z` (error 1292),
+/// which is exactly what the engine itself returns for those columns on read. A client that reads a
+/// record and sends a value back must not fail, so on MySQL temporal columns the RFC 3339 form
+/// (`T` separator, optional fraction, `Z`/`+00:00`) is rewritten to `YYYY-MM-DD HH:MM:SS`
+/// (`YYYY-MM-DD` for DATE). Anything else is returned unchanged.
+pub fn mysql_temporal_text(s: &str, type_data: &str, is_mysql: bool) -> String {
+    let td = type_data.trim().to_ascii_lowercase();
+    let temporal = td.starts_with("date") || td.starts_with("time") || td.contains("timestamp");
+    if !is_mysql || !temporal {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let digits = |r: std::ops::Range<usize>| r.clone().all(|i| b.get(i).is_some_and(|c| c.is_ascii_digit()));
+    if b.len() < 16 || !(digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10)
+        && (b[10] == b'T' || b[10] == b't') && digits(11..13) && b[13] == b':' && digits(14..16)) {
+        return s.to_string();
+    }
+    let mut rest = &s[16..];
+    let mut secs = "00";
+    if rest.len() >= 3 && rest.as_bytes()[0] == b':' && rest[1..3].bytes().all(|c| c.is_ascii_digit()) {
+        secs = &rest[1..3];
+        rest = &rest[3..];
+    }
+    if let Some(r) = rest.strip_prefix('.') {
+        rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    if !(rest.is_empty() || rest == "Z" || rest == "z" || rest == "+00:00" || rest == "+0000" || rest == "-00:00") {
+        return s.to_string(); // other offsets: leave as is rather than silently shifting the time
+    }
+    if td.starts_with("date") && !td.starts_with("datetime") {
+        return s[0..10].to_string();
+    }
+    format!("{} {}:{}", &s[0..10], &s[11..16], secs)
+}
+
+#[cfg(test)]
+mod mysql_temporal_text_tests {
+    use super::mysql_temporal_text as f;
+    #[test]
+    fn rewrites_rfc3339_for_mysql_temporal_columns() {
+        assert_eq!(f("2026-11-17T07:00:00Z", "datetime", true), "2026-11-17 07:00:00");
+        assert_eq!(f("2026-11-17T07:00:00.123Z", "DATETIME", true), "2026-11-17 07:00:00");
+        assert_eq!(f("2026-11-17T07:00", "datetime", true), "2026-11-17 07:00:00");
+        assert_eq!(f("2026-11-17T07:00:00+00:00", "timestamp", true), "2026-11-17 07:00:00");
+        assert_eq!(f("2026-11-17T00:00:00Z", "date", true), "2026-11-17");
+    }
+    #[test]
+    fn leaves_everything_else() {
+        assert_eq!(f("2026-11-17 07:00:00", "datetime", true), "2026-11-17 07:00:00");
+        assert_eq!(f("2026-11-17T07:00:00Z", "varchar(30)", true), "2026-11-17T07:00:00Z");
+        assert_eq!(f("2026-11-17T07:00:00Z", "datetime", false), "2026-11-17T07:00:00Z");
+        assert_eq!(f("2026-11-17T07:00:00+07:00", "datetime", true), "2026-11-17T07:00:00+07:00");
+        assert_eq!(f("", "datetime", true), "");
+    }
+}

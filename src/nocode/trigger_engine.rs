@@ -1080,6 +1080,12 @@ fn resolve_template_dbparam(
 /// Prevents PostgreSQL "operator does not exist: integer = character varying" type mismatches.
 pub fn coerce_dbparam(s: &str) -> DbParam {
     let trimmed = s.trim();
+    // Datetimes read back from MySQL/MSSQL rows are serialized as `YYYY-MM-DDTHH:MM:SSZ`;
+    // copying one through `{parent.x}` into a DATETIME column failed on MySQL strict mode
+    // (error 1292). Bind the engine's own UTC form as `YYYY-MM-DD HH:MM:SS`.
+    if let Some(sql_dt) = rfc3339_utc_to_sql(trimmed) {
+        return DbParam::Str(sql_dt);
+    }
     if is_date_format(trimmed) {
         return DbParam::Str(trimmed.to_string());
     }
@@ -1095,6 +1101,43 @@ pub fn coerce_dbparam(s: &str) -> DbParam {
         DbParam::Null
     } else {
         DbParam::Str(s.to_string())
+    }
+}
+
+/// `2026-12-15T00:00:00Z` / `2026-12-15T00:00:00.123Z` -> `2026-12-15 00:00:00`; anything
+/// else (including offsets other than `Z`, which would need conversion) -> None.
+pub fn rfc3339_utc_to_sql(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[b.len() - 1] != b'Z' || b[10] != b'T' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    let base_ok = digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10)
+        && digits(11..13) && b[13] == b':' && digits(14..16) && b[16] == b':' && digits(17..19);
+    let frac_ok = b.len() == 20 || (b[19] == b'.' && b.len() > 21 && digits(20..b.len() - 1));
+    if !(base_ok && frac_ok) {
+        return None;
+    }
+    Some(format!("{} {}", &s[0..10], &s[11..19]))
+}
+
+#[cfg(test)]
+mod rfc3339_tests {
+    use super::{coerce_dbparam, rfc3339_utc_to_sql};
+    use crate::database::state::DbParam;
+
+    #[test]
+    fn engine_utc_datetime_becomes_sql_datetime() {
+        assert_eq!(rfc3339_utc_to_sql("2026-12-15T00:00:00Z").as_deref(), Some("2026-12-15 00:00:00"));
+        assert_eq!(rfc3339_utc_to_sql("2026-12-15T08:30:05.123Z").as_deref(), Some("2026-12-15 08:30:05"));
+        assert!(matches!(coerce_dbparam("2026-12-15T00:00:00Z"), DbParam::Str(ref v) if v == "2026-12-15 00:00:00"));
+    }
+
+    #[test]
+    fn other_text_untouched() {
+        for s in ["2026-12-15", "2026-12-15 00:00:00", "2026-12-15T00:00:00+07:00", "Z-123", "abcdefghijTklmnopqrsZ"] {
+            assert_eq!(rfc3339_utc_to_sql(s), None, "{s}");
+        }
     }
 }
 
@@ -1668,7 +1711,7 @@ fn execute_action<'a>(
                             let trimmed = resolved_str.trim();
 
                             if is_date_format(trimmed) {
-                                update_params.push(DbParam::Str(trimmed.to_string()));
+                                update_params.push(DbParam::Str(rfc3339_utc_to_sql(trimmed).unwrap_or_else(|| trimmed.to_string())));
                                 continue;
                             }
 
@@ -1714,6 +1757,15 @@ fn execute_action<'a>(
                                 }
                             }
 
+                            // An empty value (e.g. `{record.x}` where x is NULL) into a column whose current
+                            // value is a number or NULL binds NULL: '' into DOUBLE/INT/DATETIME fails on MySQL
+                            // strict mode (1265 / 1292) and is meaningless there anyway.
+                            if trimmed.is_empty()
+                                && existing_row.get(col).is_none_or(|v| v.is_null() || v.is_number())
+                            {
+                                update_params.push(DbParam::Null);
+                                continue;
+                            }
                             // Otherwise, treat as dynamic string / boolean / null / scalar
                             update_params.push(coerce_dbparam(trimmed));
                         }

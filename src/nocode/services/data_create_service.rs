@@ -352,6 +352,7 @@ pub async fn process_insert_request(
             Some(Value::String(s)) => s.trim().to_string(),
             Some(v) => v.to_string().trim().to_string(),
         };
+        let str_value = crate::nocode::pk_utils::mysql_temporal_text(&str_value, &col.type_data, matches!(state.db_type, crate::model::DbType::Mysql));
 
         // Boolean columns: JSON true/false (or "yes"/"1"/...) bind as a real boolean / 0|1.
         if let Some(kind) = is_bool {
@@ -613,6 +614,7 @@ pub async fn process_insert_request(
                             Some(Value::String(s)) => s.trim().to_string(),
                             Some(v) => v.to_string().trim().to_string(),
                         };
+                        let str_val = crate::nocode::pk_utils::mysql_temporal_text(&str_val, col_def_opt.map(|c| c.type_data.as_str()).unwrap_or(""), matches!(state.db_type, crate::model::DbType::Mysql));
 
                         // FK Check for detail item
                         if !str_val.is_empty() {
@@ -688,6 +690,15 @@ pub async fn process_insert_request(
                                 );
                                 row_values.push(InsertValue::Param(DbParam::Null));
                             }
+                        } else if col_def_opt.map(|c| c.nullable).unwrap_or(false)
+                            && (matches!(raw_val, None | Some(Value::Null))
+                                || (str_val.is_empty() && is_temporal_type(&type_lower)))
+                        {
+                            // Same rule as the PATCH path (FR-15): an absent/null key on a nullable
+                            // column, or '' on a nullable date/time column, binds NULL. MySQL strict
+                            // mode rejects '' for DATE/DATETIME/TIMESTAMP/TIME (error 1292).
+                            item_resp_map.insert(col_name.clone(), Value::Null);
+                            row_values.push(InsertValue::Param(DbParam::Null));
                         } else {
                             item_resp_map.insert(
                                 col_name.clone(),
@@ -736,23 +747,41 @@ pub async fn process_insert_request(
         request_id: request_id.as_deref(),
     };
 
-    match data_create_repo::perform_insert(
-        state,
-        table_schema,
-        &body,
-        &insert_columns,
-        &filtered_columns,
-        insert_fields,
-        doc_map,
-        fk_checks,
-        function_id_split,
-        prepared_details,
-        route,
-        auth_token,
-        claims_opt.as_ref(),
-        audit_ctx,
-    )
-    .await
+    // A `columns[].function` id is MAX(id)+1 read inside the transaction; on MySQL (REPEATABLE READ,
+    // non-locking read) two concurrent creates can compute the same number and the loser fails on the
+    // primary key. Retry with a fresh transaction (re-reading MAX) instead of answering 409.
+    let generated_id = !function_id_split.is_empty();
+    let mut attempt = 0u32;
+    let insert_result = loop {
+        attempt += 1;
+        let r = data_create_repo::perform_insert(
+            state,
+            table_schema,
+            &body,
+            &insert_columns,
+            &filtered_columns,
+            insert_fields.clone(),
+            doc_map.clone(),
+            fk_checks.clone(),
+            function_id_split.clone(),
+            prepared_details.clone(),
+            route,
+            auth_token.clone(),
+            claims_opt.as_ref(),
+            audit_ctx.clone(),
+        )
+        .await;
+        match &r {
+            Err(e) if attempt < 8
+                && ((generated_id && is_generated_id_collision(e, &table_schema.table)) || is_retryable_tx_failure(e)) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5 * attempt as u64)).await;
+                continue;
+            }
+            _ => break r,
+        }
+    };
+    match insert_result
     {
         Ok((msg, _count, inserted_data)) => {
             // Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
@@ -877,4 +906,27 @@ mod initial_state_tests {
         let mut r = rec(Some(json!("draft")));
         assert!(enforce_initial_state(&s, &mut r).is_err());
     }
+}
+
+/// DATE / DATETIME / TIMESTAMP / TIME column types (lower-cased `type_data`).
+fn is_temporal_type(type_lower: &str) -> bool {
+    type_lower.starts_with("date") || type_lower.starts_with("time") || type_lower.contains("timestamp")
+}
+
+/// Duplicate-key failure on the header table's primary key (the generated id), on any SQL dialect.
+fn is_generated_id_collision(e: &str, table: &str) -> bool {
+    let m = e.to_ascii_lowercase();
+    let dup = m.contains("1062") || m.contains("duplicate entry") || m.contains("unique constraint")
+        || m.contains("23505") || m.contains("2627");
+    let pk = m.contains(&format!("'{}.primary'", table.to_ascii_lowercase())) || m.contains("for key 'primary'")
+        || m.contains(&format!("{}.id", table.to_ascii_lowercase())) || m.contains("_pkey");
+    dup && pk
+}
+
+/// Whole-transaction failures that are safe to retry: an InnoDB deadlock (the server already rolled the
+/// transaction back) or a `{seq:}` scope whose first-use row could not be created because a concurrent
+/// creator won the race inside a transaction that was then rolled back.
+fn is_retryable_tx_failure(e: &str) -> bool {
+    let m = e.to_ascii_lowercase();
+    m.contains("1213") || m.contains("deadlock") || m.contains("could not be initialised")
 }

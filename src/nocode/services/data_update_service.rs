@@ -207,6 +207,7 @@ pub async fn process_update_request(
                 Value::String(s) => s.trim().to_string(),
                 v => v.to_string().trim().to_string(),
             };
+            let str_value = crate::nocode::pk_utils::mysql_temporal_text(&str_value, &col.type_data, matches!(state.db_type, crate::model::DbType::Mysql));
 
             if str_value.is_empty() {
                 continue;
@@ -463,6 +464,7 @@ pub async fn process_update_request(
                                 Some(Value::String(s)) => s.trim().to_string(),
                                 Some(v) => v.to_string().trim().to_string(),
                             };
+                            let str_val = crate::nocode::pk_utils::mysql_temporal_text(&str_val, col_def_opt.map(|c| c.type_data.as_str()).unwrap_or(""), matches!(state.db_type, crate::model::DbType::Mysql));
 
                             if !str_val.is_empty() {
                                 for fk in &detail_schema.foreign_keys {
@@ -513,9 +515,13 @@ pub async fn process_update_request(
                                 } else {
                                     row_values.push(InsertValue::Param(DbParam::Null));
                                 }
-                            } else if matches!(raw_val, Some(Value::Null))
-                                && col_def_opt.map(|c| c.nullable).unwrap_or(false)
+                            } else if col_def_opt.map(|c| c.nullable).unwrap_or(false)
+                                && (matches!(raw_val, None | Some(Value::Null))
+                                    || (str_val.is_empty() && is_temporal_type(&type_lower)))
                             {
+                                // Absent key / null -> NULL (was '' for absent keys), and '' on a
+                                // nullable date/time column -> NULL: MySQL strict mode rejects ''
+                                // for DATE/DATETIME/TIMESTAMP/TIME (error 1292).
                                 row_values.push(InsertValue::Param(DbParam::Null));
                             } else {
                                 row_values.push(InsertValue::Param(DbParam::Str(value_for_db)));
@@ -556,6 +562,7 @@ pub async fn process_update_request(
                                 Value::String(s) => s.trim().to_string(),
                                 v => v.to_string().trim().to_string(),
                             };
+                            let str_val = crate::nocode::pk_utils::mysql_temporal_text(&str_val, &col_def.type_data, matches!(state.db_type, crate::model::DbType::Mysql));
 
                             if !str_val.is_empty() {
                                 for fk in &detail_schema.foreign_keys {
@@ -797,5 +804,25 @@ pub async fn process_update_request(
             HttpResponse::Conflict().json(web_err(e))
         }
         Err(e) => server_error(e),
+    }
+}
+
+/// DATE / DATETIME / TIMESTAMP / TIME column types (lower-cased `type_data`).
+fn is_temporal_type(type_lower: &str) -> bool {
+    type_lower.starts_with("date") || type_lower.starts_with("time") || type_lower.contains("timestamp")
+}
+
+#[cfg(test)]
+mod temporal_type_tests {
+    use super::is_temporal_type;
+
+    #[test]
+    fn detects_date_time_columns() {
+        for t in ["date", "datetime", "datetime(6)", "timestamp", "time"] {
+            assert!(is_temporal_type(t), "{t}");
+        }
+        for t in ["varchar(20)", "int", "text", "decimal(15,4)"] {
+            assert!(!is_temporal_type(t), "{t}");
+        }
     }
 }

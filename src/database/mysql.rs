@@ -17,6 +17,7 @@ enum MySqlColType {
     LongSigned,
     VarcharBinary,
     TextLike,
+    Decimal,
     Datetime,
     Timestamp,
     Time,
@@ -55,10 +56,12 @@ fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
         && has_binary_flag
     {
         MySqlColType::VarcharBinary
+    } else if type_info_debug.contains("DECIMAL") || type_info_debug.contains("NUMERIC") {
+        // sqlx 0.9 decodes DECIMAL only as rust_decimal (not String/bytes); reading it
+        // as text returned NULL for every DECIMAL column and SUM()/AVG() result.
+        MySqlColType::Decimal
     } else if type_info_debug.contains("VARSTRING")
         || type_info_debug.contains("VARCHAR")
-        || type_info_debug.contains("DECIMAL")
-        || type_info_debug.contains("NUMERIC")
         || type_info_debug.contains("ENUM")
         || type_info_debug.contains("SET")
         || has_longtext_blob
@@ -70,6 +73,10 @@ fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
         MySqlColType::Timestamp
     } else if type_info_debug.contains("TIME") {
         MySqlColType::Time
+    } else if type_info_debug.contains("FLOAT") || type_info_debug.contains("DOUBLE") {
+        // Before the BINARY branch: computed numeric columns (e.g. a view's CAST(... AS DOUBLE)
+        // or AVG()*2) carry the BINARY flag and were decoded as BLOB, failing and returning null.
+        MySqlColType::FloatDouble
     } else if type_info_debug.contains("VARBINARY")
         || (type_info_debug.contains("BINARY")
             && !type_info_debug.contains("VARSTRING")
@@ -81,14 +88,46 @@ fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
         MySqlColType::Binary
     } else if type_info_debug.contains("BLOB") {
         MySqlColType::Blob
-    } else if type_info_debug.contains("FLOAT") || type_info_debug.contains("DOUBLE") {
-        MySqlColType::FloatDouble
     } else if type_info_debug.contains("TINY") || type_info_debug.contains("BIT") {
         MySqlColType::TinyOrBit
     } else if type_info_debug.contains("JSON") {
         MySqlColType::Json
     } else {
         MySqlColType::Fallback
+    }
+}
+
+/// DECIMAL -> JSON number, like SQLite/PostgreSQL REAL: integral values within i64
+/// stay integers, others become f64. A value f64 cannot represent finitely falls
+/// back to its exact string.
+pub(crate) fn decimal_to_json(d: rust_decimal::Decimal) -> Value {
+    use rust_decimal::prelude::ToPrimitive;
+    let n = d.normalize();
+    if n.scale() == 0 {
+        if let Some(i) = n.to_i64() {
+            return Value::Number(i.into());
+        }
+    }
+    n.to_f64()
+        .and_then(serde_json::Number::from_f64)
+        .map(Value::Number)
+        .unwrap_or_else(|| Value::String(d.to_string()))
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::decimal_to_json;
+    use rust_decimal::Decimal;
+    use serde_json::json;
+    use std::str::FromStr;
+
+    #[test]
+    fn decimal_becomes_number() {
+        assert_eq!(decimal_to_json(Decimal::from_str("1234.5678").unwrap()), json!(1234.5678));
+        assert_eq!(decimal_to_json(Decimal::from_str("98.7900").unwrap()), json!(98.79));
+        assert_eq!(decimal_to_json(Decimal::from_str("1.0000").unwrap()), json!(1));
+        assert_eq!(decimal_to_json(Decimal::from_str("0").unwrap()), json!(0));
+        assert_eq!(decimal_to_json(Decimal::from_str("-3.5").unwrap()), json!(-3.5));
     }
 }
 
@@ -147,6 +186,14 @@ pub fn mysqlrows_to_json(rows: Vec<MySqlRow>) -> Vec<Value> {
                         Value::Null
                     }
                 },
+                MySqlColType::Decimal => match row.try_get::<Option<rust_decimal::Decimal>, _>(idx) {
+                    Ok(Some(d)) => decimal_to_json(d),
+                    Ok(None) => Value::Null,
+                    Err(e) => {
+                        eprintln!("Failed to get {} as Option<Decimal>: {:?}", name, e);
+                        Value::Null
+                    }
+                },
                 MySqlColType::TextLike => match row.try_get::<Option<String>, _>(idx) {
                     Ok(Some(v)) => Value::String(v),
                     Ok(None) => Value::Null,
@@ -166,7 +213,10 @@ pub fn mysqlrows_to_json(rows: Vec<MySqlRow>) -> Vec<Value> {
                 },
                 MySqlColType::Datetime => {
                     match row.try_get::<Option<chrono::NaiveDateTime>, _>(idx) {
-                        Ok(Some(dt)) => Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                        // Same text as SQLite returns for a DATETIME column. The old
+                        // "%Y-%m-%dT%H:%M:%SZ" claimed UTC for a zone-less value and differed by
+                        // backend, so clients comparing or re-sending values broke on MySQL only.
+                        Ok(Some(dt)) => Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string()),
                         Ok(None) => Value::Null,
                         Err(e) => {
                             eprintln!(
