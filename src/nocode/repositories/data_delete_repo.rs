@@ -5,8 +5,8 @@ use crate::storage::sql_store::{SqlStore, InsertValue};
 use crate::log::log_output;
 use crate::nocode::foreign_key::process_foreign_keys_delete_update_txstore;
 use crate::nocode::repositories::data_update_repo::{BAD_REQUEST_PREFIX, NOT_FOUND_PREFIX};
-use crate::nocode::pk_utils::{build_pk_filter, dbparam_from_str_and_type, json_value_from_str_and_type};
-use chrono::Local;
+use crate::database::state::DbParam;
+use crate::nocode::pk_utils::{build_pk_filter, dbparam_from_str_and_type};
 use serde_json::Value;
 
 /// Reject the delete of a record locked by any `locked_when` rule, or outside
@@ -81,7 +81,10 @@ pub async fn perform_delete_sql(
         // Typed deleted_by_id
         fields.push((
             "deleted_by_id".into(),
-            InsertValue::Param(dbparam_from_str_and_type(actor_id, &deleted_by_type)),
+            InsertValue::Param(match actor_id {
+                "" => DbParam::Null, // no authentication: nobody to name
+                id => dbparam_from_str_and_type(id, &deleted_by_type),
+            }),
         ));
 
         let filter = build_pk_filter(&table_schema.primary_key.columns, pk_values)
@@ -292,46 +295,6 @@ pub async fn perform_delete_sql(
             let _ = tx.rollback().await;
             Err(format!("Error NCO-DELETE: {}", err))
         }
-    }
-}
-
-pub async fn perform_delete_mongo(
-    state: &web::Data<AppState>,
-    table_schema: &TableSchema,
-    _route: &str, // route used for logging/logic if needed
-    _id_raw: &str,
-    pk_values: &[String],
-    actor_id: &str,
-    is_soft: bool,
-) -> Result<(), String> {
-    
-    let filter = build_pk_filter(&table_schema.primary_key.columns, pk_values)
-        .map_err(|e| format!("Error building PK filter: {}", e))
-        .map(Some)?;
-
-    if is_soft {
-        let mut patch = serde_json::Map::new();
-        patch.insert("deleted_at".into(), serde_json::json!(Local::now().to_rfc3339()));
-        
-        let deleted_by_type = table_schema
-            .columns
-            .iter()
-            .find(|c| c.name == "deleted_by_id")
-            .map(|c| c.type_data.clone())
-            .unwrap_or("int".to_string());
-            
-        patch.insert(
-            "deleted_by_id".into(),
-            json_value_from_str_and_type(actor_id, &deleted_by_type),
-        );
-        
-        state.store.update(&table_schema.table, filter, Value::Object(patch)).await
-            .map(|_| ())
-            .map_err(|e| format!("Error NCO-DELETE (mongo): {}", e))
-    } else {
-        state.store.delete(&table_schema.table, filter).await
-            .map(|_| ())
-            .map_err(|e| format!("Error NCO-DELETE (mongo): {}", e))
     }
 }
 

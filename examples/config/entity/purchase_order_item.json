@@ -1,0 +1,126 @@
+{
+  "table": "purchase_order_item",
+  "primary_key": {
+    "columns": [
+      "id"
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type_data": "bigint",
+      "nullable": false,
+      "auto_increment": true
+    },
+    {
+      "name": "purchase_order_id",
+      "type_data": "varchar(30)",
+      "nullable": false
+    },
+    {
+      "name": "product_id",
+      "type_data": "bigint",
+      "nullable": false
+    },
+    {
+      "name": "qty",
+      "type_data": "decimal(15,3)",
+      "nullable": false,
+      "min": 0.001
+    },
+    {
+      "name": "unit_price",
+      "type_data": "decimal(15,2)",
+      "nullable": false,
+      "min": 0
+    },
+    {
+      "name": "created_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "created_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "updated_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "updated_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "deleted_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "deleted_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    }
+  ],
+  "foreign_keys": [
+    {
+      "column": "purchase_order_id",
+      "reference_table": "purchase_order",
+      "reference_column": "id",
+      "on_delete": "cascade"
+    },
+    {
+      "column": "product_id",
+      "reference_table": "product",
+      "reference_column": "id",
+      "on_delete": "restrict"
+    }
+  ],
+  "auto_generate": true,
+  "get": {
+    "enable_method": true,
+    "columns": [
+      "id",
+      "purchase_order_id",
+      "product_id",
+      "qty",
+      "unit_price",
+      "created_at"
+    ],
+    "parameters": [
+      "id.eq",
+      "purchase_order_id.eq",
+      "product_id.eq",
+      "qty.eq",
+      "unit_price.eq"
+    ],
+    "order_by": [
+      "id"
+    ]
+  },
+  "post": {
+    "enable_method": true,
+    "columns": [
+      "purchase_order_id*",
+      "product_id*",
+      "qty*",
+      "unit_price*"
+    ]
+  },
+  "put": {
+    "enable_method": true,
+    "columns": [
+      "purchase_order_id",
+      "product_id",
+      "qty",
+      "unit_price"
+    ]
+  },
+  "del": {
+    "enable_method": true,
+    "type_delete": "soft"
+  }
+}

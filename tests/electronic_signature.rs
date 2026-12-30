@@ -11,6 +11,8 @@
 //!      an immutable `SIGN` row to `flx_audit_trail`, and consumes the token
 //!      (single-use: replay on a second record -> 403).
 
+mod common;
+
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -193,7 +195,6 @@ async fn start_server() -> Server {
     std::fs::write(dir.join("config").join("rules.json"), rules_json()).unwrap();
     std::fs::write(cfg.join("capas.json"), capa_entity_json()).unwrap();
 
-    let db_path = dir.join("test.db");
     let log_path = dir.join("server.log");
     let log_file = std::fs::File::create(&log_path).unwrap();
     let log_err = log_file.try_clone().unwrap();
@@ -201,8 +202,7 @@ async fn start_server() -> Server {
     let bin = env!("CARGO_BIN_EXE_flx-nocode-api");
     let child = Command::new(bin)
         .current_dir(&dir)
-        .env("DB_TYPE", "sqlite")
-        .env("SQLITE_URL", format!("sqlite://{}", db_path.display()))
+        .envs(common::fresh_db(&dir).await)
         .env("LOC_CONFIG", dir.join("config"))
         .env("LOC_STATIC", dir.join("static"))
         .env("LOC_SEED", dir.join("seed"))

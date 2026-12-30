@@ -1,0 +1,147 @@
+{
+  "table": "goods_receipt",
+  "primary_key": {
+    "columns": [
+      "id"
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type_data": "varchar(30)",
+      "nullable": false,
+      "function": "GR-{YYYY}{MM}-{0000ID}"
+    },
+    {
+      "name": "purchase_order_id",
+      "type_data": "varchar(30)",
+      "nullable": false
+    },
+    {
+      "name": "received_date",
+      "type_data": "date",
+      "nullable": false
+    },
+    {
+      "name": "notes",
+      "type_data": "text",
+      "nullable": true
+    },
+    {
+      "name": "created_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "created_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "updated_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "updated_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "deleted_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "deleted_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    }
+  ],
+  "foreign_keys": [
+    {
+      "column": "purchase_order_id",
+      "reference_table": "purchase_order",
+      "reference_column": "id",
+      "on_delete": "restrict"
+    }
+  ],
+  "action_triggers": [
+    {
+      "name": "receive_stock",
+      "event": "on_create",
+      "actions": [
+        {
+          "type": "iterate_detail",
+          "detail_table": "goods_receipt_item",
+          "foreign_key": "goods_receipt_id",
+          "actions": [
+            {
+              "type": "update",
+              "target_table": "product",
+              "filter": {
+                "id": "{item.product_id}"
+              },
+              "set": {
+                "qty_on_hand": "qty_on_hand + {item.qty}"
+              },
+              "atomic": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "auto_generate": true,
+  "get": {
+    "enable_method": true,
+    "columns": [
+      "id",
+      "purchase_order_id",
+      "received_date",
+      "notes",
+      "created_at"
+    ],
+    "parameters": [
+      "id.eq",
+      "purchase_order_id.eq",
+      "received_date.eq",
+      "notes.eq"
+    ],
+    "order_by": [
+      "id"
+    ]
+  },
+  "post": {
+    "enable_method": true,
+    "columns": [
+      "purchase_order_id*",
+      "received_date*",
+      "notes"
+    ]
+  },
+  "put": {
+    "enable_method": true,
+    "columns": [
+      "purchase_order_id",
+      "received_date",
+      "notes"
+    ]
+  },
+  "del": {
+    "enable_method": true,
+    "type_delete": "soft"
+  },
+  "details": [
+    {
+      "field": "items",
+      "target_table": "goods_receipt_item",
+      "foreign_key_column": "goods_receipt_id",
+      "columns": [
+        "product_id",
+        "qty"
+      ],
+      "update_strategy": "append"
+    }
+  ]
+}

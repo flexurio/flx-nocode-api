@@ -20,8 +20,6 @@ use flx_nocode_api::middleware::{AuthMiddleware, GlobalRateLimit, StatusLogger};
 use flx_nocode_api::nocode::consumer::start_consumer;
 use flx_nocode_api::nocode::email_queue::start_email_consumer;
 use flx_nocode_api::{cli, routes, startup};
-#[cfg(feature = "mongodb")]
-use flx_nocode_api::storage::mongodb_store::MongoStore;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -157,7 +155,6 @@ async fn main() -> anyhow::Result<()> {
         flx_nocode_api::model::DbType::Postgres => "NOW()".to_string(),
         flx_nocode_api::model::DbType::Sqlite => "CURRENT_TIMESTAMP".to_string(),
         flx_nocode_api::model::DbType::Mssql => "GETDATE()".to_string(),
-        _ => "CURRENT_TIMESTAMP".to_string(),
     };
 
     let query_converter = QueryConverter { datetime_now };
@@ -170,30 +167,9 @@ async fn main() -> anyhow::Result<()> {
         .collect();
 
     // ── DataStore adapter ─────────────────────────────────────────────────────
-    let store_adapter: Arc<dyn flx_nocode_api::storage::traits::DataStore> = {
-        match db_type {
-            #[cfg(feature = "mongodb")]
-            flx_nocode_api::model::DbType::Mongodb => {
-                let uri = env::var("MONGODB_URI").map_err(|_| {
-                    eprintln!("Please set MONGODB_URI in .env for DB_TYPE=mongodb");
-                    anyhow::anyhow!("MONGODB_URI not set")
-                })?;
-                let dbname = env::var("MONGODB_DB").map_err(|_| {
-                    eprintln!("Please set MONGODB_DB in .env for DB_TYPE=mongodb");
-                    anyhow::anyhow!("MONGODB_DB not set")
-                })?;
-                let mongo = MongoStore::connect(&uri, &dbname).await.map_err(|e| {
-                    eprintln!("Failed to connect to MongoDB: {}", e);
-                    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e)
-                })?;
-                Arc::new(mongo)
-            }
-            _ => Arc::new(flx_nocode_api::storage::sql_store::SqlStore::new(
-                db_repo.clone(),
-                db_type.as_str().to_string(),
-            )),
-        }
-    };
+    let store_adapter: Arc<dyn flx_nocode_api::storage::traits::DataStore> = Arc::new(
+        flx_nocode_api::storage::sql_store::SqlStore::new(db_repo.clone(), db_type.as_str().to_string()),
+    );
 
     // ── Redis / write-queue setup ─────────────────────────────────────────────
     let mut is_cachedb = env::var("REDIS_HOST")
@@ -323,24 +299,20 @@ async fn main() -> anyhow::Result<()> {
     startup::run_table_generation(&app_state).await?;
 
     // ── Atomic sequences table (custom ids / {seq:}) ─────────────────────────
-    if app_state.db_type != flx_nocode_api::model::DbType::Mongodb {
-        flx_nocode_api::nocode::sequences::migrate_legacy_column(app_state.store.as_ref(), app_state.db_type.as_str()).await;
-        let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
-        let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::sequences::table_schema());
-        let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_sequences".into(), &app_state, sql_t, sql_i).await;
-        if !ok {
-            eprintln!("ERROR: could not create flx_sequences ({}); inserts with custom ids (000ID) will fail", msg);
-        }
+    flx_nocode_api::nocode::sequences::migrate_legacy_column(app_state.store.as_ref(), app_state.db_type.as_str()).await;
+    let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
+    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::sequences::table_schema());
+    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_sequences".into(), &app_state, sql_t, sql_i).await;
+    if !ok {
+        eprintln!("ERROR: could not create flx_sequences ({}); inserts with custom ids (000ID) will fail", msg);
     }
 
     // ── CPOB Audit Trail table (flx_audit_trail) ────────────────────────────
-    if app_state.db_type != flx_nocode_api::model::DbType::Mongodb {
-        let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
-        let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::audit_trail::table_schema());
-        let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_audit_trail".into(), &app_state, sql_t, sql_i).await;
-        if !ok {
-            eprintln!("ERROR: could not create flx_audit_trail ({}); entity audit_trail writes will fail", msg);
-        }
+    let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
+    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::audit_trail::table_schema());
+    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_audit_trail".into(), &app_state, sql_t, sql_i).await;
+    if !ok {
+        eprintln!("ERROR: could not create flx_audit_trail ({}); entity audit_trail writes will fail", msg);
     }
 
     // ── CUSTOM_JWT_QUERY sanity check (after table generation) ───────────────
@@ -349,9 +321,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Transactional outbox (webhooks) ──────────────────────────────────────
-    if app_state.db_type != flx_nocode_api::model::DbType::Mongodb
-        && env::var("OUTBOX_ENABLED").map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")).unwrap_or(true)
-    {
+    if env::var("OUTBOX_ENABLED").map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")).unwrap_or(true) {
         let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
         let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::outbox::table_schema());
         let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_outbox".into(), &app_state, sql_t, sql_i).await;
@@ -376,11 +346,6 @@ async fn main() -> anyhow::Result<()> {
     {
         flx_nocode_api::nocode::scheduler::start_worker(app_state.clone().into_inner());
     }
-
-    // // ── Role seeding (background task) ────────────────────────────────────────
-    // if app_state.db_type != flx_nocode_api::model::DbType::Mongodb {
-    //     startup::run_role_seeding(app_state.clone(), &id_user_str).await;
-    // }
 
     let _ = &*ISDEBUG;
 

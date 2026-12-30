@@ -9,7 +9,7 @@ use crate::{
     auth::{get_user_info_from_token, Claims},
     config::SEED_LOCATION,
     log::log_output,
-    model::{Column, DbType, TableSchema, WebResponse},
+    model::{Column, TableSchema, WebResponse},
     storage::sql_store::SqlStore,
 };
 
@@ -523,39 +523,6 @@ async fn execute_seed_json_rows(
     rows: Vec<Map<String, Value>>,
 ) -> HttpResponse {
     let row_count = rows.len();
-
-    if state.db_type == DbType::Mongodb {
-        let mut inserted = 0;
-        for row in rows {
-            let doc = Value::Object(row);
-            if let Err(e) = state.store.insert(&table_schema.table, doc).await {
-                let msg = format!("Failed inserting seed document for MongoDB '{}': {}", table_schema.table, e);
-                log_output("ERROR", "SEED TABLE", route, msg.clone(), true);
-                return HttpResponse::InternalServerError().json(WebResponse {
-                    success: false,
-                    message: msg,
-                    total_data: inserted,
-                    data: Value::Null,
-                });
-            }
-            inserted += 1;
-        }
-
-        log_output(
-            "INFO",
-            "SEED TABLE",
-            route,
-            format!("Successfully seeded table '{}' (MongoDB: {} documents)", table_schema.table, inserted),
-            true,
-        );
-
-        return HttpResponse::Ok().json(WebResponse {
-            success: true,
-            message: format!("Successfully seeded table '{}'", table_schema.table),
-            total_data: inserted,
-            data: Value::Null,
-        });
-    }
 
     let mut tx = match state.store.begin_tx().await {
         Ok(t) => t,

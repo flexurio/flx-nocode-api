@@ -24,9 +24,6 @@
 //!   to the audit trail (`SCHEDULE` / `SCHEDULE_FAILED`).
 //! - Hot-reloads with [`crate::registry`]; manual test run via
 //!   `POST /admin/schedules/<name>/run`.
-//!
-//! SQL backends only (PostgreSQL, MySQL, MSSQL, SQLite). On MongoDB the worker
-//! is not started and manual runs are rejected.
 
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
@@ -864,9 +861,6 @@ pub async fn run_now(
     actor_id: &str,
     ip: Option<&str>,
 ) -> Result<ScheduleRunReport, RunError> {
-    if state.db_type == DbType::Mongodb {
-        return Err(RunError::Failed("schedules require a SQL backend (not supported on MongoDB)".into()));
-    }
     let lease = match acquire_lease(state, schedule).await {
         Ok(Some(l)) => l,
         Ok(None) => return Err(RunError::Busy),
@@ -1403,14 +1397,8 @@ async fn fire_cron(state: &AppState, schedule: &ScheduleDef, slot: i64) {
 /// Every `SCHEDULER_TICK_SECS` (default 15s) it evaluates all enabled
 /// schedules of the live registry, finds the most recent due slot inside the
 /// catch-up window, and fires it on a separate task (schedules never block
-/// each other). Not started on MongoDB.
+/// each other).
 pub fn start_worker(state: Arc<AppState>) {
-    if state.db_type == DbType::Mongodb {
-        if !registry::current().schedules.is_empty() {
-            log_output("WARN", "SCHEDULER", "worker", "schedules require a SQL backend; scheduler disabled on MongoDB".to_string(), true);
-        }
-        return;
-    }
     let tick_secs = env_u64("SCHEDULER_TICK_SECS", 15).clamp(1, 30);
     log_output(
         "SCHEDULER",

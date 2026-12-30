@@ -1,0 +1,211 @@
+{
+  "table": "purchase_order",
+  "primary_key": {
+    "columns": [
+      "id"
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type_data": "varchar(30)",
+      "nullable": false,
+      "function": "PO-{YYYY}{MM}-{0000ID}"
+    },
+    {
+      "name": "supplier_id",
+      "type_data": "bigint",
+      "nullable": false
+    },
+    {
+      "name": "order_date",
+      "type_data": "date",
+      "nullable": false
+    },
+    {
+      "name": "status",
+      "type_data": "varchar(20)",
+      "nullable": false,
+      "default": "'DRAFT'",
+      "enum": [
+        "DRAFT",
+        "SUBMITTED",
+        "APPROVED",
+        "RECEIVED",
+        "CANCELLED"
+      ]
+    },
+    {
+      "name": "notes",
+      "type_data": "text",
+      "nullable": true
+    },
+    {
+      "name": "created_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "created_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "updated_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "updated_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "deleted_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "deleted_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    }
+  ],
+  "foreign_keys": [
+    {
+      "column": "supplier_id",
+      "reference_table": "supplier",
+      "reference_column": "id",
+      "on_delete": "restrict"
+    }
+  ],
+  "details": [
+    {
+      "field": "items",
+      "target_table": "purchase_order_item",
+      "foreign_key_column": "purchase_order_id",
+      "columns": [
+        "product_id",
+        "qty",
+        "unit_price"
+      ],
+      "update_strategy": "upsert"
+    }
+  ],
+  "state_machine": {
+    "field": "status",
+    "initial": "DRAFT",
+    "transitions": [
+      {
+        "from": "DRAFT",
+        "to": "SUBMITTED",
+        "roles": [
+          "admin",
+          "buyer"
+        ],
+        "guard": [
+          {
+            "sql": "SELECT COUNT(*) > 0 FROM purchase_order_item WHERE purchase_order_id = {record.id} AND deleted_at IS NULL",
+            "message": "Add at least one item first"
+          }
+        ]
+      },
+      {
+        "from": "SUBMITTED",
+        "to": "APPROVED",
+        "roles": [
+          "admin",
+          "manager"
+        ],
+        "not_same_as": [
+          "created_by_id"
+        ]
+      },
+      {
+        "from": "SUBMITTED",
+        "to": "DRAFT",
+        "roles": [
+          "admin",
+          "manager"
+        ],
+        "require_reason": true
+      },
+      {
+        "from": "APPROVED",
+        "to": "RECEIVED",
+        "roles": [
+          "admin",
+          "warehouse"
+        ]
+      },
+      {
+        "from": [
+          "DRAFT",
+          "SUBMITTED"
+        ],
+        "to": "CANCELLED",
+        "roles": [
+          "admin",
+          "buyer"
+        ],
+        "require_reason": true
+      }
+    ]
+  },
+  "locked_when": {
+    "status": [
+      "APPROVED",
+      "RECEIVED",
+      "CANCELLED"
+    ]
+  },
+  "audit_trail": {
+    "enabled": true,
+    "readers": [
+      "manager"
+    ]
+  },
+  "auto_generate": true,
+  "get": {
+    "enable_method": true,
+    "columns": [
+      "id",
+      "supplier_id",
+      "order_date",
+      "status",
+      "notes",
+      "created_at"
+    ],
+    "parameters": [
+      "id.eq",
+      "supplier_id.eq",
+      "order_date.eq",
+      "status.eq",
+      "notes.eq"
+    ],
+    "order_by": [
+      "id"
+    ]
+  },
+  "post": {
+    "enable_method": true,
+    "columns": [
+      "supplier_id*",
+      "order_date*",
+      "notes"
+    ]
+  },
+  "put": {
+    "enable_method": true,
+    "columns": [
+      "supplier_id",
+      "order_date",
+      "status",
+      "notes"
+    ]
+  },
+  "del": {
+    "enable_method": true,
+    "type_delete": "soft"
+  }
+}

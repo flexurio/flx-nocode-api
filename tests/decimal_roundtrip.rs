@@ -97,6 +97,6 @@ async fn postgres_decimal_roundtrip() {
         return;
     };
     let pool = sqlx::PgPool::connect(&url).await.expect("connect postgres");
-    let repo = flx_nocode_api::database::postgres::PostgresRepo { pool };
+    let repo = flx_nocode_api::database::postgres::PostgresRepo::new(pool);
     roundtrip(&repo, "flx_decimal_roundtrip_test", "$1").await;
 }

@@ -10,7 +10,6 @@ pub enum DbType {
     Postgres,
     Sqlite,
     Mssql,
-    Mongodb,
 }
 
 impl DbType {
@@ -20,14 +19,9 @@ impl DbType {
             DbType::Postgres => "postgres",
             DbType::Sqlite => "sqlite",
             DbType::Mssql => "mssql",
-            DbType::Mongodb => "mongodb",
         }
     }
     
-    #[allow(dead_code)]
-    pub fn is_sql(&self) -> bool {
-        !matches!(self, DbType::Mongodb)
-    }
 }
 
 impl std::fmt::Display for DbType {
@@ -967,23 +961,12 @@ mod tests {
         assert_eq!(DbType::Postgres.as_str(), "postgres");
         assert_eq!(DbType::Sqlite.as_str(), "sqlite");
         assert_eq!(DbType::Mssql.as_str(), "mssql");
-        assert_eq!(DbType::Mongodb.as_str(), "mongodb");
-    }
-
-    #[test]
-    fn test_db_type_is_sql_returns_false_for_mongodb() {
-        assert!(DbType::Mysql.is_sql());
-        assert!(DbType::Postgres.is_sql());
-        assert!(DbType::Sqlite.is_sql());
-        assert!(DbType::Mssql.is_sql());
-        assert!(!DbType::Mongodb.is_sql(), "MongoDB should not be SQL");
     }
 
     #[test]
     fn test_db_type_display() {
         assert_eq!(format!("{}", DbType::Mysql), "mysql");
         assert_eq!(format!("{}", DbType::Postgres), "postgres");
-        assert_eq!(format!("{}", DbType::Mongodb), "mongodb");
     }
 
     #[test]
@@ -993,7 +976,6 @@ mod tests {
             (DbType::Postgres, "\"postgres\""),
             (DbType::Sqlite, "\"sqlite\""),
             (DbType::Mssql, "\"mssql\""),
-            (DbType::Mongodb, "\"mongodb\""),
         ] {
             let serialized = serde_json::to_string(&variant).unwrap();
             assert_eq!(serialized, expected);
@@ -1006,7 +988,7 @@ mod tests {
     fn test_db_type_equality() {
         assert_eq!(DbType::Mysql, DbType::Mysql);
         assert_ne!(DbType::Mysql, DbType::Postgres);
-        assert_ne!(DbType::Sqlite, DbType::Mongodb);
+        assert_ne!(DbType::Sqlite, DbType::Mssql);
     }
 
     // --- TableSchema default ---

@@ -11,7 +11,7 @@ use crate::auth::{Claims, check_access, get_user_info_from_token};
 use crate::crypt::{encrypt, is_encrypted_string};
 use crate::helpers::get_client_ip;
 use crate::log::log_output;
-use crate::model::{DbType, TableSchema, WebResponse};
+use crate::model::{TableSchema, WebResponse};
 use crate::nocode::foreign_key::check_data_foreign_key;
 use crate::nocode::id_pattern::IdPattern;
 use crate::nocode::repositories::data_create_repo::generate_brace_id;
@@ -29,7 +29,7 @@ fn get_import_batch_size() -> usize {
 /// Id of an imported row that has none, for a brace pattern: same counter as `POST`.
 async fn next_brace_id(
     state: &AppState,
-    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table_schema: &TableSchema,
     pattern: &IdPattern,
     row: &Map<String, Value>,
@@ -548,129 +548,9 @@ pub async fn process_import_request(
         }
     }
 
-    // 8. DB Insert (Mongo vs SQL)
+    // 8. DB Insert
     let mut validated_fks: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
-
-    if state.db_type == DbType::Mongodb {
-        let mut inserted: i32 = 0;
-        let now_iso = Local::now().to_rfc3339();
-
-        for (i_row, row) in rows.iter().enumerate() {
-            let mut doc = serde_json::Map::new();
-            for col in final_columns.iter() {
-                let mut value_str = if let Some(av) = additional_columns.get(&col.name) {
-                    json_value_to_string(av)
-                } else {
-                    row.get(&col.name)
-                        .map(json_value_to_string)
-                        .unwrap_or_default()
-                };
-
-                if col.name == "id" && value_str.is_empty() {
-                    if let Some(pattern) = &id_pattern {
-                        match next_brace_id(&state, None, &table_schema, pattern, row, &additional_columns, auth_token).await {
-                            Ok(id) => value_str = id,
-                            Err(e) => {
-                                return Err(WebResponse {
-                                    success: false,
-                                    message: format!("Row {}: {}", i_row + 1, e),
-                                    total_data: inserted,
-                                    data: Value::Null,
-                                });
-                            }
-                        }
-                    } else if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
-                        *next_num += 1;
-                        value_str = format!("{}/{:0>width$}", prefix, next_num, width = width);
-                    } else if !all_rows_have_id {
-                        return Err(WebResponse {
-                            success: false,
-                            message: format!("Row {} missing id", inserted as usize + i_row + 1),
-                            total_data: inserted,
-                            data: Value::Null,
-                        });
-                    }
-                }
-
-                // FK Check with in-memory caching
-                if !value_str.is_empty() {
-                    for fk in table_schema.foreign_keys.iter() {
-                        if fk.column == col.name {
-                            let fk_key = (
-                                fk.reference_table.clone(),
-                                fk.reference_column.clone(),
-                                value_str.clone(),
-                            );
-                            if !validated_fks.contains(&fk_key) {
-                                if !check_data_foreign_key(
-                                    &state,
-                                    fk.reference_table.clone(),
-                                    fk.reference_column.clone(),
-                                    value_str.clone(),
-                                )
-                                .await
-                                {
-                                    return Err(WebResponse {
-                                        success: false,
-                                        message: format!("Invalid FK '{}'", value_str),
-                                        total_data: inserted,
-                                        data: Value::Null,
-                                    });
-                                }
-                                validated_fks.insert(fk_key);
-                            }
-                        }
-                    }
-                }
-
-                // Encrypt
-                if col.encrypt && !value_str.is_empty() && !is_encrypted_string(&value_str) {
-                    value_str = encrypt(state.encrypt_key.clone(), value_str);
-                }
-
-                // Type casting (simplified for brevity, should match original)
-                let json_val = if value_str.is_empty() && col.nullable {
-                    Value::Null
-                } else {
-                    Value::from(value_str)
-                };
-                doc.insert(col.name.clone(), json_val);
-            }
-            doc.insert("created_at".into(), Value::from(now_iso.clone()));
-            doc.insert("created_by_id".into(), Value::from(claims.id.clone()));
-
-            if let Err(e) = state
-                .store
-                .insert(&table_schema.table, Value::Object(doc))
-                .await
-            {
-                return Err(WebResponse {
-                    success: false,
-                    message: format!("Insert error: {}", e),
-                    total_data: inserted,
-                    data: Value::Null,
-                });
-            }
-            inserted += 1;
-        }
-
-        write_audit(&AuditEntry {
-            at: Local::now().to_rfc3339(),
-            actor_id: claims.id.clone(),
-            action: "IMPORT",
-            route: &route,
-            id: None,
-            ip: Some(get_client_ip(&req)).as_deref(),
-        });
-
-        return Ok(WebResponse {
-            success: true,
-            message: format!("Imported {} rows", inserted),
-            total_data: inserted,
-            data: Value::Null,
-        });
-    }
 
     // SQL Path with Transactions
     let mut tx = state.store.begin_tx().await.map_err(|e| WebResponse {
@@ -712,7 +592,7 @@ pub async fn process_import_request(
 
                 if col.name == "id" && value_str.is_empty() {
                     if let Some(pattern) = &id_pattern {
-                        match next_brace_id(&state, Some(&mut *tx), &table_schema, pattern, row, &additional_columns, auth_token).await {
+                        match next_brace_id(&state, &mut *tx, &table_schema, pattern, row, &additional_columns, auth_token).await {
                             Ok(id) => value_str = id,
                             Err(e) => {
                                 let _ = tx.rollback().await;
@@ -790,9 +670,10 @@ pub async fn process_import_request(
                 }
             }
             row_vals.push(InsertValue::Raw(state.query_converter.datetime_now.clone()));
-            row_vals.push(InsertValue::Param(crate::database::state::DbParam::Str(
-                claims.id.clone(),
-            )));
+            row_vals.push(InsertValue::Param(match claims.id.as_str() {
+                "" => crate::database::state::DbParam::Null,
+                id => crate::database::state::DbParam::Str(id.to_string()),
+            }));
             bulk_rows.push(row_vals);
             if audit_on {
                 audit_rows.push(audit_rec);

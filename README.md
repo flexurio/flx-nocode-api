@@ -6,7 +6,7 @@
 
 Ship full CRUD plus advanced data operations (GET / POST / PUT / DELETE / PATCH / TRACE, import & export) for any table — without writing boilerplate code. Built with Rust + Actix Web.
 
-`flx-nocode-api` · supports MySQL · PostgreSQL · SQLite · MSSQL · MongoDB
+`flx-nocode-api` · supports MySQL · PostgreSQL · SQLite · MSSQL
 
 </div>
 
@@ -52,7 +52,7 @@ Typical use cases:
 
 * Rapid prototyping of admin / data panels.
 * Internal tooling and back‑office APIs.
-* Putting a clean REST API over an existing MySQL / Postgres / SQLite / MSSQL / MongoDB database.
+* Putting a clean REST API over an existing MySQL / Postgres / SQLite / MSSQL database.
 * Computed / formula‑driven flows and change‑capture journaling (PATCH & TRACE).
 
 ---
@@ -86,7 +86,7 @@ At startup the engine:
    └──────────────────────────────────────────────────────────┘
                           │
                           ▼
-        DB adapter (MySQL · Postgres · SQLite · MSSQL · MongoDB)
+        DB adapter (MySQL · Postgres · SQLite · MSSQL)
 ```
 
 ---
@@ -204,7 +204,7 @@ services:
 Copy the bundled example and edit it:
 
 ```bash
-cp env .env
+cp .env.example .env
 ```
 
 > Pick exactly one `DB_TYPE` and its matching URL. Avoid duplicate keys.
@@ -214,9 +214,8 @@ cp env .env
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `PORT` | Yes | HTTP listen port (e.g. `8080`). |
-| `DB_TYPE` | Yes | One of `mysql`, `postgres`, `sqlite`, `mssql`, `mongodb`. |
-| `MYSQL_URL` / `POSTGRES_URL` / `SQLITE_URL` / `MSSQL_URL` / `MONGODB_URI` | Cond. | Connection string for the selected backend. SQLite quick start: `sqlite://data.db`. |
-| `MONGODB_DB` | Cond. | Database name when `DB_TYPE=mongodb`. |
+| `DB_TYPE` | Yes | One of `mysql`, `postgres`, `sqlite`, `mssql`. MongoDB support was removed in 0.7.0. |
+| `MYSQL_URL` / `POSTGRES_URL` / `SQLITE_URL` / `MSSQL_URL` | Cond. | Connection string for the selected backend. SQLite quick start: `sqlite://data.db`. |
 | `SECRET_KEY` | Yes | HMAC secret used to sign Flexurio‑issued JWTs. |
 | `ENCRYPT_KEY` | Yes | Symmetric key for encrypted columns (`encrypt: true`). |
 | `LOC_CONFIG` | Yes | Path to the active config profile (contains `routes.json` + `entity/`). |
@@ -228,7 +227,7 @@ cp env .env
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `LOC_STATIC` | `static` | Directory served under `/static`. |
-| `LOC_IMAGE` | `images` | Image upload directory (inside the static directory). |
+| `LOC_IMAGE` | `DB` | `DB` stores uploads inside the database row as a data URI; any other value is the upload directory inside `LOC_STATIC`. |
 | `LOC_LOGGING` | `logs` | Directory for log files. |
 | `LOC_AUDIT` | — | Path to the audit event log (keep outside `static/` to avoid exposing it). |
 | `LOC_SEED` | `seed` | Directory containing seed data files (`.json`, `.csv`, `.sql`). |
@@ -251,21 +250,21 @@ cp env .env
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `LIMIT_DEFAULT` | `100` | Default page size for `GET`. |
-| `LIMIT_MAX` | `1000` | Maximum page size a client may request. |
-| `JSON_LIMIT_KB` | `512` | Max JSON request body size. |
-| `UPLOAD_LIMIT_MB` | `5` | Max upload size per file. |
-| `UPLOAD_TEXT_LIMIT_KB` | `512` | Max size of a text form field. |
-| `UPLOAD_MAX_FILES` / `UPLOAD_MAX_FIELDS` | `5` / `100` | Multipart limits. |
+| `LIMIT_DEFAULT` | `200` | Default page size for `GET`. |
+| `LIMIT_MAX` | `2000` | Maximum page size a client may request. |
+| `JSON_LIMIT_KB` | `4096` | Max JSON request body size. |
+| `UPLOAD_LIMIT_MB` | `10` | Max upload size per file. |
+| `UPLOAD_TEXT_LIMIT_KB` | `1024` | Max size of a text form field. |
+| `UPLOAD_MAX_FILES` / `UPLOAD_MAX_FIELDS` | `10` / `200` | Multipart limits. |
 | `UPLOAD_EXT_ALLOW` | — | Comma‑separated allow‑list of upload file extensions. |
 | `IMPORT_BATCH_SIZE` | — | Rows per batch during import. |
-| `RATE_LIMIT_LOGIN_PER_MIN` | `3` | Login attempts per minute. |
+| `RATE_LIMIT_LOGIN_PER_MIN` | `10` | Login attempts per minute. |
 | `RATE_LIMIT_VERIFY_PASSWORD_PER_MIN` | `10` | Per‑user limit for `POST /auth/verify-password` (electronic signature re-auth; isolated from login rate limit). |
 | `JWT_SIGNATURE_TTL_SECS` | `120` | Lifetime in seconds of `signature_token` issued by `POST /auth/verify-password` (default 2 minutes). |
-| `RATE_LIMIT_MUTATE_PER_SEC` | `20` | Per‑second limit for mutating methods. |
-| `RATE_LIMIT_GET_PER_SEC` | `50` | Per‑second limit for `GET`. |
+| `RATE_LIMIT_MUTATE_PER_SEC` | `10` | Per‑second limit for mutating methods. |
+| `RATE_LIMIT_GET_PER_SEC` | `20` | Per‑second limit for `GET`. |
 | `RATE_LIMIT_MCP_PER_SEC` | `30` | Per‑second limit for the MCP endpoint (see [§18](#18-mcp-server-model-context-protocol)). |
-| `RATE_LIMIT_LOGIN_FAIL_USER` / `RATE_LIMIT_LOGIN_FAIL_IP` | — | Failed‑login limits over a 5‑minute window. |
+| `RATE_LIMIT_LOGIN_FAIL_USER` / `RATE_LIMIT_LOGIN_FAIL_IP` | `5` / `20` | Failed‑login limits over a 5‑minute window. |
 
 ### Performance & server tuning
 
@@ -392,7 +391,7 @@ LOC_CONFIG/
     <route>.json       # one schema per route — file name must match the route
 ```
 
-Several sample profiles are included: `config`, `config/example`, `config/pos`, `config/tms`, `configmftl`.
+A complete purchasing example (supplier, product, purchase order with approval, goods receipt that updates stock) lives in [`examples/config`](examples/config); try it with `LOC_CONFIG=examples/config`. It is booted and exercised by `tests/examples.rs`.
 
 ### `routes.json`
 
@@ -441,7 +440,7 @@ Each `entity/<route>.json` deserializes into a `TableSchema` (see [src/model.rs]
 | `auto_generate` | If `true`, the `POST /generate/table/<route>` endpoint is exposed. |
 | `collate` | Per‑table collation override. |
 
-Each HTTP method is only registered when its section sets `"enable_method": true`.
+Each HTTP method answers `405` unless its section sets `"enable_method": true`.
 
 ### `columns[]`
 
@@ -1515,7 +1514,7 @@ Use an array when the editable columns depend on the state:
 }
 ```
 
-Deletes caused by a foreign-key cascade or an `action_triggers` step are not checked, and neither rule is enforced on MongoDB.
+Deletes caused by a foreign-key cascade or an `action_triggers` step are not checked.
 
 ---
 
@@ -1816,7 +1815,6 @@ Any failure rolls back the whole transaction, so no other field from the same pa
 | Scheduler (`schedules`) | Cron jobs run as role `system` without `id`/`cs`, so they cannot pass a transition that has `actor_column` or `not_same_as`. Give time-based transitions their own entry with `roles: ["system"]`. |
 | Startup lint | `actor_column` / `not_same_as` / `require_signature.{meaning,by,at}_column` must reference declared columns and `actor_claim` must be `id` or `cs`; otherwise schema validation reports an error. |
 | Scheduler & `require_signature` | Cron jobs have no `X-Signature-Token`, so they can never execute a signed transition. |
-| MongoDB | Not enforced: the MongoDB update path does not run `state_machine` guards (including `require_signature`, `require_columns`, `require_reason` and `guard`). |
 | Status written by `action_triggers` | Not checked: a trigger that sets the status of a record (`update`, `then_set_parent`) does not go through `state_machine`, so no `guard` runs. |
 
 ---
@@ -1993,7 +1991,6 @@ Consequences:
 - **No double runs.** Three pods produce one run per slot.
 - **Missed slots are caught up once.** If the server was down at 01:00 and starts at 01:40, the 01:00 slot runs at 01:40 (within the default 1 h window). It does not run again after a second restart.
 - **Overlapping runs wait.** If a run is still holding the lease when the next slot is due, the new slot waits and retries every tick while it is inside its catch-up window.
-- The scheduler requires a **SQL backend** (PostgreSQL, MySQL, MSSQL, SQLite). On MongoDB the worker is not started and manual runs return `422`.
 - Disable the worker on a replica with `SCHEDULER_ENABLED=false`. For example, run jobs only on dedicated worker pods. Manual runs keep working there.
 
 ### 11b.10 Audit trail
@@ -2045,7 +2042,7 @@ Both require an admin JWT (see [§5b](#5b-operations-offline-init-hot-reload-que
 | `403` | Not an admin. |
 | `404` | Unknown schedule name. |
 | `409` | The schedule is already running (cron or another manual run). |
-| `422` | Run could not start (invalid `select`, `select` failed, MongoDB backend). |
+| `422` | Run could not start (invalid `select`, `select` failed). |
 
 ### 11b.12 Environment variables
 
@@ -2253,7 +2250,6 @@ Indirect writes (the last four rows) are recorded only when the **affected** ent
 
 ### 11c.4 Current limitations
 
-- **SQL backends only**: on MongoDB the table is not created and `GET /audit_trail` returns `501`.
 - **`action_triggers` `type: "sql"`** (free-form SQL statements) and `pre_process`/`post_process` `SQL:` formulas are **not** audited, because their effect cannot be determined generically. For GxP-relevant entities, use the `update` / `insert` / `insert_batch` / `create_via_route` actions instead.
 - `require_reason_when` applies to `PUT`/`PATCH` (including child rows changed through them); `POST`/`DELETE`/`IMPORT` record a reason when sent but never require one.
 - **Electronic signatures**:
@@ -2514,6 +2510,12 @@ Core / system endpoints:
 | `POST /login` | Authenticate, returns a JWT (see [§16](#16-authentication--authorization)). |
 | `POST /register` | Register a user (multipart). |
 | `GET /roles` | List roles. |
+| `POST /token/refresh` | Exchange a refresh token for a new access + refresh pair. |
+| `POST /logout` | Revoke the current token. |
+| `POST /auth/verify-password` | Re-authenticate and obtain an `X-Signature-Token` for a signed transition. |
+| `POST /email/send` | Queue an e-mail (needs Redis and `EMAIL_CONSUMER_ENABLED`). |
+| `GET /audit_trail` | Query the structured audit trail (see [§11c](#11c-structured-audit-trail-audit_trail--get-audit_trail)). |
+| `GET /livez` / `GET /readyz` | Liveness (no dependencies) / readiness (database and Redis). |
 | `GET /healthz` | Health check: `{ "status": "ok", "db": "up\|down", "db_type": "…" }`. Returns `503` if the DB is unreachable. |
 | `GET /metrics` | Prometheus‑format metrics. |
 | `POST /admin/reload` / `GET /admin/registry` | Hot reload / inspect the live configuration (admin). See [§5b](#5b-operations-offline-init-hot-reload-queues-webhooks-tokens). |
@@ -2586,7 +2588,13 @@ Flexurio ships a built‑in [MCP](https://modelcontextprotocol.io) server so AI 
 | `delete_record` | `DELETE /<route>/{id}` | destructive (soft/hard per `type_delete`) |
 | `run_procedure` | `PATCH /<route>` | destructive |
 | `validate_entity` | `GET /validate/<route>` | read‑only |
-| `health` | `GET /healthz` | read‑only |
+| `health` | `POST /token/refresh` | Exchange a refresh token for a new access + refresh pair. |
+| `POST /logout` | Revoke the current token. |
+| `POST /auth/verify-password` | Re-authenticate and obtain an `X-Signature-Token` for a signed transition. |
+| `POST /email/send` | Queue an e-mail (needs Redis and `EMAIL_CONSUMER_ENABLED`). |
+| `GET /audit_trail` | Query the structured audit trail (see [§11c](#11c-structured-audit-trail-audit_trail--get-audit_trail)). |
+| `GET /livez` / `GET /readyz` | Liveness (no dependencies) / readiness (database and Redis). |
+| `GET /healthz` | read‑only |
 
 Every tool publishes an `inputSchema` (JSON Schema 2020‑12, `entity` restricted to valid names), an `outputSchema`, and returns `structuredContent`. Mistakes the model can fix (unknown entity, bad arguments, validation or authorization failures) come back as results with `isError: true` plus a hint; only unknown tool names are JSON‑RPC errors. Write tools are hidden when `MCP_WRITE_TOOLS_ENABLED=false`, and a tool is hidden when no entity enables its operation.
 
@@ -2649,7 +2657,7 @@ MCP Inspector: `make mcp-inspect` (HTTP) or `npx @modelcontextprotocol/inspector
 | `RATE_LIMIT_MCP_PER_SEC` | `30` | Per‑IP limit for `/mcp` (overridden by `RATE_LIMIT_ALL_PER_SEC`). |
 | `MCP_STDIO_TOKEN` / `MCP_STDIO_EMAIL` | — | Identity for `mcp --stdio` (token wins). Not needed when `REQUIRE_AUTH=false`. |
 
-Metrics: `flx_mcp_requests`, `flx_mcp_tool_calls`, `flx_mcp_tool_errors` on `/metrics`. Build without MCP: `cargo build --release --no-default-features --features "mysql postgres sqlite mssql mongodb"`.
+Metrics: `flx_mcp_requests`, `flx_mcp_tool_calls`, `flx_mcp_tool_errors` on `/metrics`. Build without MCP: `cargo build --release --no-default-features --features "mysql postgres sqlite mssql"`.
 
 ---
 
@@ -2675,12 +2683,11 @@ Database backends are gated behind Cargo features so you can build a lean binary
 
 ```toml
 [features]
-default  = ["mysql", "postgres", "sqlite", "mssql", "mongodb", "mcp"]
+default  = ["mysql", "postgres", "sqlite", "mssql", "mcp"]
 mysql    = ["sqlx/mysql", "sqlx/chrono"]
 postgres = ["sqlx/postgres", "sqlx/chrono"]
 sqlite   = ["sqlx/sqlite", "sqlx/chrono"]
 mssql    = ["tiberius/chrono", "bb8"]
-mongodb  = ["dep:mongodb"]
 mcp      = ["dep:rmcp", ...]   # MCP server, see §18
 ```
 
@@ -2769,7 +2776,7 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 
 ---
 
-## 25. Query language, validation rules & hardening (v0.4.9)
+## 25. Query language, validation rules & hardening
 
 ### 25.1 Startup config lint (`CONFIG_LINT`)
 
@@ -2826,17 +2833,16 @@ If an entity has an integer column named `version`, every `PUT`/`PATCH` incremen
 
 ### 25.6 Write queue & cache semantics
 
-* `202 Accepted` is returned only after the job is durably `LPUSH`ed to Redis. `WRITE_QUEUE_FAST_ACK` is deprecated and ignored.
-* Workers use `BLMOVE` into a per-worker processing list and acknowledge after execution; in-flight jobs from a crashed process are re-queued at the next boot. Unparseable payloads go to `flx:wq:dlq`.
+* `202 Accepted` is returned only after the job is durably added to a Redis Stream (`XADD`). `WRITE_QUEUE_FAST_ACK` is deprecated and ignored.
+* Workers read through a consumer group (`XREADGROUP`) and `XACK` after execution; entries left pending by a crashed process are claimed by another worker after `WRITE_CLAIM_IDLE_MS`. Unparseable payloads go to `flx:wq:dlq`.
 * Read-cache operations against Redis are bounded by `REDIS_CACHE_TIMEOUT_MS` (default 100 ms) and the connection reconnects automatically.
 * L1 cache capacity is a byte budget (`L1_CACHE_MAX_BYTES`, default 256 MB) and is invalidated per route on writes.
 * Exports: `EXPORT_LIMIT_DEFAULT`, `EXPORT_LIMIT_MAX`, `EXPORT_CONCURRENCY` (excess requests get `503` + `Retry-After`).
 
 ### 25.7 Not implemented (documented for clarity)
 
-* `details[].update_strategy` values other than `"replace"`.
-* `action_triggers[].condition.expression` (use `field`/`operator`/`value`).
-* Row-level security / multi-tenancy, config hot reload, schema migrations beyond `CREATE TABLE IF NOT EXISTS`, OpenAPI generation, webhooks and scheduled triggers.
+* `action_triggers[].condition.expression` (use `field` with `from` / `to`).
+* Row-level security / multi-tenancy, schema migrations beyond `CREATE TABLE IF NOT EXISTS`, OpenAPI generation.
 
 ---
 

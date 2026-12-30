@@ -165,30 +165,28 @@ pub async fn reload(state: &AppState) -> Result<ReloadReport, String> {
 
     // ── DDL for new / changed entities (idempotent CREATE IF NOT EXISTS) ──
     let mut tables_generated = Vec::new();
-    if state.db_type != crate::model::DbType::Mongodb {
-        let ds = crate::storage::sql_store::SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-        for route in added.iter().chain(changed.iter()) {
-            let Some(schema) = loaded.schemas.get(route) else { continue };
-            let should_generate = if schema.table == "flx_users" || schema.table == "flx_roles" {
-                state.require_auth
-            } else {
-                schema.auto_generate
-            };
-            if !should_generate {
-                continue;
-            }
-            let mut with_collate = schema.as_ref().clone();
-            if with_collate.collate.trim().is_empty() && state.db_type == crate::model::DbType::Mysql {
-                with_collate.collate = state.default_collate.clone();
-            }
-            let (sql_table, sql_indexes) = crate::nocode::generate::generate_table(&ds, &with_collate);
-            let (ok, msg) =
-                crate::nocode::generate::execute_generate_table(route.clone(), state, sql_table, sql_indexes).await;
-            if !ok {
-                return Err(format!("table generation failed for '{}': {}", route, msg));
-            }
-            tables_generated.push(route.clone());
+    let ds = crate::storage::sql_store::SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+    for route in added.iter().chain(changed.iter()) {
+        let Some(schema) = loaded.schemas.get(route) else { continue };
+        let should_generate = if schema.table == "flx_users" || schema.table == "flx_roles" {
+            state.require_auth
+        } else {
+            schema.auto_generate
+        };
+        if !should_generate {
+            continue;
         }
+        let mut with_collate = schema.as_ref().clone();
+        if with_collate.collate.trim().is_empty() && state.db_type == crate::model::DbType::Mysql {
+            with_collate.collate = state.default_collate.clone();
+        }
+        let (sql_table, sql_indexes) = crate::nocode::generate::generate_table(&ds, &with_collate);
+        let (ok, msg) =
+            crate::nocode::generate::execute_generate_table(route.clone(), state, sql_table, sql_indexes).await;
+        if !ok {
+            return Err(format!("table generation failed for '{}': {}", route, msg));
+        }
+        tables_generated.push(route.clone());
     }
 
     // ── Swap ─────────────────────────────────────────────────────────────

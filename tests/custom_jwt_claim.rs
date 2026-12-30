@@ -6,6 +6,8 @@
 //! real server. PostgreSQL matters here: `user_id` is a BIGINT and has no implicit
 //! cast from a text parameter.
 
+mod common;
+
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -84,6 +86,10 @@ async fn start_server(query: &str) -> Server {
     )
     .unwrap();
     std::fs::write(dir.join("config").join("rules.json"), rules().to_string()).unwrap();
+    // The embedded entity does not open POST; this test assigns roles through it.
+    let mut roles: Value = serde_json::from_str(include_str!("../src/embedded/flx_roles.json")).unwrap();
+    roles["post"]["enable_method"] = json!(true);
+    std::fs::write(cfg.join("flx_roles.json"), roles.to_string()).unwrap();
     let profiles = entity(
         "cjc_user_profiles",
         &[("user_id", "bigint"), ("nip", "varchar(20)"), ("kind", "varchar(20)")],
@@ -97,17 +103,11 @@ async fn start_server(query: &str) -> Server {
     });
     std::fs::write(cfg.join("cjc_capas.json"), capas.to_string()).unwrap();
 
-    let (db_type, url_key, url) = match std::env::var("IT_DB_TYPE").ok().as_deref() {
-        Some("postgres") => ("postgres", "POSTGRES_URL", std::env::var("IT_DB_URL").expect("IT_DB_URL")),
-        Some("mysql") => ("mysql", "MYSQL_URL", std::env::var("IT_DB_URL").expect("IT_DB_URL")),
-        _ => ("sqlite", "SQLITE_URL", format!("sqlite://{}", dir.join("test.db").display())),
-    };
     let log_path = dir.join("server.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_flx-nocode-api"))
         .current_dir(&dir)
-        .env("DB_TYPE", db_type)
-        .env(url_key, url)
+        .envs(common::fresh_db(&dir).await)
         .env("LOC_CONFIG", dir.join("config"))
         .env("LOC_STATIC", dir.join("static"))
         .env("LOC_SEED", dir.join("seed"))

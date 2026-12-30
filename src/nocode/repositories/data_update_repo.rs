@@ -47,37 +47,6 @@ async fn validate_foreign_keys_batch_put(
 ) -> Result<(), String> {
     if fk_checks.is_empty() { return Ok(()); }
 
-    // MongoDB Implementation
-    if state.db_type == crate::model::DbType::Mongodb {
-         for (col, table, ref_col, val, type_data) in fk_checks {
-             let val_qv = match crate::nocode::pk_utils::dbparam_from_str_and_type(val, type_data) {
-                 DbParam::I64(n) => crate::storage::ast::Val::I64(n),
-                 DbParam::F64(f) => crate::storage::ast::Val::F64(f),
-                 DbParam::Bool(b) => crate::storage::ast::Val::Bool(b),
-                 DbParam::Null => crate::storage::ast::Val::Null,
-                 DbParam::Str(s) => crate::storage::ast::Val::Str(s),
-             };
-
-             let q = crate::storage::ast::Query::from(table.clone())
-                .select(vec![ref_col.clone()])
-                .r#where(QF::Eq(ref_col.clone(), val_qv))
-                .limit(1);
-                
-             // Note: tx is not used for Mongo read here, but we use state.store to query
-             // This assumes state.store is available and consistent with what we need.
-             // Wait, `tx` is passed but for Mongo we don't have real TX. 
-             // We can use state.store.query. However, this function signature expects `tx`.
-             // For Mongo, `MongoTxStore` just wraps `MongoStore`, so `tx` should work if it implements `TxStore`.
-             // But `TxStore` trait has `query`. So `tx.query(&q)` should work!
-             
-             let rows = tx.query(&q).await.map_err(|e| format!("Error validating FK (mongo): {}", e))?;
-             if rows.is_empty() {
-                 return Err(format!("Invalid foreign key value for column '{}' referencing table '{}'", col, table));
-             }
-        }
-        return Ok(());
-    }
-
     // Use SqlStore to build query safely
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
     let (union_sql, params) = ds.preview_validate_fk_batch(fk_checks)
@@ -455,47 +424,6 @@ pub async fn validate_unique_constraints_batch_put(
     }
 
     if unique_checks.is_empty() { return Ok(()); }
-
-    // MongoDB Implementation
-    if state.db_type == crate::model::DbType::Mongodb {
-        for check in unique_checks {
-            let mut filters = Vec::new();
-            for (col, param) in check.columns {
-                 let val = match param {
-                     DbParam::Str(s) => QV::Str(s),
-                     DbParam::I64(i) => QV::I64(i),
-                     DbParam::F64(f) => QV::F64(f),
-                     DbParam::Bool(b) => QV::Bool(b),
-                     DbParam::Null => QV::Null,
-                     // _ => QV::Null, // Unreachable
-                 };
-                 filters.push(QF::Eq(col, val));
-            }
-            if filters.is_empty() { continue; }
-            
-            // Exclude self (PK)
-            let (pk_col, pk_param) = pk_info.clone();
-            let pk_val = match pk_param {
-                 DbParam::Str(s) => QV::Str(s),
-                 DbParam::I64(i) => QV::I64(i),
-                 DbParam::F64(f) => QV::F64(f),
-                 DbParam::Bool(b) => QV::Bool(b),
-                 _ => QV::Null,
-            };
-            filters.push(QF::Ne(pk_col.to_string(), pk_val));
-            
-            let q = crate::storage::ast::Query::from(table.to_string())
-                .select(vec!["_id".to_string()])
-                .r#where(QF::And(filters))
-                .limit(1);
-            
-            let rows = tx.query(&q).await.map_err(|e| format!("Error validating Unique (mongo): {}", e))?;
-            if !rows.is_empty() {
-                 return Err(format!("Unique constraint violation on index: {}", check.index_name));
-            }
-        }
-        return Ok(());
-    }
 
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
     let (union_sql, params) = ds.preview_validate_unique_batch(
@@ -1008,688 +936,591 @@ pub async fn perform_update(
     }
 
     // Compile AST update (Pre-check)
-    if state.db_type != crate::model::DbType::Mongodb {
-        let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-        let pk_values = parse_pk_values(id_raw);
-        let mut filter = build_pk_filter(&table_schema.primary_key.columns, &pk_values)?;
-        
-        // Ensure not deleted
-        if table_schema.columns.iter().any(|c| c.name == "deleted_at") {
-            filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
-        }
-        
-        match ds.preview_update_with(&table_schema.table, Some(&filter), &update_fields) {
-            Ok((s_sql, params_compiled)) => {
-                if *crate::ISDEBUG {
-                    log_output("QUERY", "PUT(AST)", route, s_sql.clone(), true);
-                    log_output_lazy("PARAM", "PUT(AST)", route, || format!("{:?}", params_compiled), true);
-                }
-            },
-            Err(e) => return Err(format!("Error compiling AST UPDATE: {}", e)),
-        }
+    let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+    let pk_values = parse_pk_values(id_raw);
+    let mut filter = build_pk_filter(&table_schema.primary_key.columns, &pk_values)?;
+    
+    // Ensure not deleted
+    if table_schema.columns.iter().any(|c| c.name == "deleted_at") {
+        filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
+    }
+    
+    match ds.preview_update_with(&table_schema.table, Some(&filter), &update_fields) {
+        Ok((s_sql, params_compiled)) => {
+            if *crate::ISDEBUG {
+                log_output("QUERY", "PUT(AST)", route, s_sql.clone(), true);
+                log_output_lazy("PARAM", "PUT(AST)", route, || format!("{:?}", params_compiled), true);
+            }
+        },
+        Err(e) => return Err(format!("Error compiling AST UPDATE: {}", e)),
     }
 
     // Transaction
-    if state.db_type != crate::model::DbType::Mongodb {
-        let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
-        
-        let pk_cols = &table_schema.primary_key.columns;
-        let pk_col_first = pk_cols.first().cloned().unwrap_or_else(|| "id".to_string());
-        let pk_meta = table_schema.columns.iter().find(|c| c.name == pk_col_first);
-        let pk_param = if let Some(m) = pk_meta { dbparam_from_value_and_type(&serde_json::json!(id_raw), Some(m)) } else { DbParam::Str(id_raw.to_string()) };
+    let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
+    
+    let pk_cols = &table_schema.primary_key.columns;
+    let pk_col_first = pk_cols.first().cloned().unwrap_or_else(|| "id".to_string());
+    let pk_meta = table_schema.columns.iter().find(|c| c.name == pk_col_first);
+    let pk_param = if let Some(m) = pk_meta { dbparam_from_value_and_type(&serde_json::json!(id_raw), Some(m)) } else { DbParam::Str(id_raw.to_string()) };
 
-        // Fetch pre-update record state for triggers, state machine, and conditional evaluation
-        let mut old_record: serde_json::Map<String, Value> = serde_json::Map::new();
-        // Lock the row for the rest of the transaction so two concurrent updates
-        // (status transitions, locked_when checks, version bumps) serialise instead
-        // of both passing their checks against the same stale snapshot.
-        let (pk_where, pk_params) = crate::nocode::pk_utils::pk_where_clause(table_schema, id_raw);
-        let built_select_current = crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str());
-        // A failed fetch must not be ignored: an empty `old_record` makes the
-        // state-machine and `locked_when` guards below pass vacuously.
-        match tx.raw_sql(&built_select_current, pk_params).await {
-            Ok(rows) => {
-                if let Some(Value::Object(map)) = rows.into_iter().next() {
-                    old_record = map;
-                }
-            }
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(format!("Error reading current record: {}", e));
+    // Fetch pre-update record state for triggers, state machine, and conditional evaluation
+    let mut old_record: serde_json::Map<String, Value> = serde_json::Map::new();
+    // Lock the row for the rest of the transaction so two concurrent updates
+    // (status transitions, locked_when checks, version bumps) serialise instead
+    // of both passing their checks against the same stale snapshot.
+    let (pk_where, pk_params) = crate::nocode::pk_utils::pk_where_clause(table_schema, id_raw);
+    let built_select_current = crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str());
+    // A failed fetch must not be ignored: an empty `old_record` makes the
+    // state-machine and `locked_when` guards below pass vacuously.
+    match tx.raw_sql(&built_select_current, pk_params).await {
+        Ok(rows) => {
+            if let Some(Value::Object(map)) = rows.into_iter().next() {
+                old_record = map;
             }
         }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(format!("Error reading current record: {}", e));
+        }
+    }
 
-        // 0. Optimistic locking on a `version` column (if the entity has one).
-        //    - client may send `If-Match: <n>` (service copies it to body.__expected_version__)
-        //      or `version` in the body; mismatch with the current row -> 409.
-        //    - the UPDATE itself is guarded with `AND version = <current>` and bumps it,
-        //      so two writers racing after the same read cannot both succeed.
-        let mut version_guard: Option<(String, i64)> = None;
-        if let Some(vc) = table_schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case("version")).map(|c| c.name.clone()) {
-            let current = old_record.get(&vc).and_then(json_to_i64);
-            let expected = body
-                .get("__expected_version__")
-                .or_else(|| body.get(&vc))
-                .and_then(json_to_i64);
-            if let (Some(exp), Some(cur)) = (expected, current)
-                && exp != cur
-            {
-                let _ = tx.rollback().await;
-                return Err(format!(
-                    "{}record {} is at version {}, request expected {}",
-                    CONFLICT_PREFIX, id_raw, cur, exp
-                ));
-            }
-            let next = current.unwrap_or(0) + 1;
-            patch_fields.insert(vc.clone(), Value::from(next));
-            if let Some(cur) = current {
-                version_guard = Some((vc, cur));
+    // 0. Optimistic locking on a `version` column (if the entity has one).
+    //    - client may send `If-Match: <n>` (service copies it to body.__expected_version__)
+    //      or `version` in the body; mismatch with the current row -> 409.
+    //    - the UPDATE itself is guarded with `AND version = <current>` and bumps it,
+    //      so two writers racing after the same read cannot both succeed.
+    let mut version_guard: Option<(String, i64)> = None;
+    if let Some(vc) = table_schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case("version")).map(|c| c.name.clone()) {
+        let current = old_record.get(&vc).and_then(json_to_i64);
+        let expected = body
+            .get("__expected_version__")
+            .or_else(|| body.get(&vc))
+            .and_then(json_to_i64);
+        if let (Some(exp), Some(cur)) = (expected, current)
+            && exp != cur
+        {
+            let _ = tx.rollback().await;
+            return Err(format!(
+                "{}record {} is at version {}, request expected {}",
+                CONFLICT_PREFIX, id_raw, cur, exp
+            ));
+        }
+        let next = current.unwrap_or(0) + 1;
+        patch_fields.insert(vc.clone(), Value::from(next));
+        if let Some(cur) = current {
+            version_guard = Some((vc, cur));
+        }
+    }
+
+    // 1-2. state_machine transition guard + locked_when immutability lock
+    //      (shared with the cron scheduler, see `check_transition_guards`).
+    let guard_outcome = match check_transition_guards_detailed(table_schema, &old_record, &patch_fields, transition_caller) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    };
+
+    // 1b. Electronic signature auto-fill (`require_signature`):
+    //     Populate server-authoritative `by_column`, `at_column`, and
+    //     `meaning_column` AFTER `locked_when` so the client cannot spoof
+    //     them or sneak extra columns past `locked_when`.
+    let mut applied_signature_with_at: Option<(AppliedSignature, String)> = None;
+    let mut pg_timestamp_at_col: Option<(String, String)> = None;
+    if let Some(sig) = guard_outcome.applied_signature {
+        let now_utc = chrono::Utc::now();
+        let signed_at_iso = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let signed_at_sql = now_utc.format("%Y-%m-%d %H:%M:%S").to_string();
+
+        if let Some(col) = &sig.meaning_column {
+            patch_fields.insert(col.clone(), Value::String(sig.meaning.clone()));
+        }
+        if let Some(col) = &sig.by_column {
+            let td = table_schema
+                .columns
+                .iter()
+                .find(|c| c.name == *col)
+                .map(|c| c.type_data.as_str())
+                .unwrap_or("varchar");
+            patch_fields.insert(
+                col.clone(),
+                crate::nocode::pk_utils::json_value_from_str_and_type(&sig.signer_identity, td),
+            );
+        }
+        if let Some(col) = &sig.at_column {
+            let td = table_schema
+                .columns
+                .iter()
+                .find(|c| c.name == *col)
+                .map(|c| c.type_data.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_temporal = td.contains("timestamp") || td.contains("datetime") || td == "date";
+            if is_temporal && state.db_type == crate::model::DbType::Postgres {
+                pg_timestamp_at_col = Some((col.clone(), signed_at_iso.clone()));
+            } else if is_temporal {
+                patch_fields.insert(col.clone(), Value::String(signed_at_sql));
+            } else {
+                patch_fields.insert(col.clone(), Value::String(signed_at_iso.clone()));
             }
         }
+        applied_signature_with_at = Some((sig, signed_at_iso));
+    }
 
-        // 1-2. state_machine transition guard + locked_when immutability lock
-        //      (shared with the cron scheduler, see `check_transition_guards`).
-        let guard_outcome = match check_transition_guards_detailed(table_schema, &old_record, &patch_fields, transition_caller) {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
-        };
-
-        // 1b. Electronic signature auto-fill (`require_signature`):
-        //     Populate server-authoritative `by_column`, `at_column`, and
-        //     `meaning_column` AFTER `locked_when` so the client cannot spoof
-        //     them or sneak extra columns past `locked_when`.
-        let mut applied_signature_with_at: Option<(AppliedSignature, String)> = None;
-        let mut pg_timestamp_at_col: Option<(String, String)> = None;
-        if let Some(sig) = guard_outcome.applied_signature {
-            let now_utc = chrono::Utc::now();
-            let signed_at_iso = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let signed_at_sql = now_utc.format("%Y-%m-%d %H:%M:%S").to_string();
-
-            if let Some(col) = &sig.meaning_column {
-                patch_fields.insert(col.clone(), Value::String(sig.meaning.clone()));
-            }
-            if let Some(col) = &sig.by_column {
-                let td = table_schema
-                    .columns
-                    .iter()
-                    .find(|c| c.name == *col)
-                    .map(|c| c.type_data.as_str())
-                    .unwrap_or("varchar");
-                patch_fields.insert(
-                    col.clone(),
-                    crate::nocode::pk_utils::json_value_from_str_and_type(&sig.signer_identity, td),
-                );
-            }
-            if let Some(col) = &sig.at_column {
-                let td = table_schema
-                    .columns
-                    .iter()
-                    .find(|c| c.name == *col)
-                    .map(|c| c.type_data.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let is_temporal = td.contains("timestamp") || td.contains("datetime") || td == "date";
-                if is_temporal && state.db_type == crate::model::DbType::Postgres {
-                    pg_timestamp_at_col = Some((col.clone(), signed_at_iso.clone()));
-                } else if is_temporal {
-                    patch_fields.insert(col.clone(), Value::String(signed_at_sql));
-                } else {
-                    patch_fields.insert(col.clone(), Value::String(signed_at_iso.clone()));
-                }
-            }
-            applied_signature_with_at = Some((sig, signed_at_iso));
-        }
-
-        // 1c. `require_reason`: store the reason after `locked_when`, like the
-        //     signature columns, and use it as the audit reason of this request.
-        let applied_reason = guard_outcome.applied_reason;
-        if let Some(AppliedReason { text, column: Some(col) }) = &applied_reason {
-            let value = Value::String(text.clone());
-            if let Some(meta) = table_schema.columns.iter().find(|c| c.name == *col)
-                && let Err(e) = crate::nocode::field_rules::validate_field_message(meta, &value)
-            {
-                let _ = tx.rollback().await;
-                return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
-            }
-            patch_fields.insert(col.clone(), value);
-        }
-        let audit_ctx = crate::nocode::audit_trail::AuditContext {
-            reason: applied_reason.as_ref().map(|r| r.text.as_str()).or(audit_ctx.reason),
-            ..audit_ctx
-        };
-
-        // 2b. CPOB audit_trail: enforce `require_reason_when` before writing.
-        //     Skipped when `old_record` is empty (non-existent row will return 404 below).
-        if !old_record.is_empty()
-            && crate::nocode::audit_trail::is_enabled(table_schema)
-            && let Err(e) = crate::nocode::audit_trail::check_require_reason_on_patch(
-                table_schema,
-                &old_record,
-                &patch_fields,
-                audit_ctx.reason,
-            )
+    // 1c. `require_reason`: store the reason after `locked_when`, like the
+    //     signature columns, and use it as the audit reason of this request.
+    let applied_reason = guard_outcome.applied_reason;
+    if let Some(AppliedReason { text, column: Some(col) }) = &applied_reason {
+        let value = Value::String(text.clone());
+        if let Some(meta) = table_schema.columns.iter().find(|c| c.name == *col)
+            && let Err(e) = crate::nocode::field_rules::validate_field_message(meta, &value)
         {
             let _ = tx.rollback().await;
             return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
         }
+        patch_fields.insert(col.clone(), value);
+    }
+    let audit_ctx = crate::nocode::audit_trail::AuditContext {
+        reason: applied_reason.as_ref().map(|r| r.text.as_str()).or(audit_ctx.reason),
+        ..audit_ctx
+    };
 
-        // Batch FK Validation
-        if !fk_checks.is_empty() {
-             if let Err(e) = validate_foreign_keys_batch_put(state, &mut *tx, &fk_checks).await {
-                 let _ = tx.rollback().await;
-                 return Err(e);
-             }
-        }
+    // 2b. CPOB audit_trail: enforce `require_reason_when` before writing.
+    //     Skipped when `old_record` is empty (non-existent row will return 404 below).
+    if !old_record.is_empty()
+        && crate::nocode::audit_trail::is_enabled(table_schema)
+        && let Err(e) = crate::nocode::audit_trail::check_require_reason_on_patch(
+            table_schema,
+            &old_record,
+            &patch_fields,
+            audit_ctx.reason,
+        )
+    {
+        let _ = tx.rollback().await;
+        return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
+    }
 
-        // Unique Validation
-        if !table_schema.indexes.is_empty() {
-            let affected: Vec<&Index> = table_schema.indexes.iter().filter(|ix| ix.unique && ix.columns.iter().any(|c| patch_fields.contains_key(c))).collect();
-            
-            if !affected.is_empty() {
-                // Fetch missing values
-                use std::collections::HashSet;
-                let mut needed: HashSet<String> = HashSet::new();
-                for ix in &affected {
-                     for c in &ix.columns {
-                         if !patch_fields.contains_key(c) { needed.insert(c.clone()); }
-                     }
-                }
+    // Batch FK Validation
+    if !fk_checks.is_empty() {
+         if let Err(e) = validate_foreign_keys_batch_put(state, &mut *tx, &fk_checks).await {
+             let _ = tx.rollback().await;
+             return Err(e);
+         }
+    }
 
-                let mut effective_values = patch_fields.clone();
-                if !needed.is_empty() {
-                    let cols: Vec<String> = needed.iter().cloned().collect();
-                    let select_sql = format!("SELECT {} FROM {} WHERE {} = ?", cols.join(","), table_schema.table, pk_col_first);
-                    
-                    match tx.raw_sql(&select_sql, vec![pk_param.clone()]).await {
-                         Ok(rows) => {
-                             if let Some(row) = rows.first() {
-                                 for c in cols {
-                                     if let Some(v) = row.get(&c) { effective_values.insert(c.clone(), v.clone()); }
-                                 }
-                             }
-                         }
-                         Err(e) => {
-                             let _ = tx.rollback().await;
-                             return Err(format!("Error preloading values for unique check: {}", e));
-                         }
-                    }
-                }
+    // Unique Validation
+    if !table_schema.indexes.is_empty() {
+        let affected: Vec<&Index> = table_schema.indexes.iter().filter(|ix| ix.unique && ix.columns.iter().any(|c| patch_fields.contains_key(c))).collect();
+        
+        if !affected.is_empty() {
+            // Fetch missing values
+            use std::collections::HashSet;
+            let mut needed: HashSet<String> = HashSet::new();
+            for ix in &affected {
+                 for c in &ix.columns {
+                     if !patch_fields.contains_key(c) { needed.insert(c.clone()); }
+                 }
+            }
+
+            let mut effective_values = patch_fields.clone();
+            if !needed.is_empty() {
+                let cols: Vec<String> = needed.iter().cloned().collect();
+                let select_sql = format!("SELECT {} FROM {} WHERE {} = ?", cols.join(","), table_schema.table, pk_col_first);
                 
-                if let Err(msg) = validate_unique_constraints_batch_put(state, &mut *tx, &table_schema.table, &table_schema.indexes, &table_schema.columns, &effective_values, (&pk_col_first, pk_param)).await {
-                     let _ = tx.rollback().await;
-                     return Err(msg);
+                match tx.raw_sql(&select_sql, vec![pk_param.clone()]).await {
+                     Ok(rows) => {
+                         if let Some(row) = rows.first() {
+                             for c in cols {
+                                 if let Some(v) = row.get(&c) { effective_values.insert(c.clone(), v.clone()); }
+                             }
+                         }
+                     }
+                     Err(e) => {
+                         let _ = tx.rollback().await;
+                         return Err(format!("Error preloading values for unique check: {}", e));
+                     }
                 }
             }
-        }
-
-        // Ensure path PK columns (and `id`) are available to `{request.*}` placeholders
-        // even when the PUT/PATCH JSON body omits them.
-        let formula_body: std::borrow::Cow<'_, Value> = {
-            let pk_vals = parse_pk_values(id_raw);
-            let needs_pk = body.as_object().is_some_and(|m| {
-                !m.contains_key("id")
-                    || table_schema
-                        .primary_key
-                        .columns
-                        .iter()
-                        .any(|c| !m.contains_key(c))
-            });
-            if needs_pk {
-                let mut m = body.as_object().cloned().unwrap_or_default();
-                for (col, val) in table_schema.primary_key.columns.iter().zip(pk_vals.iter()) {
-                    m.entry(col.clone()).or_insert_with(|| Value::String(val.clone()));
-                }
-                m.entry("id".to_string()).or_insert_with(|| Value::String(id_raw.to_string()));
-                std::borrow::Cow::Owned(Value::Object(m))
-            } else {
-                std::borrow::Cow::Borrowed(body)
-            }
-        };
-
-        // Validate Data Formula (API based)
-        if table_schema.put.validate_data.starts_with("API:") {
-             if let Err(e) = crate::nocode::validate::validate_api_formula(&table_schema.put.validate_data, formula_body.as_ref(), auth_token.as_deref(), claims).await {
+            
+            if let Err(msg) = validate_unique_constraints_batch_put(state, &mut *tx, &table_schema.table, &table_schema.indexes, &table_schema.columns, &effective_values, (&pk_col_first, pk_param)).await {
                  let _ = tx.rollback().await;
-                 return Err(e);
-             }
-        }
-
-        // Validate Data Formula
-        if table_schema.put.validate_data.contains("SQL:") {
-             match crate::database::state::build_sql_and_params_from_formula_with_claims(&table_schema.put.validate_data, formula_body.as_ref(), claims) {
-                 Ok((built_sql, params)) => {
-                     match tx.raw_sql(&built_sql, params).await {
-                         Ok(row) => {
-                             if row.is_empty() || !crate::helpers::validation_row_is_truthy(&row[0]).unwrap_or(false) {
-                                 let _ = tx.rollback().await;
-                                 return Err("Validation data from table is not valid/empty".to_string());
-                             }
-                         }
-                         Err(e) => {
-                             let _ = tx.rollback().await;
-                             return Err(format!("Error in validation_data: {}", e));
-                         }
-                     }
-                 }
-                 Err(e) => {
-                     let _ = tx.rollback().await;
-                     return Err(format!("Error building validation formula: {}", e));
-                 }
-             }
-        }
-
-        // Pre-Process
-        if table_schema.put.pre_process.contains("SQL:") {
-            if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.put.pre_process.clone(), formula_body.as_ref(), route, claims).await {
-                let _ = tx.rollback().await;
-                return Err(format!("Error in pre-process: {}", err));
+                 return Err(msg);
             }
         }
+    }
 
-        // Execute Update
-        let pk_values = parse_pk_values(id_raw);
-        let mut filter = build_pk_filter(&table_schema.primary_key.columns, &pk_values)?;
-
-        // Ensure not deleted
-        if table_schema.columns.iter().any(|c| c.name == "deleted_at") {
-            filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
+    // Ensure path PK columns (and `id`) are available to `{request.*}` placeholders
+    // even when the PUT/PATCH JSON body omits them.
+    let formula_body: std::borrow::Cow<'_, Value> = {
+        let pk_vals = parse_pk_values(id_raw);
+        let needs_pk = body.as_object().is_some_and(|m| {
+            !m.contains_key("id")
+                || table_schema
+                    .primary_key
+                    .columns
+                    .iter()
+                    .any(|c| !m.contains_key(c))
+        });
+        if needs_pk {
+            let mut m = body.as_object().cloned().unwrap_or_default();
+            for (col, val) in table_schema.primary_key.columns.iter().zip(pk_vals.iter()) {
+                m.entry(col.clone()).or_insert_with(|| Value::String(val.clone()));
+            }
+            m.entry("id".to_string()).or_insert_with(|| Value::String(id_raw.to_string()));
+            std::borrow::Cow::Owned(Value::Object(m))
+        } else {
+            std::borrow::Cow::Borrowed(body)
         }
-        if let Some((vc, cur)) = &version_guard {
-            filter = QF::And(vec![filter, QF::Eq(vc.clone(), QV::I64(*cur))]);
-        }
-        
-        // Convert Map to json Value for DB update
-        let doc_json = Value::Object(patch_fields.clone()); 
-        
-        match tx.update(&table_schema.table, Some(filter), doc_json).await {
-             Ok(0) if version_guard.is_some() => {
-                 let _ = tx.rollback().await;
-                 Err(format!("{}record {} was modified concurrently, reload and retry", CONFLICT_PREFIX, id_raw))
-             }
-             Ok(0) => {
-                 let _ = tx.rollback().await;
-                 Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw))
-             }
-             Ok(_) => {
-                 let mut final_patch = patch_fields;
+    };
 
-                 // On PostgreSQL, `tx.update` binds strings as TEXT which cannot be
-                 // implicitly cast into TIMESTAMP/DATETIME columns; stamp `at_column`
-                 // with `CURRENT_TIMESTAMP` inside the same transaction.
-                 if let Some((ref at_col, ref iso)) = pg_timestamp_at_col {
-                     let ds_pg = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-                     let pk_vals_pg = parse_pk_values(id_raw);
-                     if let Ok(pk_f) = build_pk_filter(&table_schema.primary_key.columns, &pk_vals_pg)
-                         && let Ok((pg_sql, pg_params)) = ds_pg.preview_update_with(
-                             &table_schema.table,
-                             Some(&pk_f),
-                             &[(at_col.clone(), InsertValue::Raw(state.query_converter.datetime_now.clone()))],
-                         )
-                     {
-                         if let Err(e) = tx.raw_execute(&pg_sql, pg_params).await {
+    // Validate Data Formula (API based)
+    if table_schema.put.validate_data.starts_with("API:") {
+         if let Err(e) = crate::nocode::validate::validate_api_formula(&table_schema.put.validate_data, formula_body.as_ref(), auth_token.as_deref(), claims).await {
+             let _ = tx.rollback().await;
+             return Err(e);
+         }
+    }
+
+    // Validate Data Formula
+    if table_schema.put.validate_data.contains("SQL:") {
+         match crate::database::state::build_sql_and_params_from_formula_with_claims(&table_schema.put.validate_data, formula_body.as_ref(), claims) {
+             Ok((built_sql, params)) => {
+                 match tx.raw_sql(&built_sql, params).await {
+                     Ok(row) => {
+                         if row.is_empty() || !crate::helpers::validation_row_is_truthy(&row[0]).unwrap_or(false) {
                              let _ = tx.rollback().await;
-                             return Err(format!("Error stamping signature timestamp: {}", e));
-                         }
-                         final_patch.insert(at_col.clone(), Value::String(iso.clone()));
-                     }
-                 }
-
-                 // Sync Details inside transaction (replace / upsert / append)
-                 let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-                 for batch in &mut prepared_details {
-                     if !batch.target_table.is_empty() && !batch.foreign_key_column.is_empty() {
-                         let parent_key_str = batch
-                             .parent_key_column
-                             .as_deref()
-                             .filter(|c| !c.is_empty() && *c != "id")
-                             .and_then(|col| {
-                                 final_patch
-                                     .get(col)
-                                     .or_else(|| old_record.get(col))
-                                     .map(json_val_to_pk_str)
-                                     .filter(|s| !s.is_empty())
-                             })
-                             .unwrap_or_else(|| id_raw.to_string());
-
-                         // CPOB audit trail for the detail entity: snapshot child rows
-                         // before the sync, diff against the final rows afterwards.
-                         let detail_audit = crate::nocode::audit_trail::audit_target_for_table(&batch.target_table);
-                         let detail_before = match &detail_audit {
-                             Some(t) => {
-                                 let fk_val = crate::nocode::audit_trail::typed_key_value(&parent_key_str, &batch.fk_type_data);
-                                 match crate::nocode::audit_trail::select_rows_where_eq(&mut *tx, t, &batch.foreign_key_column, &fk_val).await {
-                                     Ok(rows) => rows,
-                                     Err(e) => {
-                                         let _ = tx.rollback().await;
-                                         return Err(format!("Error recording audit trail: {}", e));
-                                     }
-                                 }
-                             }
-                             None => Vec::new(),
-                         };
-
-                         match sync_detail_batch_in_tx(
-                             state,
-                             &ds,
-                             &mut *tx,
-                             batch,
-                             &parent_key_str,
-                             actor_id,
-                         )
-                         .await
-                         {
-                             Ok(final_rows) => {
-                                 if let Some(t) = &detail_audit
-                                     && let Err(e) = crate::nocode::audit_trail::record_snapshot_diff_in_tx(
-                                         &mut *tx,
-                                         t,
-                                         &detail_before,
-                                         &final_rows,
-                                         crate::nocode::audit_trail::DETAIL_ACTIONS,
-                                         &audit_ctx,
-                                         true,
-                                     )
-                                     .await
-                                 {
-                                     let _ = tx.rollback().await;
-                                     return Err(if e.starts_with(crate::nocode::audit_trail::REASON_REQUIRED_PREFIX) {
-                                         format!("{}{}", BAD_REQUEST_PREFIX, e)
-                                     } else {
-                                         e
-                                     });
-                                 }
-                                 final_patch.insert(batch.field.clone(), Value::Array(final_rows));
-                             }
-                             Err(e) => {
-                                 let _ = tx.rollback().await;
-                                 return Err(e);
-                             }
+                             return Err("Validation data from table is not valid/empty".to_string());
                          }
                      }
-                 }
-
-                 // `transitions[].guard`: SQL conditions over the updated record and its
-                 // (already synced) child rows. All failing messages are returned at once.
-                 if !guard_outcome.guards.is_empty() {
-                     let mut new_record = old_record.clone();
-                     for (k, v) in &final_patch {
-                         new_record.insert(k.clone(), v.clone());
-                     }
-                     let rejected = match crate::nocode::transition_guard::failed_messages(
-                         &mut *tx,
-                         state.db_type.as_str(),
-                         table_schema,
-                         &guard_outcome.guards,
-                         &new_record,
-                         formula_body.as_ref(),
-                         claims,
-                     )
-                     .await
-                     {
-                         Ok(failed) if failed.is_empty() => None,
-                         Ok(failed) => Some(format!(
-                             "{}{}",
-                             BAD_REQUEST_PREFIX,
-                             failed.join(crate::nocode::transition_guard::MESSAGE_SEPARATOR)
-                         )),
-                         Err(e) => Some(e),
-                     };
-                     if let Some(e) = rejected {
+                     Err(e) => {
                          let _ = tx.rollback().await;
-                         return Err(e);
+                         return Err(format!("Error in validation_data: {}", e));
                      }
                  }
-
-                 // Execute Action Triggers
-                 let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
-                 if !table_schema.action_triggers.is_empty() {
-                     let mut new_record = old_record.clone();
-                     for (k, v) in &final_patch {
-                         new_record.insert(k.clone(), v.clone());
-                     }
-
-                     let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token.as_deref(), 0);
-                     let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
-                         parent_table: &table_schema.table,
-                         parent_pk: id_raw,
-                         old_record: &old_record,
-                         new_record: &new_record,
-                         request_body: formula_body.as_ref(),
-                         actor_id,
-                         claims,
-                         env: Some(&env),
-                     };
-
-                     match crate::nocode::trigger_engine::execute_triggers_audited(
-                         state.db_type.clone(),
-                         &mut *tx,
-                         table_schema,
-                         &trigger_ctx,
-                         "on_update",
-                         &crate::nocode::trigger_engine::TriggerAudit::from_ctx(&audit_ctx),
-                     ).await {
-                         Ok(executed) => {
-                             for trig_name in executed {
-                                 crate::audit::write_audit(&crate::audit::AuditEntry {
-                                     at: chrono::Local::now().to_rfc3339(),
-                                     actor_id: actor_id.unwrap_or("system").to_string(),
-                                     action: "TRIGGER",
-                                     route: &format!("{}:{}", route, trig_name),
-                                     id: Some(id_raw),
-                                     ip: None,
-                                 });
-                             }
-                         }
-                         Err(err) => {
-                             let _ = tx.rollback().await;
-                             return Err(crate::nocode::trigger_engine::wrap_error("Action trigger failed", &err));
-                         }
-                     }
-                     effects = env.into_effects();
-                 }
-
-                 // Post-Process (legacy SQL formula)
-                 if table_schema.put.post_process.contains("SQL:") {
-                     if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(
-                         &mut *tx,
-                         table_schema.put.post_process.clone(),
-                         formula_body.as_ref(),
-                         route,
-                         claims,
-                     ).await {
-                         let _ = tx.rollback().await;
-                         return Err(format!("Error in post-process: {}", err));
-                     }
-                 }
-
-                 if !table_schema.webhooks.is_empty() {
-                     let mut new_record = old_record.clone();
-                     for (k, v) in &final_patch {
-                         new_record.insert(k.clone(), v.clone());
-                     }
-                     new_record.extend(effects.parent_patch.clone());
-                     if let Err(e) = crate::nocode::outbox::enqueue_in_tx(
-                         &mut *tx, table_schema, route, "on_update", id_raw, actor_id, &new_record, Some(&old_record),
-                     ).await {
-                         let _ = tx.rollback().await;
-                         return Err(format!("Error queueing webhook: {}", e));
-                     }
-                 }
-
-                 // CPOB structured audit trail: one row per changed tracked column,
-                 // committed atomically inside the same transaction.
-                 if crate::nocode::audit_trail::is_enabled(table_schema) {
-                     let mut new_record = old_record.clone();
-                     for (k, v) in &final_patch {
-                         new_record.insert(k.clone(), v.clone());
-                     }
-                     let changes = crate::nocode::audit_trail::compute_diff(
-                         table_schema,
-                         &old_record,
-                         &new_record,
-                     );
-                     if let Err(e) = crate::nocode::audit_trail::check_require_reason(
-                         table_schema,
-                         &changes,
-                         audit_ctx.reason,
-                     ) {
-                         let _ = tx.rollback().await;
-                         return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
-                     }
-                     if let Err(e) = crate::nocode::audit_trail::record_update_in_tx(
-                         &mut *tx,
-                         table_schema,
-                         route,
-                         id_raw,
-                         &changes,
-                         &audit_ctx,
-                     )
-                     .await
-                     {
-                         let _ = tx.rollback().await;
-                         return Err(format!("Error recording audit trail: {}", e));
-                     }
-                 }
-
-                 // GxP electronic signature audit row: always written atomically inside
-                 // the same transaction whenever a `require_signature` transition runs.
-                 if let Some((ref sig, ref signed_at_iso)) = applied_signature_with_at
-                     && let Err(e) = crate::nocode::audit_trail::record_signature_in_tx(
-                         &mut *tx,
-                         table_schema,
-                         route,
-                         id_raw,
-                         &sig.field,
-                         &sig.old_status,
-                         &sig.new_status,
-                         &sig.meaning,
-                         &sig.actor_id,
-                         sig.actor_custom.as_deref(),
-                         audit_ctx.reason,
-                         audit_ctx.request_id,
-                         signed_at_iso,
-                     )
-                     .await
-                 {
-                     let _ = tx.rollback().await;
-                     return Err(format!("Error recording signature audit trail: {}", e));
-                 }
-
-                 tx.commit()
-                     .await
-                     .map_err(|e| format!("Error committing transaction: {}", e))?;
-
-                 crate::database::state::invalidate_routes(state, &effects.touched_routes).await;
-                 // Written back by triggers (`then_set_parent`), audited there as TRIGGER_UPDATE.
-                 final_patch.extend(effects.parent_patch);
-
-                 // Single-use signature token: revoke `jti` after the signed transition commits.
-                 if let Some((ref sig, _)) = applied_signature_with_at {
-                     crate::auth::revoke_jti(&sig.jti, sig.exp);
-                 }
-
-                 Ok(("Data updated successfully".to_string(), 1, Value::Object(final_patch)))
              }
              Err(e) => {
                  let _ = tx.rollback().await;
-                 Err(format!("Error NCO-PUT: {}", e))
+                 return Err(format!("Error building validation formula: {}", e));
              }
+         }
+    }
+
+    // Pre-Process
+    if table_schema.put.pre_process.contains("SQL:") {
+        if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.put.pre_process.clone(), formula_body.as_ref(), route, claims).await {
+            let _ = tx.rollback().await;
+            return Err(format!("Error in pre-process: {}", err));
         }
+    }
 
+    // Execute Update
+    let pk_values = parse_pk_values(id_raw);
+    let mut filter = build_pk_filter(&table_schema.primary_key.columns, &pk_values)?;
 
-    } else {
-        // Mongo Path with Validation
-        // 1. Transaction (MongoTxStore)
-        // Since we enabled validation, we should try to reuse the same "transaction" abstraction for consistency
-        // although MongoTxStore operations might not be atomic without replicaset.
-        let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
+    // Ensure not deleted
+    if table_schema.columns.iter().any(|c| c.name == "deleted_at") {
+        filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
+    }
+    if let Some((vc, cur)) = &version_guard {
+        filter = QF::And(vec![filter, QF::Eq(vc.clone(), QV::I64(*cur))]);
+    }
+    
+    // Convert Map to json Value for DB update
+    let doc_json = Value::Object(patch_fields.clone()); 
+    
+    match tx.update(&table_schema.table, Some(filter), doc_json).await {
+         Ok(0) if version_guard.is_some() => {
+             let _ = tx.rollback().await;
+             Err(format!("{}record {} was modified concurrently, reload and retry", CONFLICT_PREFIX, id_raw))
+         }
+         Ok(0) => {
+             let _ = tx.rollback().await;
+             Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw))
+         }
+         Ok(_) => {
+             let mut final_patch = patch_fields;
 
-        // 2. FK Validation
-        if !fk_checks.is_empty() {
-             if let Err(e) = validate_foreign_keys_batch_put(state, &mut *tx, &fk_checks).await {
-                 let _ = tx.rollback().await;
-                 return Err(e);
-             }
-        }
-        
-        // 3. Unique Validation
-        if !table_schema.indexes.is_empty() {
-             let pk_cols = &table_schema.primary_key.columns;
-             let pk_col_first = pk_cols.first().cloned().unwrap_or_else(|| "id".to_string());
-             let pk_meta = table_schema.columns.iter().find(|c| c.name == pk_col_first);
-             let pk_param = if let Some(m) = pk_meta { dbparam_from_value_and_type(&serde_json::json!(id_raw), Some(m)) } else { DbParam::Str(id_raw.to_string()) };
-
-             // Similar logic to SQL path to populate effective values
-            let affected: Vec<&Index> = table_schema.indexes.iter().filter(|ix| ix.unique && ix.columns.iter().any(|c| patch_fields.contains_key(c))).collect();
-            if !affected.is_empty() {
-                use std::collections::HashSet;
-                let mut needed: HashSet<String> = HashSet::new();
-                for ix in &affected {
-                     for c in &ix.columns {
-                         if !patch_fields.contains_key(c) { needed.insert(c.clone()); }
+             // On PostgreSQL, `tx.update` binds strings as TEXT which cannot be
+             // implicitly cast into TIMESTAMP/DATETIME columns; stamp `at_column`
+             // with `CURRENT_TIMESTAMP` inside the same transaction.
+             if let Some((ref at_col, ref iso)) = pg_timestamp_at_col {
+                 let ds_pg = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+                 let pk_vals_pg = parse_pk_values(id_raw);
+                 if let Ok(pk_f) = build_pk_filter(&table_schema.primary_key.columns, &pk_vals_pg)
+                     && let Ok((pg_sql, pg_params)) = ds_pg.preview_update_with(
+                         &table_schema.table,
+                         Some(&pk_f),
+                         &[(at_col.clone(), InsertValue::Raw(state.query_converter.datetime_now.clone()))],
+                     )
+                 {
+                     if let Err(e) = tx.raw_execute(&pg_sql, pg_params).await {
+                         let _ = tx.rollback().await;
+                         return Err(format!("Error stamping signature timestamp: {}", e));
                      }
-                }
-                
-                let mut effective_values = patch_fields.clone();
-                if !needed.is_empty() {
-                     // We need to fetch current document to fill missing values
-                     let pk_vals = parse_pk_values(id_raw);
-                     let filter_fetch = build_pk_filter(&table_schema.primary_key.columns, &pk_vals)?;
-                     
-                     let q_fetch = crate::storage::ast::Query::from(table_schema.table.clone())
-                        .select(needed.iter().cloned().collect::<Vec<String>>())
-                        .r#where(filter_fetch)
-                        .limit(1);
-                        
-                     let rows = tx.query(&q_fetch).await.map_err(|e| format!("Error preloading values: {}", e))?;
-                     if let Some(row) = rows.first() {
-                         if let Some(obj) = row.as_object() {
-                             for (k, v) in obj {
-                                 effective_values.insert(k.clone(), v.clone());
+                     final_patch.insert(at_col.clone(), Value::String(iso.clone()));
+                 }
+             }
+
+             // Sync Details inside transaction (replace / upsert / append)
+             let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+             for batch in &mut prepared_details {
+                 if !batch.target_table.is_empty() && !batch.foreign_key_column.is_empty() {
+                     let parent_key_str = batch
+                         .parent_key_column
+                         .as_deref()
+                         .filter(|c| !c.is_empty() && *c != "id")
+                         .and_then(|col| {
+                             final_patch
+                                 .get(col)
+                                 .or_else(|| old_record.get(col))
+                                 .map(json_val_to_pk_str)
+                                 .filter(|s| !s.is_empty())
+                         })
+                         .unwrap_or_else(|| id_raw.to_string());
+
+                     // CPOB audit trail for the detail entity: snapshot child rows
+                     // before the sync, diff against the final rows afterwards.
+                     let detail_audit = crate::nocode::audit_trail::audit_target_for_table(&batch.target_table);
+                     let detail_before = match &detail_audit {
+                         Some(t) => {
+                             let fk_val = crate::nocode::audit_trail::typed_key_value(&parent_key_str, &batch.fk_type_data);
+                             match crate::nocode::audit_trail::select_rows_where_eq(&mut *tx, t, &batch.foreign_key_column, &fk_val).await {
+                                 Ok(rows) => rows,
+                                 Err(e) => {
+                                     let _ = tx.rollback().await;
+                                     return Err(format!("Error recording audit trail: {}", e));
+                                 }
                              }
                          }
-                     }
-                }
-                
-                if let Err(msg) = validate_unique_constraints_batch_put(state, &mut *tx, &table_schema.table, &table_schema.indexes, &table_schema.columns, &effective_values, (&pk_col_first, pk_param)).await {
-                     let _ = tx.rollback().await;
-                     return Err(msg);
-                }
-            }
-        }
+                         None => Vec::new(),
+                     };
 
-        let pk_values = parse_pk_values(id_raw);
-        let mut filter = build_pk_filter(&table_schema.primary_key.columns, &pk_values)?;
-        
-        // Ensure not deleted
-        if table_schema.columns.iter().any(|c| c.name == "deleted_at") {
-            filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
-        }
-
-        let doc_json = Value::Object(patch_fields);
-
-        if *crate::ISDEBUG {
-            log_output("QUERY", "PUT(MONGO)", route, "Mongo update".to_string(), true);
-        }
-        
-        match tx.update(&table_schema.table, Some(filter), doc_json.clone()).await {
-            Ok(0) => {
-                 let _ = tx.rollback().await;
-                 Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw))
-            }
-            Ok(modified) => {
-                 tx.commit()
+                     match sync_detail_batch_in_tx(
+                         state,
+                         &ds,
+                         &mut *tx,
+                         batch,
+                         &parent_key_str,
+                         actor_id,
+                     )
                      .await
-                     .map_err(|e| format!("Error committing transaction: {}", e))?;
-                 Ok(("Data updated successfully".to_string(), modified as i32, doc_json))
-            },
-            Err(e) => {
+                     {
+                         Ok(final_rows) => {
+                             if let Some(t) = &detail_audit
+                                 && let Err(e) = crate::nocode::audit_trail::record_snapshot_diff_in_tx(
+                                     &mut *tx,
+                                     t,
+                                     &detail_before,
+                                     &final_rows,
+                                     crate::nocode::audit_trail::DETAIL_ACTIONS,
+                                     &audit_ctx,
+                                     true,
+                                 )
+                                 .await
+                             {
+                                 let _ = tx.rollback().await;
+                                 return Err(if e.starts_with(crate::nocode::audit_trail::REASON_REQUIRED_PREFIX) {
+                                     format!("{}{}", BAD_REQUEST_PREFIX, e)
+                                 } else {
+                                     e
+                                 });
+                             }
+                             final_patch.insert(batch.field.clone(), Value::Array(final_rows));
+                         }
+                         Err(e) => {
+                             let _ = tx.rollback().await;
+                             return Err(e);
+                         }
+                     }
+                 }
+             }
+
+             // `transitions[].guard`: SQL conditions over the updated record and its
+             // (already synced) child rows. All failing messages are returned at once.
+             if !guard_outcome.guards.is_empty() {
+                 let mut new_record = old_record.clone();
+                 for (k, v) in &final_patch {
+                     new_record.insert(k.clone(), v.clone());
+                 }
+                 let rejected = match crate::nocode::transition_guard::failed_messages(
+                     &mut *tx,
+                     state.db_type.as_str(),
+                     table_schema,
+                     &guard_outcome.guards,
+                     &new_record,
+                     formula_body.as_ref(),
+                     claims,
+                 )
+                 .await
+                 {
+                     Ok(failed) if failed.is_empty() => None,
+                     Ok(failed) => Some(format!(
+                         "{}{}",
+                         BAD_REQUEST_PREFIX,
+                         failed.join(crate::nocode::transition_guard::MESSAGE_SEPARATOR)
+                     )),
+                     Err(e) => Some(e),
+                 };
+                 if let Some(e) = rejected {
+                     let _ = tx.rollback().await;
+                     return Err(e);
+                 }
+             }
+
+             // Execute Action Triggers
+             let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
+             if !table_schema.action_triggers.is_empty() {
+                 let mut new_record = old_record.clone();
+                 for (k, v) in &final_patch {
+                     new_record.insert(k.clone(), v.clone());
+                 }
+
+                 let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token.as_deref(), 0);
+                 let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
+                     parent_table: &table_schema.table,
+                     parent_pk: id_raw,
+                     old_record: &old_record,
+                     new_record: &new_record,
+                     request_body: formula_body.as_ref(),
+                     actor_id,
+                     claims,
+                     env: Some(&env),
+                 };
+
+                 match crate::nocode::trigger_engine::execute_triggers_audited(
+                     state.db_type.clone(),
+                     &mut *tx,
+                     table_schema,
+                     &trigger_ctx,
+                     "on_update",
+                     &crate::nocode::trigger_engine::TriggerAudit::from_ctx(&audit_ctx),
+                 ).await {
+                     Ok(executed) => {
+                         for trig_name in executed {
+                             crate::audit::write_audit(&crate::audit::AuditEntry {
+                                 at: chrono::Local::now().to_rfc3339(),
+                                 actor_id: actor_id.unwrap_or("system").to_string(),
+                                 action: "TRIGGER",
+                                 route: &format!("{}:{}", route, trig_name),
+                                 id: Some(id_raw),
+                                 ip: None,
+                             });
+                         }
+                     }
+                     Err(err) => {
+                         let _ = tx.rollback().await;
+                         return Err(crate::nocode::trigger_engine::wrap_error("Action trigger failed", &err));
+                     }
+                 }
+                 effects = env.into_effects();
+             }
+
+             // Post-Process (legacy SQL formula)
+             if table_schema.put.post_process.contains("SQL:") {
+                 if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(
+                     &mut *tx,
+                     table_schema.put.post_process.clone(),
+                     formula_body.as_ref(),
+                     route,
+                     claims,
+                 ).await {
+                     let _ = tx.rollback().await;
+                     return Err(format!("Error in post-process: {}", err));
+                 }
+             }
+
+             if !table_schema.webhooks.is_empty() {
+                 let mut new_record = old_record.clone();
+                 for (k, v) in &final_patch {
+                     new_record.insert(k.clone(), v.clone());
+                 }
+                 new_record.extend(effects.parent_patch.clone());
+                 if let Err(e) = crate::nocode::outbox::enqueue_in_tx(
+                     &mut *tx, table_schema, route, "on_update", id_raw, actor_id, &new_record, Some(&old_record),
+                 ).await {
+                     let _ = tx.rollback().await;
+                     return Err(format!("Error queueing webhook: {}", e));
+                 }
+             }
+
+             // CPOB structured audit trail: one row per changed tracked column,
+             // committed atomically inside the same transaction.
+             if crate::nocode::audit_trail::is_enabled(table_schema) {
+                 let mut new_record = old_record.clone();
+                 for (k, v) in &final_patch {
+                     new_record.insert(k.clone(), v.clone());
+                 }
+                 let changes = crate::nocode::audit_trail::compute_diff(
+                     table_schema,
+                     &old_record,
+                     &new_record,
+                 );
+                 if let Err(e) = crate::nocode::audit_trail::check_require_reason(
+                     table_schema,
+                     &changes,
+                     audit_ctx.reason,
+                 ) {
+                     let _ = tx.rollback().await;
+                     return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
+                 }
+                 if let Err(e) = crate::nocode::audit_trail::record_update_in_tx(
+                     &mut *tx,
+                     table_schema,
+                     route,
+                     id_raw,
+                     &changes,
+                     &audit_ctx,
+                 )
+                 .await
+                 {
+                     let _ = tx.rollback().await;
+                     return Err(format!("Error recording audit trail: {}", e));
+                 }
+             }
+
+             // GxP electronic signature audit row: always written atomically inside
+             // the same transaction whenever a `require_signature` transition runs.
+             if let Some((ref sig, ref signed_at_iso)) = applied_signature_with_at
+                 && let Err(e) = crate::nocode::audit_trail::record_signature_in_tx(
+                     &mut *tx,
+                     table_schema,
+                     route,
+                     id_raw,
+                     &sig.field,
+                     &sig.old_status,
+                     &sig.new_status,
+                     &sig.meaning,
+                     &sig.actor_id,
+                     sig.actor_custom.as_deref(),
+                     audit_ctx.reason,
+                     audit_ctx.request_id,
+                     signed_at_iso,
+                 )
+                 .await
+             {
                  let _ = tx.rollback().await;
-                 Err(format!("Error NCO-PUT (mongo): {}", e))
-            }
-        }
+                 return Err(format!("Error recording signature audit trail: {}", e));
+             }
+
+             tx.commit()
+                 .await
+                 .map_err(|e| format!("Error committing transaction: {}", e))?;
+
+             crate::database::state::invalidate_routes(state, &effects.touched_routes).await;
+             // Written back by triggers (`then_set_parent`), audited there as TRIGGER_UPDATE.
+             final_patch.extend(effects.parent_patch);
+
+             // Single-use signature token: revoke `jti` after the signed transition commits.
+             if let Some((ref sig, _)) = applied_signature_with_at {
+                 crate::auth::revoke_jti(&sig.jti, sig.exp);
+             }
+
+             Ok(("Data updated successfully".to_string(), 1, Value::Object(final_patch)))
+         }
+         Err(e) => {
+             let _ = tx.rollback().await;
+             Err(format!("Error NCO-PUT: {}", e))
+         }
     }
 }
 

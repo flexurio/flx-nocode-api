@@ -6,6 +6,8 @@
 //! * `IT_DB_TYPE=postgres|mysql` + `IT_DB_URL=...` runs the same test against a
 //!   real server (used by CI with service containers).
 
+mod common;
+
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -66,17 +68,12 @@ async fn start_server() -> Server {
     std::fs::write(dir.join("config").join("routes.json"), r#"{"routes":["master_department"],"route_publics":[]}"#).unwrap();
     std::fs::write(cfg.join("master_department.json"), ENTITY).unwrap();
 
-    let (db_type, db_env) = match std::env::var("IT_DB_TYPE").ok().as_deref() {
-        Some("postgres") => ("postgres", format!("POSTGRES_URL={}", std::env::var("IT_DB_URL").expect("IT_DB_URL"))),
-        Some("mysql") => ("mysql", format!("MYSQL_URL={}", std::env::var("IT_DB_URL").expect("IT_DB_URL"))),
-        _ => ("sqlite", format!("SQLITE_URL=sqlite://{}", dir.join("data.db").display())),
-    };
+    let db_env = common::fresh_db_dotenv(&dir).await;
     let env_file = format!(
-        "DB_TYPE={db}\n{db_env}\nSECRET_KEY=e2e-secret-key-not-for-prod\nENCRYPT_KEY=0123456789abcdef0123456789abcdef\n\
+        "{db_env}\nSECRET_KEY=e2e-secret-key-not-for-prod\nENCRYPT_KEY=0123456789abcdef0123456789abcdef\n\
          PORT={port}\nREQUIRE_AUTH=false\nACTIX_WORKERS=2\nCONFIG_LINT=warn\nDEBUG=false\nLOGGING=false\n\
          LOC_CONFIG={cfgdir}\nLOC_STATIC={st}\nLOC_SEED={seed}\nLOC_AUDIT={audit}\nRUST_LOG=warn\nMCP_ENABLED=false\n\
          RATE_LIMIT_MUTATE_PER_SEC=1000\nRATE_LIMIT_GET_PER_SEC=1000\n",
-        db = db_type,
         db_env = db_env,
         port = port,
         cfgdir = dir.join("config").display(),
@@ -441,7 +438,7 @@ async fn write_read_cache_etag_metrics() {
             {{ "name": "id", "auto_increment": true, "nullable": false, "type_data": "int" }},
             {{ "name": "code", "nullable": false, "type_data": "varchar(40)" }},
             {{ "name": "status", "nullable": false, "type_data": "varchar(30)" }},
-            {{ "name": "plan_due_date", "nullable": false, "type_data": "varchar(20)" }},
+            {{ "name": "plan_due_date", "nullable": false, "type_data": "date" }},
             {{ "name": "version", "nullable": true, "type_data": "int" }},
             {{ "name": "deleted_at", "nullable": true, "type_data": "timestamp" }}
           ],

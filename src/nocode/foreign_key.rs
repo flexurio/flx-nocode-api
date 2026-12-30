@@ -11,6 +11,15 @@ use crate::storage::sql_store::InsertValue as IV;
 use crate::storage::ast::{Query as Q, Filter as F, Val as V};
 
 
+/// `*_by_id` value of the acting user; NULL without authentication.
+fn actor_param(id_user: &str) -> DbParam {
+    match id_user.parse::<i64>() {
+        Ok(n) => DbParam::I64(n),
+        Err(_) if id_user.is_empty() => DbParam::Null,
+        Err(_) => DbParam::Str(id_user.to_string()),
+    }
+}
+
 // TxStore variant to support new generic transaction path
 #[allow(clippy::too_many_arguments)]
 pub async fn process_foreign_keys_delete_update_txstore(
@@ -35,8 +44,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                     if data_table.type_delete == "soft" {
                         let now_fn = state.query_converter.datetime_now.clone();
                         let mut fields: Vec<(String, IV)> = vec![("deleted_at".into(), IV::Raw(now_fn))];
-                        if let Ok(n) = id_user.clone().parse::<i64>() { fields.push(("deleted_by_id".into(), IV::Param(DbParam::I64(n)))); }
-                        else { fields.push(("deleted_by_id".into(), IV::Param(DbParam::Str(id_user.clone())))); }
+                        fields.push(("deleted_by_id".into(), IV::Param(actor_param(&id_user))));
                         let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
                         match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                             Ok((sql_u, params_u)) => {
@@ -58,8 +66,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                 } else if data_table.action == "set null" {
                     let now_fn = state.query_converter.datetime_now.clone();
                     let mut fields: Vec<(String, IV)> = vec![(data_table.column.clone(), IV::Raw("NULL".into())), ("updated_at".into(), IV::Raw(now_fn))];
-                    if let Ok(n) = id_user.clone().parse::<i64>() { fields.push(("updated_by_id".into(), IV::Param(DbParam::I64(n)))); }
-                    else { fields.push(("updated_by_id".into(), IV::Param(DbParam::Str(id_user.clone())))); }
+                    fields.push(("updated_by_id".into(), IV::Param(actor_param(&id_user))));
                     let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
                     match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                         Ok((sql_u, params_u)) => {
@@ -87,7 +94,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                     let mut fields: Vec<(String, IV)> = Vec::new();
                     if let Ok(n) = id_new.clone().parse::<i64>() { fields.push((data_table.column.clone(), IV::Param(DbParam::I64(n)))); } else { fields.push((data_table.column.clone(), IV::Param(DbParam::Str(id_new.clone())))); }
                     fields.push(("updated_at".into(), IV::Raw(now_fn)));
-                    if let Ok(n) = id_user.clone().parse::<i64>() { fields.push(("updated_by_id".into(), IV::Param(DbParam::I64(n)))); } else { fields.push(("updated_by_id".into(), IV::Param(DbParam::Str(id_user.clone())))); }
+                    fields.push(("updated_by_id".into(), IV::Param(actor_param(&id_user))));
                     let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
                     match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                         Ok((sql_u, params_u)) => {
@@ -99,7 +106,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                 } else if data_table.action == "set null" {
                     let now_fn = state.query_converter.datetime_now.clone();
                     let mut fields: Vec<(String, IV)> = vec![(data_table.column.clone(), IV::Raw("NULL".into())), ("updated_at".into(), IV::Raw(now_fn))];
-                    if let Ok(n) = id_user.clone().parse::<i64>() { fields.push(("updated_by_id".into(), IV::Param(DbParam::I64(n)))); } else { fields.push(("updated_by_id".into(), IV::Param(DbParam::Str(id_user.clone())))); }
+                    fields.push(("updated_by_id".into(), IV::Param(actor_param(&id_user))));
                     let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
                     match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                         Ok((sql_u, params_u)) => {

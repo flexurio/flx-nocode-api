@@ -30,47 +30,13 @@ pub async fn validate_foreign_keys_batch(
     // Run inside the write transaction when given (SQL backends): the check and
     // the INSERT then see the same snapshot and no round-trip is spent on a
     // separate pooled connection.
-    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     // (col_name, ref_table, ref_column, value, type_data) — type_data is the FK column's own
     // type so the value can be bound with the correct DbParam variant (avoids comparing an
     // int PK against a TEXT-bound value, which silently fails FK validation on some backends).
     fk_checks: &[(String, String, String, String, String)],
 ) -> Result<(), String> {
     if fk_checks.is_empty() {
-        return Ok(());
-    }
-
-    // MongoDB Implementation
-    if state.db_type == DbType::Mongodb {
-        for (col, table, ref_col, val, type_data) in fk_checks {
-            // For each FK, perform a query to check existence
-            // This is N queries, but unavoidable without relational joins or stored procedures in Mongo
-
-            let val_qv = match crate::nocode::pk_utils::dbparam_from_str_and_type(val, type_data) {
-                DbParam::I64(n) => crate::storage::ast::Val::I64(n),
-                DbParam::F64(f) => crate::storage::ast::Val::F64(f),
-                DbParam::Bool(b) => crate::storage::ast::Val::Bool(b),
-                DbParam::Null => crate::storage::ast::Val::Null,
-                DbParam::Str(s) => crate::storage::ast::Val::Str(s),
-            };
-
-            let q = Q::from(table.clone())
-                .select(vec![ref_col.clone()])
-                .r#where(F::Eq(ref_col.clone(), val_qv))
-                .limit(1);
-
-            let rows = state
-                .store
-                .query(&q)
-                .await
-                .map_err(|e| format!("Error validating FK (mongo): {}", e))?;
-            if rows.is_empty() {
-                return Err(format!(
-                    "Invalid foreign key value for column '{}' referencing table '{}'",
-                    col, table
-                ));
-            }
-        }
         return Ok(());
     }
 
@@ -91,10 +57,7 @@ pub async fn validate_foreign_keys_batch(
     log_output("QUERY", "FK BATCH", "POST", union_sql.clone(), true);
     log_output_lazy("PARAMS", "FK BATCH", "POST", || format!("{:?}", params), true);
 
-    let results = match tx {
-        Some(t) => t.raw_sql(&union_sql, params).await,
-        None => state.db.query_with_params(&union_sql, params).await,
-    }
+    let results = tx.raw_sql(&union_sql, params).await
     .map_err(|e| format!("FK batch validation failed: {}", e))?;
 
     for row in results {
@@ -135,7 +98,7 @@ pub async fn validate_foreign_keys_batch(
 /// Batch unique constraint validation to avoid N+1 queries
 async fn validate_unique_constraints_batch(
     state: &AppState,
-    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table: &str,
     indexes: &[Index],
     columns_meta: &[Column],
@@ -243,45 +206,6 @@ async fn validate_unique_constraints_batch(
         return Ok(());
     }
 
-    // MongoDB Implementation
-    if state.db_type == DbType::Mongodb {
-        for check in unique_checks {
-            let mut filters = Vec::new();
-            for (col, param) in check.columns {
-                let val = match param {
-                    DbParam::Str(s) => crate::storage::ast::Val::Str(s),
-                    DbParam::I64(i) => crate::storage::ast::Val::I64(i),
-                    DbParam::F64(f) => crate::storage::ast::Val::F64(f),
-                    DbParam::Bool(b) => crate::storage::ast::Val::Bool(b),
-                    DbParam::Null => crate::storage::ast::Val::Null,
-                    // _ => crate::storage::ast::Val::Null, // binary etc not supported in simple unique ck yet
-                };
-                filters.push(F::Eq(col, val));
-            }
-            if filters.is_empty() {
-                continue;
-            }
-
-            let q = Q::from(table.to_string())
-                .select(vec!["_id".to_string()])
-                .r#where(F::And(filters))
-                .limit(1);
-
-            let rows = state
-                .store
-                .query(&q)
-                .await
-                .map_err(|e| format!("Error validating Unique (mongo): {}", e))?;
-            if !rows.is_empty() {
-                return Err(format!(
-                    "Unique constraint violation on index: {}",
-                    check.index_name
-                ));
-            }
-        }
-        return Ok(());
-    }
-
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
     let (union_sql, params) = ds
         .preview_validate_unique_batch(table, &unique_checks, None)
@@ -296,10 +220,7 @@ async fn validate_unique_constraints_batch(
         true,
     );
 
-    let rows = match tx {
-        Some(t) => t.raw_sql(&union_sql, params).await,
-        None => state.db.query_with_params(&union_sql, params).await,
-    }
+    let rows = tx.raw_sql(&union_sql, params).await
     .map_err(|e| format!("Unique batch validation failed: {}", e))?;
 
     for r in rows {
@@ -427,8 +348,7 @@ async fn fetch_next_number_from_endpoint(
 /// `len_id` is the width of the numeric suffix (e.g. `000ID` -> 3). For SQL backends the lookup
 /// runs inside the open transaction (`tx`) so concurrent inserts stay consistent.
 async fn query_next_number_from_max(
-    state: &AppState,
-    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table: &str,
     id_prefix: &str,
     len_id: usize,
@@ -446,32 +366,16 @@ async fn query_next_number_from_max(
         .order_by("id", false)
         .limit(1);
 
-    let max_id: String = if state.db_type == DbType::Mongodb {
-        match state.store.query(&q_max).await {
-            Ok(rows) if !rows.is_empty() => rows[0]
-                .get("id")
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| "0".to_string()),
-            _ => "0".to_string(),
-        }
-    } else {
-        let tx = tx
-            .ok_or_else(|| "Transaction not available for ID generation".to_string())?;
-        match tx.query(&q_max).await {
-            Ok(rows) if !rows.is_empty() => rows[0]
-                .get("id")
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| "0".to_string()),
-            _ => "0".to_string(),
-        }
-    };
+    let rows = tx.query(&q_max).await.map_err(|e| format!("Error reading the last id: {}", e))?;
+    let max_id = rows.first().and_then(|r| r.get("id")).and_then(Value::as_str).unwrap_or("0");
 
     // Extract numeric suffix (width = len_id) and increment
-    let mut current_num: i64 = 0;
-    if max_id.len() >= len_id {
-        let suffix = &max_id[max_id.len() - len_id..];
-        current_num = suffix.parse::<i64>().unwrap_or(0);
-    }
+    let current_num = max_id
+        .len()
+        .checked_sub(len_id)
+        .and_then(|start| max_id.get(start..))
+        .and_then(|suffix| suffix.parse::<i64>().ok())
+        .unwrap_or(0);
     Ok(current_num + 1)
 }
 
@@ -516,8 +420,7 @@ fn record_id_string(doc: &serde_json::Map<String, Value>) -> String {
 
 /// Highest running number already stored for a brace-pattern id (0 when there is none).
 async fn max_existing_number(
-    state: &AppState,
-    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table: &str,
     id: &ResolvedId,
 ) -> Result<i64, String> {
@@ -526,10 +429,7 @@ async fn max_existing_number(
     let q = Q::from(table.to_string())
         .select(["id"])
         .r#where(F::ILike("id".into(), format!("{}%{}", id.prefix, id.suffix)));
-    let rows = match tx {
-        Some(tx) => tx.query(&q).await,
-        None => state.store.query(&q).await,
-    }
+    let rows = tx.query(&q).await
     .map_err(|e| format!("Error reading the last id: {}", e))?;
     Ok(rows
         .iter()
@@ -540,10 +440,10 @@ async fn max_existing_number(
 }
 
 /// Next id of a brace pattern (`DRAF-{YYYY}-{0000ID}`), numbered by `function_endpoint`,
-/// `flx_sequences` (SQL) or the highest existing number (MongoDB, `tx` = None).
+/// `flx_sequences` (SQL), seeded from the highest existing number.
 pub async fn generate_brace_id(
     state: &AppState,
-    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table: &str,
     id_col: &Column,
     pattern: &IdPattern,
@@ -557,29 +457,27 @@ pub async fn generate_brace_id(
             p => p,
         };
         fetch_next_number_from_endpoint(&id_col.function_endpoint, path, &id.prefix, &id.suffix, body, auth_token).await?
-    } else if let Some(tx) = tx {
+    } else {
         let scope = crate::nocode::sequences::id_scope(table, &id.scope());
         let seq_err = |e: anyhow::Error| format!("Sequence error: {}", e);
         match crate::nocode::sequences::try_increment(&mut *tx, &scope).await.map_err(seq_err)? {
             Some(v) => v,
             None => {
-                let last = max_existing_number(state, Some(&mut *tx), table, &id).await?;
+                let last = max_existing_number(&mut *tx, table, &id).await?;
                 crate::nocode::sequences::seed_and_take(&mut *tx, state.db_type.as_str(), &scope, last)
                     .await
                     .map_err(seq_err)?
             }
         }
-    } else {
-        max_existing_number(state, None, table, &id).await? + 1
     };
     Ok(id.format(number))
 }
 
 /// Build the custom id described by the `id` column's `function` tokens, taking the running
-/// number from `function_endpoint`, `flx_sequences` (SQL) or MAX(id)+1 (MongoDB, `tx` = None).
+/// number from `function_endpoint`, `flx_sequences` (SQL), seeded from MAX(id).
 async fn generate_custom_id(
     state: &AppState,
-    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table_schema: &TableSchema,
     body: &Value,
     function_id_split: &[String],
@@ -659,7 +557,7 @@ async fn generate_custom_id(
     let next_num: i64 = if let Some(function_endpoint) = &seq_endpoint {
         // Get the running number from the configured endpoint (no fallback).
         fetch_next_number_from_endpoint(function_endpoint, &function_endpoint_path, &id_prefix, "", body, auth_token).await?
-    } else if let Some(tx) = tx {
+    } else {
         // Atomic counter in flx_sequences (row-locked UPDATE). The first use
         // of a prefix is seeded from the legacy MAX(id) so numbering continues.
         let scope = crate::nocode::sequences::id_scope(table, &id_prefix);
@@ -669,15 +567,12 @@ async fn generate_custom_id(
         {
             Some(v) => v,
             None => {
-                let legacy_next = query_next_number_from_max(state, Some(&mut *tx), table, &id_prefix, len_id).await?;
+                let legacy_next = query_next_number_from_max(&mut *tx, table, &id_prefix, len_id).await?;
                 crate::nocode::sequences::seed_and_take(&mut *tx, state.db_type.as_str(), &scope, legacy_next - 1)
                     .await
                     .map_err(|e| format!("Sequence error: {}", e))?
             }
         }
-    } else {
-        // MongoDB: no transaction, legacy MAX+1 lookup.
-        query_next_number_from_max(state, None, table, &id_prefix, len_id).await?
     };
 
     parts.insert(loc_id.min(parts.len()), format!("{:0width$}", next_num, width = len_id));
@@ -692,9 +587,6 @@ pub async fn perform_insert(
     prepared: PreparedInsert,
     req: &InsertRequest<'_>,
 ) -> Result<InsertOutcome, String> {
-    if state.db_type == DbType::Mongodb {
-        return insert_mongo(state, table_schema, body, prepared, req).await;
-    }
     let mut tx = state
         .store
         .begin_tx()
@@ -714,56 +606,6 @@ pub async fn perform_insert(
     }
 }
 
-async fn insert_mongo(
-    state: &AppState,
-    table_schema: &TableSchema,
-    body: &Value,
-    prepared: PreparedInsert,
-    req: &InsertRequest<'_>,
-) -> Result<InsertOutcome, String> {
-    let PreparedInsert { mut doc_map, fk_checks, function_id_split, details, .. } = prepared;
-    validate_foreign_keys_batch(state, None, &fk_checks).await?;
-    validate_unique_constraints_batch(
-        state,
-        None,
-        &table_schema.table,
-        &table_schema.indexes,
-        &table_schema.columns,
-        body,
-    )
-    .await?;
-    if !function_id_split.is_empty() {
-        let id = generate_custom_id(state, None, table_schema, body, &function_id_split, req.auth_token).await?;
-        doc_map.insert("id".to_string(), Value::String(id));
-    }
-
-    let returned_val = state
-        .store
-        .insert(&table_schema.table, Value::Object(doc_map.clone()))
-        .await
-        .map_err(|e| format!("Error NCO-POST (mongo): {}", e))?;
-    if returned_val != Value::Null && !doc_map.contains_key("id") {
-        doc_map.insert("id".to_string(), returned_val);
-    }
-    let header_id = doc_map.get("id").cloned().unwrap_or(Value::Null);
-
-    for mut batch in details {
-        for resp in &mut batch.response_items {
-            resp.insert(batch.foreign_key_column.clone(), header_id.clone());
-            state
-                .store
-                .insert(&batch.target_table, Value::Object(resp.clone()))
-                .await
-                .map_err(|e| format!("Error inserting detail (mongo): {}", e))?;
-        }
-        doc_map.insert(
-            batch.field,
-            Value::Array(batch.response_items.into_iter().map(Value::Object).collect()),
-        );
-    }
-    Ok(InsertOutcome { data: doc_map, touched_routes: Vec::new() })
-}
-
 /// The whole SQL create pipeline of a route inside a transaction the caller owns: FK / unique
 /// checks, custom id, `validate_data`, pre/post-process, `details[]`, `on_create` triggers,
 /// webhooks and audit trail. Never commits or rolls back: on `Err` the caller must roll back.
@@ -780,14 +622,14 @@ pub async fn insert_in_tx(
     let (route, auth_token, claims) = (*route, *auth_token, *claims);
 
     // Batch validate all foreign keys in one query (inside the transaction).
-    validate_foreign_keys_batch(state, Some(&mut *tx), &fk_checks).await?;
+    validate_foreign_keys_batch(state, &mut *tx, &fk_checks).await?;
 
     // Batch validate unique constraints when all indexed columns are present.
     // The database unique index remains the final guard (a concurrent insert
     // between this check and the INSERT surfaces as a 409 via error mapping).
     validate_unique_constraints_batch(
         state,
-        Some(&mut *tx),
+        &mut *tx,
         &table_schema.table,
         &table_schema.indexes,
         &table_schema.columns,
@@ -796,7 +638,7 @@ pub async fn insert_in_tx(
     .await?;
 
     if !function_id_split.is_empty() {
-        let id = generate_custom_id(state, Some(&mut *tx), table_schema, body, &function_id_split, auth_token).await?;
+        let id = generate_custom_id(state, &mut *tx, table_schema, body, &function_id_split, auth_token).await?;
         doc_map.insert("id".to_string(), Value::String(id.clone()));
         insert_fields.push(("id".to_string(), InsertValue::Param(DbParam::Str(id))));
     }

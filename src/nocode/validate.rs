@@ -57,16 +57,14 @@ pub async fn check_table_design(
     // Check table schema
     let mut design = validate_table_design(&table_schema);
     let mut guard_errors = crate::nocode::transition_guard::lint(&table_schema);
-    if state.db_type != crate::model::DbType::Mongodb {
-        guard_errors.extend(
-            crate::nocode::transition_guard::check_against_database(
-                state.db.as_ref(),
-                state.db_type.as_str(),
-                &table_schema,
-            )
-            .await,
-        );
-    }
+    guard_errors.extend(
+        crate::nocode::transition_guard::check_against_database(
+            state.db.as_ref(),
+            state.db_type.as_str(),
+            &table_schema,
+        )
+        .await,
+    );
     if !guard_errors.is_empty() {
         let mut errors = design.err().unwrap_or_default();
         errors.extend(guard_errors);

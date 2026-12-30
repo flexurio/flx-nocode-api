@@ -97,13 +97,6 @@ async fn audit_trail_get(
     req: HttpRequest,
     parameters: web::Query<Value>,
 ) -> HttpResponse {
-    if state.db_type == crate::model::DbType::Mongodb {
-        return json_err(
-            actix_web::http::StatusCode::NOT_IMPLEMENTED,
-            "Audit trail table is only supported on SQL backends",
-        );
-    }
-
     let params_map = match parameters.into_inner() {
         Value::Object(map) => map,
         _ => return json_err(actix_web::http::StatusCode::BAD_REQUEST, "Invalid parameters format"),

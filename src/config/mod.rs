@@ -145,13 +145,13 @@ pub fn load_config_from(dir: &str, db_type: &str) -> Result<LoadedConfig, String
 
         // ── Validate and collect foreign-key references ───────────────────
         for fk in schema.foreign_keys.iter() {
-            if !FOREIGNKEY_ACTION.contains(&fk.on_delete.as_str()) {
+            if !fk.on_delete.is_empty() && !FOREIGNKEY_ACTION.contains(&fk.on_delete.as_str()) {
                 return Err(format!(
                     "ERROR FK_Check Delete : Foreign key on_delete action '{}' is not supported (entity {})",
                     fk.on_delete, route
                 ));
             }
-            if !FOREIGNKEY_ACTION.contains(&fk.on_update.as_str()) {
+            if !fk.on_update.is_empty() && !FOREIGNKEY_ACTION.contains(&fk.on_update.as_str()) {
                 return Err(format!(
                     "ERROR FK_Check Update : Foreign key on_update action '{}' is not supported (entity {})",
                     fk.on_update, route

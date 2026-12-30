@@ -906,6 +906,29 @@ fn build_formula_value_service(raw: &str, body: &Value) -> (String, Vec<DbParam>
     (sql, params)
 }
 
+/// DATE / DATETIME / TIMESTAMP / TIME column types (lower-cased `type_data`).
+fn is_temporal_type(type_lower: &str) -> bool {
+    type_lower.starts_with("date") || type_lower.starts_with("time") || type_lower.contains("timestamp")
+}
+
+/// Duplicate-key failure on the header table's primary key (the generated id), on any SQL dialect.
+fn is_generated_id_collision(e: &str, table: &str) -> bool {
+    let m = e.to_ascii_lowercase();
+    let dup = m.contains("1062") || m.contains("duplicate entry") || m.contains("unique constraint")
+        || m.contains("23505") || m.contains("2627");
+    let pk = m.contains(&format!("'{}.primary'", table.to_ascii_lowercase())) || m.contains("for key 'primary'")
+        || m.contains(&format!("{}.id", table.to_ascii_lowercase())) || m.contains("_pkey");
+    dup && pk
+}
+
+/// Whole-transaction failures that are safe to retry: an InnoDB deadlock (the server already rolled the
+/// transaction back) or a `{seq:}` scope whose first-use row could not be created because a concurrent
+/// creator won the race inside a transaction that was then rolled back.
+fn is_retryable_tx_failure(e: &str) -> bool {
+    let m = e.to_ascii_lowercase();
+    m.contains("1213") || m.contains("deadlock") || m.contains("could not be initialised")
+}
+
 #[cfg(test)]
 mod initial_state_tests {
     use super::enforce_initial_state;
@@ -970,27 +993,4 @@ mod initial_state_tests {
         let mut r = rec(Some(json!("draft")));
         assert!(enforce_initial_state(&s, &mut r).is_err());
     }
-}
-
-/// DATE / DATETIME / TIMESTAMP / TIME column types (lower-cased `type_data`).
-fn is_temporal_type(type_lower: &str) -> bool {
-    type_lower.starts_with("date") || type_lower.starts_with("time") || type_lower.contains("timestamp")
-}
-
-/// Duplicate-key failure on the header table's primary key (the generated id), on any SQL dialect.
-fn is_generated_id_collision(e: &str, table: &str) -> bool {
-    let m = e.to_ascii_lowercase();
-    let dup = m.contains("1062") || m.contains("duplicate entry") || m.contains("unique constraint")
-        || m.contains("23505") || m.contains("2627");
-    let pk = m.contains(&format!("'{}.primary'", table.to_ascii_lowercase())) || m.contains("for key 'primary'")
-        || m.contains(&format!("{}.id", table.to_ascii_lowercase())) || m.contains("_pkey");
-    dup && pk
-}
-
-/// Whole-transaction failures that are safe to retry: an InnoDB deadlock (the server already rolled the
-/// transaction back) or a `{seq:}` scope whose first-use row could not be created because a concurrent
-/// creator won the race inside a transaction that was then rolled back.
-fn is_retryable_tx_failure(e: &str) -> bool {
-    let m = e.to_ascii_lowercase();
-    m.contains("1213") || m.contains("deadlock") || m.contains("could not be initialised")
 }

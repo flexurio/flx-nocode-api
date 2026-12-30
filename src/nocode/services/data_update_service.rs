@@ -672,13 +672,6 @@ pub async fn process_update_request(
         "updated_at".to_string(),
         InsertValue::Raw(state.query_converter.datetime_now.clone()),
     ));
-    if state.db_type == crate::model::DbType::Mongodb {
-        patch_fields.insert(
-            "updated_at".to_string(),
-            serde_json::json!(Local::now().to_rfc3339()),
-        );
-    }
-
     let updated_by_type = table_schema
         .columns
         .iter()

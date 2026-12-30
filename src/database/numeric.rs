@@ -9,10 +9,10 @@ use serde_json::Value;
 pub(crate) fn decimal_to_json(d: rust_decimal::Decimal) -> Value {
     use rust_decimal::prelude::ToPrimitive;
     let n = d.normalize();
-    if n.scale() == 0 {
-        if let Some(i) = n.to_i64() {
-            return Value::Number(i.into());
-        }
+    if n.scale() == 0
+        && let Some(i) = n.to_i64()
+    {
+        return Value::Number(i.into());
     }
     // Parse the decimal text rather than `to_f64()`: correctly rounded, so the
     // shortest JSON repr is the stored value itself.

@@ -47,9 +47,9 @@ jobs:
         include:
           - db: sqlite
           - db: postgres
-            url: postgres://flx:flx@localhost:5432/flx
+            url: postgres://flx:flx@127.0.0.1:5432/flx
           - db: mysql
-            url: mysql://flx:flx@localhost:3306/flx
+            url: mysql://root:root@127.0.0.1:3306/flx
     services:
       postgres:
         image: ${{ matrix.db == 'postgres' && 'postgres:16-alpine' || '' }}
@@ -76,16 +76,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev cmake
-      - name: Run end-to-end test
+      - name: Integration tests
         env:
           IT_DB_TYPE: ${{ matrix.db }}
           IT_DB_URL: ${{ matrix.url }}
-        run: cargo test --locked --test e2e_http --test transition_guard --test transition_requirements --test custom_jwt_claim -- --nocapture
-      - name: Run MySQL strict-mode regression tests
-        if: ${{ !cancelled() && matrix.db == 'mysql' }}
-        env:
-          FLX_TEST_MYSQL_URL: ${{ matrix.url }}
-        run: cargo test --locked --test mysql_strict_mode --test decimal_roundtrip -- --nocapture
+          # Only read by the MySQL-specific tests; empty (= skipped) elsewhere.
+          FLX_TEST_MYSQL_URL: ${{ matrix.db == 'mysql' && 'mysql://root:root@127.0.0.1:3306/flx' || '' }}
+        # Every file under tests/: a new test file is picked up without editing this workflow.
+        run: cargo test --locked --no-fail-fast --test '*'
 
   perf-smoke:
     name: k6 smoke (advisory until baseline is recorded)

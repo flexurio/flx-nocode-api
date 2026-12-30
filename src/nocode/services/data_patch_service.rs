@@ -134,7 +134,7 @@ pub async fn process_patch_request(
         }
         Err(e) => {
              // Repo error includes BadRequest logic if unsupported, but generic error format
-             // The original code returned BadRequest for unsupported MongoDB/Invalid SP call, and InternalServerError for DB errors.
+             // The original code returned BadRequest for an invalid SP call, and InternalServerError for DB errors.
              // Here we wrap in generic error. We can differentiate if needed, but error message usually suffices.
              // If "Unsupported" is in message, maybe 400? For now 500 or 400 based on message check if we want strict compatibility,
              // but 500 is safe default for "failed execution".

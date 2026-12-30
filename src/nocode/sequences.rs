@@ -115,6 +115,9 @@ pub async fn seed_and_take(tx: &mut (dyn TxStore + '_), dialect: &str, scope: &s
     });
     match tx.insert(TABLE, doc).await {
         Ok(_) => Ok(seed_last + 1),
+        // Anything else (deadlock, timeout) may have ended the whole transaction:
+        // going on would run the rest of it outside one.
+        Err(e) if !is_duplicate_key_error(&e) => Err(e),
         Err(_) => {
             let _ = tx.raw_execute(rollback, vec![]).await;
             try_increment(tx, scope).await?.ok_or_else(|| anyhow!("sequence {} could not be initialised", scope))

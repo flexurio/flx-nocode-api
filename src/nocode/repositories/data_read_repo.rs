@@ -928,14 +928,20 @@ pub async fn fetch_dynamic_data(
 
             if !parent_ids.is_empty() {
                 let mut detail_filter = QF::In(detail.foreign_key_column.clone(), parent_ids);
-                if let Some(d_schema) = crate::registry::current().schemas.get(&detail.target_table)
+                let registry = crate::registry::current();
+                let d_schema = registry.schemas.get(&detail.target_table);
+                if let Some(d_schema) = d_schema
                     && d_schema.columns.iter().any(|c| c.name == "deleted_at")
                 {
                     detail_filter = QF::And(vec![detail_filter, QF::IsNull("deleted_at".to_string())]);
                 }
-                let detail_query = QQ::from(detail.target_table.clone())
+                let mut detail_query = QQ::from(detail.target_table.clone())
                     .select(vec!["*".to_string()])
                     .r#where(detail_filter);
+                // Without an order PostgreSQL returns updated lines last.
+                for col in d_schema.map(|s| s.primary_key.columns.as_slice()).unwrap_or_default() {
+                    detail_query = detail_query.order_by(col.clone(), true);
+                }
 
                 if let Ok(detail_rows) = state.store.query(&detail_query).await {
                     let mut detail_groups: std::collections::HashMap<String, Vec<Value>> =

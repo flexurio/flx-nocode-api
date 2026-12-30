@@ -4,13 +4,13 @@ use std::sync::Arc;
 use chrono::Local;
 
 use crate::AppState;
-use crate::model::{WebResponse, TableSchema, ReferenceForeignKey, DbType};
+use crate::model::{WebResponse, TableSchema, ReferenceForeignKey};
 use crate::auth::{check_access, get_user_info_from_token, Claims};
 use crate::log::log_output;
 use crate::helpers::get_client_ip;
 use crate::audit::{write_audit, AuditEntry};
 use crate::nocode::pk_utils::{parse_pk_values, validate_pk_path};
-use crate::nocode::repositories::data_delete_repo::{perform_delete_sql, perform_delete_mongo};
+use crate::nocode::repositories::data_delete_repo::perform_delete_sql;
 
 pub async fn process_delete_request(
     state: web::Data<AppState>,
@@ -88,42 +88,30 @@ pub async fn process_delete_request(
     };
 
     // 4. Perform Delete
-    if state.db_type == DbType::Mongodb {
-        perform_delete_mongo(
-            &state,
-            &table_schema,
-            &route,
-            &id_raw,
-            &pk_values,
-            &claims.id,
-            is_soft
-        ).await?;
-    } else {
-        let change_reason = crate::nocode::audit_trail::extract_change_reason(&req);
-        let request_id = crate::nocode::audit_trail::extract_request_id(&req);
-        let actor_id_str = if claims.id.is_empty() { "0" } else { claims.id.as_str() };
-        let actor_custom = if claims.cs.is_empty() { None } else { Some(claims.cs.as_str()) };
-        let audit_ctx = crate::nocode::audit_trail::AuditContext {
-            action: "DELETE",
-            actor_id: actor_id_str,
-            actor_custom,
-            reason: change_reason.as_deref(),
-            request_id: request_id.as_deref(),
-        };
-        perform_delete_sql(
-            &state,
-            &table_schema,
-            &route,
-            &id_raw,
-            &pk_values,
-            &ref_fks,
-            &claims.id,
-            is_soft,
-            if auth_required { Some(&claims) } else { None },
-            audit_ctx,
-            req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
-        ).await?;
-    }
+    let change_reason = crate::nocode::audit_trail::extract_change_reason(&req);
+    let request_id = crate::nocode::audit_trail::extract_request_id(&req);
+    let actor_id_str = if claims.id.is_empty() { "0" } else { claims.id.as_str() };
+    let actor_custom = if claims.cs.is_empty() { None } else { Some(claims.cs.as_str()) };
+    let audit_ctx = crate::nocode::audit_trail::AuditContext {
+        action: "DELETE",
+        actor_id: actor_id_str,
+        actor_custom,
+        reason: change_reason.as_deref(),
+        request_id: request_id.as_deref(),
+    };
+    perform_delete_sql(
+        &state,
+        &table_schema,
+        &route,
+        &id_raw,
+        &pk_values,
+        &ref_fks,
+        &claims.id,
+        is_soft,
+        if auth_required { Some(&claims) } else { None },
+        audit_ctx,
+        req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
+    ).await?;
 
     // 5. Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
     crate::database::state::invalidate_route(&state, &route).await;
