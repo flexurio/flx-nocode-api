@@ -3,6 +3,7 @@ use serde_json::Value;
 use crate::AppState;
 use crate::database::state::DbParam;
 use crate::model::{Column, DbType, Index, TableSchema};
+use crate::nocode::id_pattern::{IdPattern, ResolvedId};
 use crate::storage::sql_store::{InsertValue, SqlStore, UniqueCheck};
 // use crate::helpers::extract_expressions;
 use crate::log::{log_output, log_output_lazy};
@@ -333,6 +334,7 @@ async fn fetch_next_number_from_endpoint(
     function_endpoint: &str,
     function_endpoint_path: &str,
     id_prefix: &str,
+    id_suffix: &str,
     body: &Value,
     auth_token: Option<&str>,
 ) -> Result<i64, String> {
@@ -343,6 +345,9 @@ async fn fetch_next_number_from_endpoint(
     // Append the built prefix so the endpoint can scope the sequence.
     let sep = if url.contains('?') { '&' } else { '?' };
     url.push_str(&format!("{}prefix={}", sep, urlencoding::encode(id_prefix)));
+    if !id_suffix.is_empty() {
+        url.push_str(&format!("&suffix={}", urlencoding::encode(id_suffix)));
+    }
 
     // url = http://localhost:8080/api/next-sequence?prefix=SO%2F2026%2F
 
@@ -398,6 +403,8 @@ async fn fetch_next_number_from_endpoint(
         //
         Value::String(s) => s
             .trim()
+            .strip_suffix(id_suffix)
+            .unwrap_or(s.trim())
             .replace(id_prefix, "")
             .replace("/", "")
             .parse::<i64>()
@@ -507,6 +514,67 @@ fn record_id_string(doc: &serde_json::Map<String, Value>) -> String {
     }
 }
 
+/// Highest running number already stored for a brace-pattern id (0 when there is none).
+async fn max_existing_number(
+    state: &AppState,
+    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    table: &str,
+    id: &ResolvedId,
+) -> Result<i64, String> {
+    // LIKE wildcards inside the text only widen the match; `number_of` is exact. Comparing
+    // numbers rather than text keeps 10000 above 9999 when a counter outgrows its padding.
+    let q = Q::from(table.to_string())
+        .select(["id"])
+        .r#where(F::ILike("id".into(), format!("{}%{}", id.prefix, id.suffix)));
+    let rows = match tx {
+        Some(tx) => tx.query(&q).await,
+        None => state.store.query(&q).await,
+    }
+    .map_err(|e| format!("Error reading the last id: {}", e))?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Value::as_str))
+        .filter_map(|s| id.number_of(s))
+        .max()
+        .unwrap_or(0))
+}
+
+/// Next id of a brace pattern (`DRAF-{YYYY}-{0000ID}`), numbered by `function_endpoint`,
+/// `flx_sequences` (SQL) or the highest existing number (MongoDB, `tx` = None).
+pub async fn generate_brace_id(
+    state: &AppState,
+    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    table: &str,
+    id_col: &Column,
+    pattern: &IdPattern,
+    body: &Value,
+    auth_token: Option<&str>,
+) -> Result<String, String> {
+    let id = pattern.resolve(body, chrono::Utc::now())?;
+    let number = if !id_col.function_endpoint.trim().is_empty() {
+        let path = match id_col.function_endpoint_path.trim() {
+            "" => "data",
+            p => p,
+        };
+        fetch_next_number_from_endpoint(&id_col.function_endpoint, path, &id.prefix, &id.suffix, body, auth_token).await?
+    } else if let Some(tx) = tx {
+        let scope = crate::nocode::sequences::id_scope(table, &id.scope());
+        let seq_err = |e: anyhow::Error| format!("Sequence error: {}", e);
+        match crate::nocode::sequences::try_increment(&mut *tx, &scope).await.map_err(seq_err)? {
+            Some(v) => v,
+            None => {
+                let last = max_existing_number(state, Some(&mut *tx), table, &id).await?;
+                crate::nocode::sequences::seed_and_take(&mut *tx, state.db_type.as_str(), &scope, last)
+                    .await
+                    .map_err(seq_err)?
+            }
+        }
+    } else {
+        max_existing_number(state, None, table, &id).await? + 1
+    };
+    Ok(id.format(number))
+}
+
 /// Build the custom id described by the `id` column's `function` tokens, taking the running
 /// number from `function_endpoint`, `flx_sequences` (SQL) or MAX(id)+1 (MongoDB, `tx` = None).
 async fn generate_custom_id(
@@ -520,6 +588,11 @@ async fn generate_custom_id(
     // Resolve optional sequence endpoint configured on the id column. When set, the
     // numeric `ID` token is fetched from this endpoint instead of MAX(id)+1.
     let id_col = table_schema.columns.iter().find(|c| c.name == "id");
+    if let Some(col) = id_col
+        && let Some(pattern) = IdPattern::parse(&col.function)?
+    {
+        return generate_brace_id(state, tx, &table_schema.table, col, &pattern, body, auth_token).await;
+    }
     let seq_endpoint = id_col
         .map(|c| c.function_endpoint.clone())
         .filter(|s| !s.trim().is_empty());
@@ -585,7 +658,7 @@ async fn generate_custom_id(
     let table = table_schema.table.as_str();
     let next_num: i64 = if let Some(function_endpoint) = &seq_endpoint {
         // Get the running number from the configured endpoint (no fallback).
-        fetch_next_number_from_endpoint(function_endpoint, &function_endpoint_path, &id_prefix, body, auth_token).await?
+        fetch_next_number_from_endpoint(function_endpoint, &function_endpoint_path, &id_prefix, "", body, auth_token).await?
     } else if let Some(tx) = tx {
         // Atomic counter in flx_sequences (row-locked UPDATE). The first use
         // of a prefix is seeded from the legacy MAX(id) so numbering continues.

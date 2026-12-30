@@ -13,6 +13,8 @@ use crate::helpers::get_client_ip;
 use crate::log::log_output;
 use crate::model::{DbType, TableSchema, WebResponse};
 use crate::nocode::foreign_key::check_data_foreign_key;
+use crate::nocode::id_pattern::IdPattern;
+use crate::nocode::repositories::data_create_repo::generate_brace_id;
 use crate::nocode::repositories::data_import_repo::{calculate_max_id, perform_bulk_insert_sql};
 use crate::storage::sql_store::InsertValue;
 
@@ -24,7 +26,27 @@ fn get_import_batch_size() -> usize {
         .unwrap_or(500)
 }
 
-// Helper: build prefix/width from function
+/// Id of an imported row that has none, for a brace pattern: same counter as `POST`.
+async fn next_brace_id(
+    state: &AppState,
+    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    table_schema: &TableSchema,
+    pattern: &IdPattern,
+    row: &Map<String, Value>,
+    additional: &Map<String, Value>,
+    auth_token: Option<&str>,
+) -> Result<String, String> {
+    let id_col = table_schema
+        .columns
+        .iter()
+        .find(|c| c.name == "id")
+        .ok_or_else(|| "no id column".to_string())?;
+    let mut body = row.clone();
+    body.extend(additional.clone());
+    generate_brace_id(state, tx, &table_schema.table, id_col, pattern, &Value::Object(body), auth_token).await
+}
+
+// Helper: build prefix/width from a `/`-syntax function
 fn derive_id_prefix_and_width(function: &str) -> (String, usize) {
     let parts: Vec<&str> = function.split('/').collect();
     let mut prefix = String::new();
@@ -407,7 +429,19 @@ pub async fn process_import_request(
         .collect();
 
     let mut id_ctx: Option<(String, usize, i64)> = None;
-    if let Some(func) = if include_id { id_fn.as_ref() } else { None } {
+    let id_pattern = match id_fn.as_deref().filter(|_| include_id).map(IdPattern::parse) {
+        Some(parsed) => parsed.map_err(|message| WebResponse {
+            success: false,
+            message,
+            total_data: 0,
+            data: Value::Null,
+        })?,
+        None => None,
+    };
+    let auth_token = req.headers().get("Authorization").and_then(|h| h.to_str().ok());
+    if id_pattern.is_none()
+        && let Some(func) = id_fn.as_ref().filter(|_| include_id)
+    {
         let (prefix, width) = derive_id_prefix_and_width(func);
         let max_id = calculate_max_id(&state, &table_schema, &prefix).await;
         // Parse last ID number
@@ -451,7 +485,15 @@ pub async fn process_import_request(
                 };
 
                 if col.name == "id" && value_str.is_empty() {
-                    if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
+                    if let Some(pattern) = &id_pattern {
+                        // The worker's insert numbers the record; hand it the inputs it needs.
+                        for field in pattern.request_fields() {
+                            if let Some(v) = additional_columns.get(field).or_else(|| row.get(field)) {
+                                doc.entry(field).or_insert_with(|| v.clone());
+                            }
+                        }
+                        continue;
+                    } else if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
                         *next_num += 1;
                         value_str = format!("{}/{:0>width$}", prefix, next_num, width = width);
                     } else if !all_rows_have_id {
@@ -526,7 +568,19 @@ pub async fn process_import_request(
                 };
 
                 if col.name == "id" && value_str.is_empty() {
-                    if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
+                    if let Some(pattern) = &id_pattern {
+                        match next_brace_id(&state, None, &table_schema, pattern, row, &additional_columns, auth_token).await {
+                            Ok(id) => value_str = id,
+                            Err(e) => {
+                                return Err(WebResponse {
+                                    success: false,
+                                    message: format!("Row {}: {}", i_row + 1, e),
+                                    total_data: inserted,
+                                    data: Value::Null,
+                                });
+                            }
+                        }
+                    } else if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
                         *next_num += 1;
                         value_str = format!("{}/{:0>width$}", prefix, next_num, width = width);
                     } else if !all_rows_have_id {
@@ -657,7 +711,20 @@ pub async fn process_import_request(
                 };
 
                 if col.name == "id" && value_str.is_empty() {
-                    if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
+                    if let Some(pattern) = &id_pattern {
+                        match next_brace_id(&state, Some(&mut *tx), &table_schema, pattern, row, &additional_columns, auth_token).await {
+                            Ok(id) => value_str = id,
+                            Err(e) => {
+                                let _ = tx.rollback().await;
+                                return Err(WebResponse {
+                                    success: false,
+                                    message: format!("Row {}: {}", inserted as usize + i_row + 1, e),
+                                    total_data: inserted,
+                                    data: Value::Null,
+                                });
+                            }
+                        }
+                    } else if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
                         *next_num += 1;
                         value_str = format!("{}/{:0>width$}", prefix, next_num, width = width);
                     } else if !all_rows_have_id {

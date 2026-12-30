@@ -475,7 +475,7 @@ Each HTTP method is only registered when its section sets `"enable_method": true
 
 The three `function*` fields work together to auto‑generate an id; they only apply to **POST/insert**:
 
-* **`function`** — the *format*. Split on `/`; tokens like `%Y`/`%m`/`%d` (date), `{request.field}` (request value), and `NNNID` (zero‑padded running number) are resolved, everything else is literal.
+* **`function`** — the *format*. Either free text with brace tokens (`DRAF-{YYYY}-{0000ID}`, any separator) or split on `/`; tokens like `%Y`/`%m`/`%d` (date), `{request.field}` (request value), and `NNNID` (zero‑padded running number) are resolved, everything else is literal.
 * **`function_endpoint`** — *where the running number comes from*. Leave empty → the engine uses `MAX(id)+1` for ids sharing the same prefix. Set it → the engine `GET`s that URL (with the built prefix appended as `?prefix=…` and the request's `Authorization` header forwarded) and uses the returned number. There is **no fallback**: if the call fails the insert is aborted.
 * **`function_endpoint_path`** — *how to read the number* out of the endpoint's JSON response (default `data`).
 
@@ -505,7 +505,11 @@ The three `function*` fields work together to auto‑generate an id; they only a
 
 ## 8. Custom ID generation (`function`)
 
-Set `function` on a column (typically `id`) to build a formatted identifier on insert — e.g. `SO/2026/01/0001`. The pattern is **split on `/`** and each token is resolved:
+Set `function` on a column (typically `id`) to build a formatted identifier on insert — e.g. `SO/2026/01/0001`. Two syntaxes are available; a pattern that contains a `{0000ID}` counter uses the brace syntax, any other pattern uses the `/` syntax.
+
+### `/` syntax
+
+The pattern is **split on `/`** and each token is resolved:
 
 | Token | Result |
 |-------|--------|
@@ -525,6 +529,31 @@ Example pattern and the value it produces:
 ```
 request.id_trans = "SO"   →   SO/2026/01/0001
 ```
+
+A segment that merely *contains* `ID` is read as the running number as a whole, so `DRAF-%Y-0000ID` or `PAID/%Y/000ID` do not give the expected id. `/validate` warns about them; use the brace syntax instead.
+
+### Brace syntax (any separator)
+
+Everything outside the braces is literal text, as in the trigger token `{seq:KEY:PATTERN}`:
+
+```json
+{ "name": "id", "type_data": "varchar(50)", "function": "DRAF-{YYYY}-{0000ID}" }
+```
+
+→ `DRAF-2026-0142`
+
+| Token | Result |
+|-------|--------|
+| `{0000ID}` | Running number, zero‑padded to the number of digits. Required, exactly once; may stand anywhere |
+| `{YYYY}` `{YY}` `{MM}` `{DD}` | Current year (4 or 2 digits), month, day |
+| `{request.field}` | A value from the request body (supports dotted paths). A missing or empty value rejects the insert |
+| `%Y` `%m` `%d` `%mROMAWI` | Same as in the `/` syntax |
+
+* Dates use UTC in both syntaxes (trigger `{seq:…}` tokens use the server's local time).
+* The counter is scoped to the rest of the id, so `DRAF-{YYYY}-{0000ID}` restarts at 1 every year. Its first use continues from the highest number already stored with the same text.
+* An unknown token such as `{YEAR}`, or a second counter, is a `/validate` error.
+* `POST /import/<route>` numbers rows without an `id` from the same counter.
+* With `function_endpoint`, `prefix` is the text before the counter including its separator (`DRAF-2026-`); text after the counter is sent as `suffix`.
 
 ### Where the running number comes from
 
@@ -1483,6 +1512,7 @@ Add `"state_machine"` to `LOC_CONFIG/entity/<route>.json`:
 | `transitions[].actor_claim` | `string` | *(optional)* Overrides `state_machine.actor_claim` for this transition (`"id"` or `"cs"`). |
 | `transitions[].not_same_as` | `array` | *(optional)* Separation-of-duties (SoD) guard: transition is rejected with HTTP `403 Forbidden` if the caller's identity matches the current row's value in any listed column (e.g. `["prepared_by", "pic_nip"]`). |
 | `transitions[].require_signature` | `object` | *(optional)* GxP / 21 CFR Part 11 electronic signature requirement: `{ "meaning_column", "by_column", "at_column", "allowed_meanings" }`. Requires a valid `X-Signature-Token` header from `POST /auth/verify-password` belonging to the same user; missing/invalid token returns `403 Forbidden` (`Signature required`). Auto-populates the configured columns with server-authoritative values, writes a `SIGN` row to `flx_audit_trail`, and consumes the token (single-use). |
+| `transitions[].guard` | `array` | *(optional)* Business rules for this transition: `[{ "sql", "message" }]`. Each `sql` is one read-only `SELECT` that must return a truthy value; otherwise the request fails with HTTP `400` and the `message`. See [Business-rule guards](#business-rule-guards-guard). |
 
 #### Electronic Signature Flow (CPOB / 21 CFR Part 11)
 
@@ -1588,6 +1618,52 @@ Signature semantics:
 
 Both `actor_column` and `not_same_as` are evaluated inside the same `SELECT ... FOR UPDATE` transaction against the persisted row (`old_record`), so a caller cannot spoof `pic_nip` or `prepared_by` in the same `PUT`/`PATCH` payload to bypass the guard. When rejected, the transaction rolls back and returns HTTP `403 Forbidden`.
 
+#### Business-Rule Guards (`guard`)
+
+Use `guard` when a transition depends on child rows, other tables or record values. Unlike `put.validate_data`, which runs on every update, a guard runs only for its own transition and has its own message.
+
+```json
+"transitions": [
+  {
+    "from": "ACTION_PLANNING", "to": "EVALUATION_APPROVAL",
+    "guard": [
+      {
+        "sql": "SELECT COUNT(*) > 0 FROM plant_capa_actions WHERE capa_id = {record.id} AND action_type = 'CORRECTIVE' AND deleted_at IS NULL",
+        "message": "Minimal satu Tindakan Perbaikan wajib diisi"
+      },
+      {
+        "sql": "SELECT CASE WHEN {record.category} = 'CRITICAL' AND COALESCE({record.risk_assessment_no}, '') = '' THEN 0 ELSE 1 END",
+        "message": "Kategori Kritis wajib memiliki nomor kajian risiko"
+      }
+    ]
+  }
+]
+```
+
+When both rules fail:
+
+```json
+{
+  "success": false,
+  "message": "Minimal satu Tindakan Perbaikan wajib diisi; Kategori Kritis wajib memiliki nomor kajian risiko",
+  "total_data": 0,
+  "data": null
+}
+```
+
+- **When it runs**: inside the update transaction, after the record and its `details[]` are written and before `action_triggers`. Children sent in the same `PATCH` as the status are therefore checked. A failure rolls everything back.
+- **Result**: the first column of the first row decides. `true`, a non-zero number, `'1'`, `'true'` and `'yes'` pass. `false`, `0`, `NULL`, no row and any other text fail. Select one column only.
+- **Messages**: all guards are evaluated. The messages of those that fail are returned verbatim, in config order, joined with `"; "`.
+- **Placeholders** are bound as parameters, so do not put quotes around them:
+  - `{record.<col>}`: the row after the patch (old row merged with the request), bound with the type of the column.
+  - `{request.*}` and `{user.*}`: as in [§13](#13-hooks--validation).
+  - `{table[{record.<col>}].col}`: lookup by `id`, for example `{plant_capas[{record.capa_id}].status}` to test the parent of a child record.
+- **SQL dialect**: the SQL is sent to your database as written. MSSQL has no boolean result, so write `SELECT CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END …` there.
+- **SQL errors** (for example a missing table) return `500` and roll back; the transition never passes by accident. `GET /validate/<route>` finds them beforehand: it lets the database compile every guard without running it, which reports syntax errors and missing tables or columns.
+- **Startup lint** rejects an empty `sql` or `message`, anything other than a single `SELECT`, unknown placeholders or `{record.*}` columns, placeholders inside quotes, and a literal `?`.
+- **Scheduler**: scheduled updates evaluate the same guards. `{request.*}` is the row returned by the schedule's `select`, and `{user.*}` is empty. A failing row is rolled back and audited as `SCHEDULE_FAILED` with the message.
+- **Write queue**: with `?isqueue=true` guards run in the consumer, so the client does not receive the message. Send guarded transitions without the queue.
+
 #### Behavior & Enforcement
 0. **Initial State on Create (`initial`)**:
    - Without `initial` a record can be created in any state, which skips every transition guard below. Set `initial` for regulated workflows.
@@ -1658,6 +1734,7 @@ Inside one `PUT`/`PATCH` transaction, after the row is read with `SELECT ... FOR
 5. `require_signature`: `X-Signature-Token` present, valid, unused, same user, meaning in `allowed_meanings` (else `403 Signature required…`)
 6. `locked_when` (an authorized status change is allowed even on a locked row; else `400`)
 7. signature columns (`by_column` / `at_column` / `meaning_column`) are filled by the server **after** `locked_when`, overwriting any value sent in the body
+8. the record and its `details[]` are written, then `guard` is evaluated (else `400` with the guard messages)
 
 Any failure rolls back the whole transaction, so no other field from the same payload is written.
 
@@ -1669,7 +1746,8 @@ Any failure rolls back the whole transaction, so no other field from the same pa
 | Scheduler (`schedules`) | Cron jobs run as role `system` without `id`/`cs`, so they cannot pass a transition that has `actor_column` or `not_same_as`. Give time-based transitions their own entry with `roles: ["system"]`. |
 | Startup lint | `actor_column` / `not_same_as` / `require_signature.{meaning,by,at}_column` must reference declared columns and `actor_claim` must be `id` or `cs`; otherwise schema validation reports an error. |
 | Scheduler & `require_signature` | Cron jobs have no `X-Signature-Token`, so they can never execute a signed transition. |
-| MongoDB | Not enforced: the MongoDB update path does not run `state_machine` guards (including `require_signature`). |
+| MongoDB | Not enforced: the MongoDB update path does not run `state_machine` guards (including `require_signature` and `guard`). |
+| Status written by `action_triggers` | Not checked: a trigger that sets the status of a record (`update`, `then_set_parent`) does not go through `state_machine`, so no `guard` runs. |
 
 ---
 
@@ -1810,7 +1888,7 @@ Day matching follows Vixie cron. If **both** day-of-month and day-of-week are re
 1. Reads the target rows with a row lock (`SELECT … FOR UPDATE` on PostgreSQL and MySQL, `UPDLOCK` on MSSQL), excluding soft-deleted rows.
 2. Skips any record where every `set` value already equals the stored value (idempotency).
 3. Runs the **same guard as `PUT`/`PATCH`**:
-   - `state_machine`: the transition must be declared, and its `roles` must contain `system` or `*`, or be empty.
+   - `state_machine`: the transition must be declared, and its `roles` must contain `system` or `*`, or be empty. Its `guard` conditions run after step 4.
    - `locked_when`: a locked document may only change the status field through an authorized transition, or columns listed in `except_columns`.
 4. Writes `set` plus `updated_at = NOW()`, `updated_by_id` (`NULL` for cron runs, the admin's user id for manual runs), and `version = version + 1` when the entity has a `version` column, so clients using optimistic locking see the change.
 5. Fires the entity's `action_triggers` for `on_update` / `on_status_change` (audited as `TRIGGER`), and queues `on_update` webhooks with the stored `record` and the previous `old_record`.
@@ -2355,7 +2433,7 @@ For a route `<route>` listed in `routes.json` (each method requires `enable_meth
 | `POST /generate/seed/<route>` | `seed` | Alternative seed endpoint (Admin only; requires `"seed": true`). |
 | `POST /import/<route>` | `post` | Bulk import (CSV / XLSX). See [§17](#17-import--export). |
 | `GET /export/<route>` | `get` | Export (CSV / XLSX). See [§17](#17-import--export). |
-| `GET /validate/<route>` | — | Validate the entity JSON against the database. |
+| `GET /validate/<route>` | — | Validate the entity JSON, and compile the `state_machine` `guard` SQL on the database. |
 | `POST /generate/table/<route>` | — | Create the physical table (requires `auto_generate: true`; not for core tables). |
 
 Core / system endpoints:

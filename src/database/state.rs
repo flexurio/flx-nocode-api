@@ -343,7 +343,7 @@ static RE_NESTED: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\{(\w+)\[\s*\{([^}]+)\}\s*\]\.(\w+)\}").unwrap());
 static RE_PLAIN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\{(\w+)\[(\d+)\]\.(\w+)\}").unwrap());
 static RE_FORMULA_TOKEN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\{(?:__NUM__:(\d+)|request\.([^}]+)|user\.([^}]+))\}").unwrap()
+    Regex::new(r"\{(?:__NUM__:(\d+)|request\.([^}]+)|user\.([^}]+)|record\.([^}]+))\}").unwrap()
 });
 static RE_URL_TOKEN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\{(?:request\.([^}]+)|user\.([^}]+))\}").unwrap());
@@ -478,6 +478,37 @@ pub fn build_sql_and_params_from_formula_with_claims(
     body: &serde_json::Value,
     claims: Option<&crate::auth::Claims>,
 ) -> Result<(String, Vec<DbParam>)> {
+    build_formula(sql_formula, body, claims, None)
+}
+
+/// SQL text and optional bound value that replace one `{record.<col>}` token.
+/// `None` means the text needs no parameter (a `NULL` literal).
+pub type RecordToken = (String, Option<DbParam>);
+
+/// Resolves the column name of a `{record.<col>}` token.
+pub type RecordResolver<'a> = &'a dyn Fn(&str) -> Result<RecordToken>;
+
+/// Same as [`build_sql_and_params_from_formula_with_claims`], also resolving
+/// `{record.<col>}` through `record`.
+///
+/// Missing / null `{request.*}` and `{user.*}` values become a literal `NULL`
+/// here instead of a bound one: bound NULLs carry an integer type, so
+/// `{request.note} = 'x'` would be a type error on PostgreSQL and MSSQL.
+pub fn build_sql_and_params_from_record_formula(
+    sql_formula: &str,
+    body: &serde_json::Value,
+    claims: Option<&crate::auth::Claims>,
+    record: RecordResolver<'_>,
+) -> Result<(String, Vec<DbParam>)> {
+    build_formula(sql_formula, body, claims, Some(record))
+}
+
+fn build_formula(
+    sql_formula: &str,
+    body: &serde_json::Value,
+    claims: Option<&crate::auth::Claims>,
+    record: Option<RecordResolver<'_>>,
+) -> Result<(String, Vec<DbParam>)> {
     // Strip optional prefix
     let mut sql = sql_formula
         .trim()
@@ -508,7 +539,10 @@ pub fn build_sql_and_params_from_formula_with_claims(
             ));
         }
 
-        let inner_token = if inner.starts_with("request.") || inner.starts_with("user.") {
+        let inner_token = if inner.starts_with("request.")
+            || inner.starts_with("user.")
+            || (record.is_some() && inner.starts_with("record."))
+        {
             format!("{{{}}}", inner)
         } else {
             format!("{{request.{}}}", inner)
@@ -544,8 +578,17 @@ pub fn build_sql_and_params_from_formula_with_claims(
         for cap in RE_FORMULA_TOKEN.captures_iter(&sql) {
             let full = cap.get(0).unwrap();
             new_sql.push_str(&sql[last..full.start()]);
-            new_sql.push('?');
             last = full.end();
+
+            if let Some(rec_m) = cap.get(4) {
+                let Some(resolve) = record else {
+                    return Err(anyhow!("Unresolved placeholder(s) remain in formula: {}", full.as_str()));
+                };
+                let (text, param) = resolve(rec_m.as_str().trim())?;
+                new_sql.push_str(&text);
+                params.extend(param);
+                continue;
+            }
 
             if let Some(num_m) = cap.get(1) {
                 let raw = num_m.as_str();
@@ -585,6 +628,13 @@ pub fn build_sql_and_params_from_formula_with_claims(
             } else if let Some(user_m) = cap.get(3) {
                 let param = resolve_user_placeholder_param(user_m.as_str(), claims)?;
                 params.push(param);
+            }
+
+            if record.is_some() && matches!(params.last(), Some(DbParam::Null)) {
+                params.pop();
+                new_sql.push_str("NULL");
+            } else {
+                new_sql.push('?');
             }
         }
         new_sql.push_str(&sql[last..]);

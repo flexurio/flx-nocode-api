@@ -135,7 +135,7 @@ fn entities() -> Vec<(&'static str, Value)> {
             "table": "plant_capas",
             "primary_key": { "columns": ["id"] },
             "columns": columns(json!([
-                { "name": "id", "nullable": false, "type_data": "varchar(40)", "function": "DRAF/%Y/0000ID" },
+                { "name": "id", "nullable": false, "type_data": "varchar(40)", "function": "DRAF-{YYYY}-{0000ID}" },
                 text("status", false), text("problem", false), text("location", true), text("note", true),
                 { "name": "site_id", "nullable": true, "type_data": "int" }, text("prepared_by", true)
             ])),
@@ -330,7 +330,7 @@ async fn trigger_creates_capa_through_its_post_pipeline() {
     let qa = mint_token("201", "QA", "qa", "00456");
     let admin = mint_token("1", "Admin", "admin", "00001");
     let year = chrono::Utc::now().format("%Y").to_string();
-    let draft = |n: u32| format!("DRAF/{}/{:04}", year, n);
+    let draft = |n: u32| format!("DRAF-{}-{:04}", year, n);
 
     // Draft 1 by POST; the list is now cached.
     let (status, v) = api.post(&qa, "plant_capas", json!({ "problem": "Direct" })).await;

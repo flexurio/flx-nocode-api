@@ -45,7 +45,7 @@ use crate::database::state::{rehydrate_placeholders, AppState, DbParam};
 use crate::log::log_output;
 use crate::model::{DbType, ScheduleAction, ScheduleDef, TableSchema};
 use crate::nocode::outbox;
-use crate::nocode::repositories::data_update_repo::{TransitionCaller, check_transition_guards};
+use crate::nocode::repositories::data_update_repo::{TransitionCaller, check_transition_guards_detailed};
 use crate::nocode::sequences;
 use crate::nocode::validate::is_valid_identifier;
 use crate::registry::{self, Registry};
@@ -378,27 +378,32 @@ fn parse_cron_field(
 /// when `raw` is empty (the schedule runs its actions once with an empty row).
 /// Rejects multi-statement queries and non-SELECT statements.
 pub fn extract_select_sql(raw: &str) -> Result<Option<String>, String> {
+    extract_read_only_sql(raw, "schedule select")
+}
+
+/// [`extract_select_sql`] for any config key; `what` names it in error messages.
+pub fn extract_read_only_sql(raw: &str, what: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let sql = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("SQL:") {
+    let sql = if trimmed.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("SQL:")) {
         trimmed[4..].trim()
     } else {
         trimmed
     };
     if sql.is_empty() {
-        return Err("schedule select SQL is empty".to_string());
+        return Err(format!("{} SQL is empty", what));
     }
     if sql.contains(';') {
-        return Err("schedule select SQL must not contain ';' (single SELECT statement only)".to_string());
+        return Err(format!("{} SQL must not contain ';' (single SELECT statement only)", what));
     }
 
     let without_strings = strip_sql_string_literals(sql);
     let upper = without_strings.to_ascii_uppercase();
     let first_word = upper.split_whitespace().next().unwrap_or("");
     if first_word != "SELECT" && first_word != "WITH" {
-        return Err(format!("schedule select must be a read-only SELECT query, got '{}'", first_word));
+        return Err(format!("{} must be a read-only SELECT query, got '{}'", what, first_word));
     }
 
     const FORBIDDEN: &[&str] = &[
@@ -407,14 +412,14 @@ pub fn extract_select_sql(raw: &str) -> Result<Option<String>, String> {
     ];
     for tok in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         if FORBIDDEN.contains(&tok) {
-            return Err(format!("schedule select SQL contains forbidden keyword '{}'", tok));
+            return Err(format!("{} SQL contains forbidden keyword '{}'", what, tok));
         }
     }
 
     Ok(Some(sql.to_string()))
 }
 
-fn strip_sql_string_literals(sql: &str) -> String {
+pub(crate) fn strip_sql_string_literals(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut in_quote = false;
     let mut chars = sql.chars().peekable();
@@ -1020,7 +1025,7 @@ async fn execute_single_action(
                 if patch.iter().all(|(k, v)| same_value(old.get(k), v)) {
                     continue;
                 }
-                check_transition_guards(
+                let guards = check_transition_guards_detailed(
                     schema,
                     old,
                     &patch,
@@ -1030,7 +1035,8 @@ async fn execute_single_action(
                         cs: None,
                         signature: crate::nocode::repositories::data_update_repo::SignatureHeader::Missing,
                     },
-                )?;
+                )?
+                .guards;
 
                 // SET <patch>, updated_at, updated_by_id, version + 1
                 let mut sets: Vec<String> = patch.keys().map(|c| format!("{} = ?", c)).collect();
@@ -1090,6 +1096,15 @@ async fn execute_single_action(
                     m.extend(patch.clone());
                     m
                 });
+
+                // `transitions[].guard` SQL conditions, same rules as PUT.
+                let failed = crate::nocode::transition_guard::failed_messages(
+                    tx, ctx.state.db_type.as_str(), schema, &guards, &new_record, &request_body, None,
+                )
+                .await?;
+                if !failed.is_empty() {
+                    return Err(failed.join(crate::nocode::transition_guard::MESSAGE_SEPARATOR));
+                }
 
                 let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
                 // action_triggers on_update — same engine and audit as PUT.
@@ -1428,6 +1443,7 @@ pub fn start_worker(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nocode::repositories::data_update_repo::check_transition_guards;
     use crate::model::{StateMachine, StateTransition};
     use chrono::TimeZone;
 

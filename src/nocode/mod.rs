@@ -1,6 +1,7 @@
 pub mod audit_trail;
 pub mod foreign_key;
 pub mod generate;
+pub mod id_pattern;
 pub mod pk_utils;
 pub mod field_rules;
 pub mod seed;
@@ -16,3 +17,4 @@ pub mod stream_queue;
 pub mod outbox;
 pub mod sequences;
 pub mod scheduler;
+pub mod transition_guard;

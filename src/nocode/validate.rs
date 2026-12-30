@@ -1,6 +1,7 @@
 use actix_web::{web::Data, HttpResponse, Responder};
 use serde_json::{json, Value};
 
+use crate::nocode::id_pattern::IdPattern;
 use crate::{
     AppState, auth::{check_access, get_user_info_from_token}, log::log_output, model::{
         TableSchema, WebResponse,
@@ -53,7 +54,24 @@ pub async fn check_table_design(
     }
 
     // Check table schema
-    match validate_table_design(&table_schema) {
+    let mut design = validate_table_design(&table_schema);
+    let mut guard_errors = crate::nocode::transition_guard::lint(&table_schema);
+    if state.db_type != crate::model::DbType::Mongodb {
+        guard_errors.extend(
+            crate::nocode::transition_guard::check_against_database(
+                state.db.as_ref(),
+                state.db_type.as_str(),
+                &table_schema,
+            )
+            .await,
+        );
+    }
+    if !guard_errors.is_empty() {
+        let mut errors = design.err().unwrap_or_default();
+        errors.extend(guard_errors);
+        design = Err(errors);
+    }
+    match design {
         Ok(_) => HttpResponse::Ok().json(WebResponse {
             success: true,
             message: "Table validated".to_string(),
@@ -232,6 +250,11 @@ pub const KNOWN_COLUMN_KEYS: &[&str] = &[
     // flattened `model::FieldRules`
     "enum", "values", "enum_values", "pattern", "min", "max", "min_length", "max_length",
     "email", "url", "message",
+];
+
+/// Keys a `state_machine.transitions[]` object may contain (mirrors `model::StateTransition`).
+pub const KNOWN_TRANSITION_KEYS: &[&str] = &[
+    "from", "to", "roles", "actor_column", "actor_claim", "not_same_as", "require_signature", "guard", "guards",
 ];
 
 /// `^[A-Za-z_][A-Za-z0-9_]*$` without pulling in a regex at startup.
@@ -618,6 +641,25 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
         }
     }
 
+    // ── Generated id pattern ─────────────────────────────────────────────
+    if let Some(col) = schema.columns.iter().find(|c| c.name == "id" && !c.function.is_empty()) {
+        match IdPattern::parse(&col.function) {
+            Err(e) => report.error(route, format!("column 'id': {}", e)),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                for (segment, problem) in crate::nocode::id_pattern::misread_segments(&col.function) {
+                    report.warn(
+                        route,
+                        format!(
+                            "column 'id' function '{}': segment '{}' {}; use the brace syntax for other separators, e.g. \"DRAF-{{YYYY}}-{{0000ID}}\"",
+                            col.function, segment, problem
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     // ── Duplicate columns ────────────────────────────────────────────────
     let mut seen = HashSet::new();
     for col in &schema.columns {
@@ -947,6 +989,9 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
             }
         }
     }
+    for e in crate::nocode::transition_guard::lint(schema) {
+        report.error(route, e);
+    }
     if let Some(lw) = &schema.locked_when {
         for field in lw.get_conditions().keys() {
             if !LintCtx::has_column(schema, field) {
@@ -1188,6 +1233,15 @@ pub fn lint_raw_entity(route: &str, raw: &Value) -> LintReport {
     for key in obj.keys() {
         if !KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()) {
             report.warn(route, format!("unknown top-level key '{}' is ignored", key));
+        }
+    }
+    // A misspelt key here would silently disable a transition rule.
+    let transitions = obj.get("state_machine").and_then(|sm| sm.get("transitions")).and_then(|t| t.as_array());
+    for (i, tr) in transitions.into_iter().flatten().enumerate() {
+        for key in tr.as_object().into_iter().flat_map(|o| o.keys()) {
+            if !KNOWN_TRANSITION_KEYS.contains(&key.as_str()) {
+                report.warn(route, format!("state_machine.transitions[{}] has unknown key '{}' which is ignored", i, key));
+            }
         }
     }
     if let Some(cols) = obj.get("columns").and_then(|c| c.as_array()) {
@@ -1670,6 +1724,25 @@ mod lint_tests {
     }
 
     #[test]
+    fn id_function_pattern_is_linted() {
+        let lint = |function: &str| {
+            let mut v = order_json();
+            v["columns"][0] = json!({"name": "id", "type_data": "varchar(50)", "function": function});
+            let mut m = HashMap::new();
+            m.insert("sales_order".to_string(), schema(v));
+            m.insert("sales_order_item".to_string(), schema(item_json()));
+            lint_schemas(&m, &["sales_order".to_string(), "sales_order_item".to_string()])
+        };
+        let warned = |r: &LintReport| r.warnings.iter().any(|w| w.contains("column 'id' function"));
+        for ok in ["DRAF-{YYYY}-{0000ID}", "DRAF/%Y/0000ID"] {
+            let r = lint(ok);
+            assert!(r.errors.is_empty() && !warned(&r), "{ok}: {:?} {:?}", r.errors, r.warnings);
+        }
+        assert!(warned(&lint("DRAF-%Y-0000ID")));
+        assert!(lint("DRAF-{YEAR}-{0000ID}").errors.iter().any(|e| e.contains("'{YEAR}'")));
+    }
+
+    #[test]
     fn invalid_identifier_is_error() {
         let mut v = order_json();
         v["columns"][1]["name"] = json!("so-number; DROP TABLE x");
@@ -1889,6 +1962,23 @@ mod lint_tests {
         m2.insert("sales_order_item".to_string(), schema(item_json()));
         let rep2 = lint_schemas(&m2, &["sales_order".to_string(), "sales_order_item".to_string()]);
         assert!(rep2.errors.is_empty(), "{:?}", rep2.errors);
+    }
+
+    #[test]
+    fn transition_guard_lint_and_misspelt_transition_key() {
+        let mut v = order_json();
+        v["state_machine"]["transitions"] = json!([{
+            "from": "DRAFT", "to": "SHIPPED", "gaurd": [],
+            "guard": [{"sql": "SELECT {record.nope} = 1", "message": "m"}]
+        }]);
+        let raw = lint_raw_entity("sales_order", &v);
+        assert!(raw.warnings.iter().any(|w| w.contains("transitions[0] has unknown key 'gaurd'")), "{:?}", raw.warnings);
+        assert!(!raw.warnings.iter().any(|w| w.contains("'guard'")), "{:?}", raw.warnings);
+
+        let (mut m, r) = two();
+        m.insert("sales_order".to_string(), schema(v));
+        let rep = lint_schemas(&m, &r);
+        assert!(rep.errors.iter().any(|e| e.contains("transitions[0].guard[0].sql: {record.nope}")), "{:?}", rep.errors);
     }
 
     #[test]

@@ -233,6 +233,61 @@ async fn write_read_cache_etag_metrics() {
     let body: serde_json::Value = r.json().await.unwrap();
     assert_eq!(body["data"].as_array().unwrap().len(), 25);
 
+    // 6c. brace pattern: any separator, one counter shared by POST and import
+    std::fs::write(
+        srv.config_dir.join("entity").join("nc_doc.json"),
+        r#"{
+          "table": "nc_doc",
+          "primary_key": { "columns": ["id"], "auto_increment": false },
+          "columns": [
+            { "name": "id", "nullable": false, "type_data": "varchar(40)", "function": "NC-{request.shift}-{YYYY}-{0000ID}" },
+            { "name": "shift", "nullable": true, "type_data": "varchar(10)" },
+            { "name": "created_at", "nullable": true, "type_data": "timestamp", "default_value": "CURRENT_TIMESTAMP" },
+            { "name": "created_by_id", "nullable": true, "type_data": "varchar(40)" }
+          ],
+          "get": { "enable_method": true, "columns": ["id", "shift"], "order_by": ["id"] },
+          "post": { "enable_method": true, "columns": ["shift"] },
+          "auto_generate": true
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        srv.config_dir.join("routes.json"),
+        r#"{"routes":["master_department","document","nc_doc"],"route_publics":[]}"#,
+    )
+    .unwrap();
+    let r = c.post(url("/admin/reload")).send().await.unwrap();
+    assert_eq!(r.status(), 200, "reload nc_doc: {}", r.text().await.unwrap_or_default());
+    let year = chrono::Utc::now().format("%Y").to_string();
+    let import = async |csv: String| {
+        let body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"nc.csv\"\r\nContent-Type: text/csv\r\n\r\n{csv}\r\n--b--\r\n"
+        );
+        let r = c
+            .post(url("/import/nc_doc"))
+            .header("Content-Type", "multipart/form-data; boundary=b")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let create = async |body: serde_json::Value| {
+        let r = c.post(url("/nc_doc")).json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap())
+    };
+    // Existing numbers, one past its padding and one with other text: the counter starts after 10000.
+    let (status, text) = import(format!("id,shift\nNC-J-{year}-9999,J\nNC-J-{year}-10000,J\nNC-J-{year}-X-0001,J\n")).await;
+    assert_eq!(status, 200, "{}", text);
+    let (status, text) = import("shift\nJ\nK\nJ\n".to_string()).await;
+    assert_eq!(status, 200, "{}", text);
+    let (_, v) = create(serde_json::json!({ "shift": "J" })).await;
+    assert_eq!(v["data"]["id"], format!("NC-J-{year}-10003"), "{}", v);
+    let (_, v) = create(serde_json::json!({ "shift": "K" })).await;
+    assert_eq!(v["data"]["id"], format!("NC-K-{year}-0002"), "{}", v);
+    let (status, v) = create(serde_json::json!({})).await;
+    assert!(status >= 400 && v["message"].as_str().unwrap().contains("'shift' is required"), "{} {}", status, v);
+
     // 7. hot reload: add a brand-new entity on disk, reload, use it immediately
     let r = c.get(url("/master_position?limit=1")).send().await.unwrap();
     assert_eq!(r.status(), 404, "unknown route before reload");
@@ -259,7 +314,7 @@ async fn write_read_cache_etag_metrics() {
     assert_eq!(r.status(), 200);
     let r = c.get(url("/admin/registry")).send().await.unwrap();
     let body: serde_json::Value = r.json().await.unwrap();
-    assert_eq!(body["data"]["generation"], 3, "boot=1, +document, +master_position");
+    assert_eq!(body["data"]["generation"], 4, "boot=1, +document, +nc_doc, +master_position");
 
     // 7a. webhooks via the transactional outbox: deliver to a local listener
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

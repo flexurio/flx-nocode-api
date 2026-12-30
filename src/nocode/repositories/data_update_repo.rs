@@ -567,6 +567,10 @@ pub struct AppliedSignature {
 pub struct TransitionGuardOutcome {
     pub status_transition_authorized: bool,
     pub applied_signature: Option<AppliedSignature>,
+    /// `transitions[].guard` conditions of the authorized transition. They need
+    /// the database, so the caller evaluates them after writing the record and
+    /// its details (`crate::nocode::transition_guard::failed_messages`).
+    pub guards: Vec<crate::model::TransitionGuard>,
 }
 
 fn resolve_caller_identity<'a>(caller: &TransitionCaller<'a>, claim: &str) -> Option<&'a str> {
@@ -628,6 +632,7 @@ pub fn check_transition_guards_detailed(
     // 1. state_machine transition guard
     let mut status_transition_authorized = false;
     let mut applied_signature: Option<AppliedSignature> = None;
+    let mut guards = Vec::new();
     if let Some(sm) = &table_schema.state_machine
         && let Some(new_status_val) = patch.get(&sm.field)
     {
@@ -809,6 +814,7 @@ pub fn check_transition_guards_detailed(
                         });
                     }
 
+                    guards = trans.guard.clone();
                     status_transition_authorized = true;
                 }
             }
@@ -853,6 +859,7 @@ pub fn check_transition_guards_detailed(
     Ok(TransitionGuardOutcome {
         status_transition_authorized,
         applied_signature,
+        guards,
     })
 }
 
@@ -1265,6 +1272,38 @@ pub async fn perform_update(
                                  return Err(e);
                              }
                          }
+                     }
+                 }
+
+                 // `transitions[].guard`: SQL conditions over the updated record and its
+                 // (already synced) child rows. All failing messages are returned at once.
+                 if !guard_outcome.guards.is_empty() {
+                     let mut new_record = old_record.clone();
+                     for (k, v) in &final_patch {
+                         new_record.insert(k.clone(), v.clone());
+                     }
+                     let rejected = match crate::nocode::transition_guard::failed_messages(
+                         &mut *tx,
+                         state.db_type.as_str(),
+                         table_schema,
+                         &guard_outcome.guards,
+                         &new_record,
+                         formula_body.as_ref(),
+                         claims,
+                     )
+                     .await
+                     {
+                         Ok(failed) if failed.is_empty() => None,
+                         Ok(failed) => Some(format!(
+                             "{}{}",
+                             BAD_REQUEST_PREFIX,
+                             failed.join(crate::nocode::transition_guard::MESSAGE_SEPARATOR)
+                         )),
+                         Err(e) => Some(e),
+                     };
+                     if let Some(e) = rejected {
+                         let _ = tx.rollback().await;
+                         return Err(e);
                      }
                  }
 
@@ -1869,6 +1908,7 @@ mod tests {
                         actor_claim: Some("cs".to_string()),
                         not_same_as: vec![],
                         require_signature: None,
+                        guard: Vec::new(),
                     },
                     crate::model::StateTransition {
                         from: serde_json::json!("ACTION_PLANNING"),
@@ -1878,6 +1918,7 @@ mod tests {
                         actor_claim: None, // default: "id"
                         not_same_as: vec![],
                         require_signature: None,
+                        guard: Vec::new(),
                     },
                     crate::model::StateTransition {
                         from: serde_json::json!("EVALUATION_APPROVAL"),
@@ -1887,6 +1928,7 @@ mod tests {
                         actor_claim: Some("cs".to_string()),
                         not_same_as: vec!["prepared_by".to_string(), "pic_nip".to_string()],
                         require_signature: None,
+                        guard: Vec::new(),
                     },
                 ],
             }),
@@ -2006,6 +2048,7 @@ mod tests {
                     actor_claim: None, // inherits "cs" from state_machine
                     not_same_as: vec![],
                     require_signature: None,
+                    guard: Vec::new(),
                 }],
             }),
             ..Default::default()

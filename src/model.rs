@@ -410,6 +410,24 @@ pub struct StateTransition {
     /// `flx_audit_trail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_signature: Option<RequireSignature>,
+    /// Business-rule guards: read-only SQL conditions over the record and
+    /// related rows, evaluated inside the update transaction after `details[]`
+    /// are written and before `action_triggers`. Every failing guard adds its
+    /// `message` to the HTTP 400 response.
+    #[serde(default, alias = "guards", skip_serializing_if = "Vec::is_empty")]
+    pub guard: Vec<TransitionGuard>,
+}
+
+/// One SQL condition of `state_machine.transitions[].guard`.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct TransitionGuard {
+    /// Single `SELECT` whose first row / first column must be truthy.
+    /// Placeholders: `{record.<col>}`, `{request.<path>}`, `{user.<claim>}`.
+    #[serde(default)]
+    pub sql: String,
+    /// Text returned verbatim to the client when the condition is not met.
+    #[serde(default)]
+    pub message: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
