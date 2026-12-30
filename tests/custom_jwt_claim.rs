@@ -19,6 +19,10 @@ const NIP: &str = "0012345";
 /// Mixed-case literal: the query must reach the database exactly as written.
 const QUERY: &str = "SELECT nip FROM cjc_user_profiles WHERE user_id = {:?} AND kind = 'Main'";
 
+/// The tests share one database when `IT_DB_URL` is set; booting two servers at once
+/// would race on table creation.
+static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Server {
     child: Child,
     base: String,
@@ -195,6 +199,7 @@ async fn create(c: &reqwest::Client, base: &str, route: &str, body: Value) -> Va
 
 #[tokio::test]
 async fn custom_jwt_query_fills_cs_claim() {
+    let _db = DB_LOCK.lock().await;
     let srv = start_server(QUERY).await;
     let base = srv.base.as_str();
     let c = reqwest::Client::new();
@@ -239,6 +244,7 @@ async fn custom_jwt_query_fills_cs_claim() {
 
 #[tokio::test]
 async fn broken_custom_jwt_query_is_reported_at_boot() {
+    let _db = DB_LOCK.lock().await;
     let srv = start_server("SELECT nip FROM cjc_no_such_table WHERE user_id = {:?}").await;
     let log = std::fs::read_to_string(&srv.log_path).unwrap();
     assert_eq!(log.matches("WARNING: CUSTOM_JWT_QUERY failed").count(), 1, "{}", log);
