@@ -1,11 +1,10 @@
 use serde_json::Value;
-use actix_web::web;
 use crate::AppState;
 use crate::model::{TableSchema, Column, Index};
 use crate::storage::ast::{Filter as QF, Val as QV};
 use crate::storage::sql_store::{SqlStore, InsertValue, UniqueCheck};
 use crate::database::state::DbParam;
-use crate::log::{log_output, log_output_lazy};
+use crate::log::log_output;
 use crate::nocode::pk_utils::{parse_pk_values, pk_filter};
 
 pub fn dbparam_from_value_and_type(val: &Value, meta: Option<&Column>) -> DbParam {
@@ -39,17 +38,18 @@ pub fn dbparam_from_value_and_type(val: &Value, meta: Option<&Column>) -> DbPara
 }
 
 async fn validate_foreign_keys_batch_put(
-    state: &web::Data<AppState>,
+    state: &AppState,
     tx: &mut dyn crate::storage::traits::TxStore,
     // (col_name, ref_table, ref_column, value, type_data) — type_data is the FK column's own
     // type so the value binds as the correct DbParam variant instead of always TEXT.
     fk_checks: &[(String, String, String, String, String)],
+    accept_deleted: bool,
 ) -> Result<(), String> {
     if fk_checks.is_empty() { return Ok(()); }
 
     // Use SqlStore to build query safely
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-    let (union_sql, params) = ds.preview_validate_fk_batch(fk_checks)
+    let (union_sql, params) = ds.preview_validate_fk_batch(fk_checks, accept_deleted)
         .map_err(|e| format!("Error building FK check query: {}", e))?;
 
     if *crate::ISDEBUG { log_output("QUERY", "FK BATCH", "PUT", union_sql.clone(), true); }
@@ -158,7 +158,7 @@ fn json_val_to_pk_str(v: &Value) -> String {
 }
 
 async fn sync_detail_batch_in_tx(
-    state: &web::Data<AppState>,
+    state: &AppState,
     ds: &SqlStore,
     tx: &mut dyn crate::storage::traits::TxStore,
     batch: &mut PreparedDetailUpdateBatch,
@@ -381,7 +381,7 @@ async fn sync_detail_batch_in_tx(
         .map_err(|e| format!("Error reading final detail items for {}: {}", batch.target_table, e))
 }
 
-fn json_to_i64(v: &Value) -> Option<i64> {
+pub(super) fn json_to_i64(v: &Value) -> Option<i64> {
     match v {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
         Value::String(s) => s.trim().parse::<i64>().ok(),
@@ -390,7 +390,7 @@ fn json_to_i64(v: &Value) -> Option<i64> {
 }
 
 pub async fn validate_unique_constraints_batch_put(
-    state: &web::Data<AppState>,
+    state: &AppState,
     tx: &mut dyn crate::storage::traits::TxStore,
     table: &str,
     indexes: &[Index],
@@ -496,6 +496,10 @@ pub struct AppliedSignature {
     pub field: String,
     pub old_status: String,
     pub new_status: String,
+    /// Record and transition the token was issued for.
+    pub scope: Option<crate::auth::SignatureScope>,
+    /// `require_signature.bind_record`.
+    pub bind_record: bool,
 }
 
 /// Detailed result of [`check_transition_guards_detailed`].
@@ -725,6 +729,8 @@ pub fn check_transition_guards_detailed(
                 field: sm.field.clone(),
                 old_status: old_status_str.to_string(),
                 new_status: new_status_str.to_string(),
+                scope: sig.scope.clone(),
+                bind_record: req_sig.bind_record,
             });
         }
 
@@ -910,45 +916,130 @@ pub fn precheck_transition_reason(
         .map_err(|e| e.trim_start_matches(BAD_REQUEST_PREFIX).to_string())
 }
 
-#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
-pub async fn perform_update(
-    state: &web::Data<AppState>,
+/// A record locked by `locked_when` keeps its `details[]` too, unless the rule lists the detail
+/// field in `except_columns` or the detail opts out with `lock_with_parent: false`.
+fn lock_details(
     table_schema: &TableSchema,
-    route: &str,
-    id_raw: &str,
-    update_fields: Vec<(String, InsertValue)>,
-    mut patch_fields: serde_json::Map<String, Value>,
-    fk_checks: Vec<(String, String, String, String, String)>,
-    mut prepared_details: Vec<PreparedDetailUpdateBatch>,
-    body: &Value,
-    auth_token: Option<String>,
-    actor_id: Option<&str>,
-    claims: Option<&crate::auth::Claims>,
-    transition_caller: TransitionCaller<'_>,
-    audit_ctx: crate::nocode::audit_trail::AuditContext<'_>,
-) -> Result<(String, i32, Value), String> {
-    // Compile AST update (Pre-check)
-    let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-    let mut filter = pk_filter(table_schema, id_raw)?;
-
-    // Ensure not deleted
-    if table_schema.columns.iter().any(|c| c.name == "deleted_at") {
-        filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
+    record: &serde_json::Map<String, Value>,
+    details: &[PreparedDetailUpdateBatch],
+) -> Result<(), String> {
+    for batch in details {
+        if let Some(cfg) = table_schema.details.iter().find(|d| d.field == batch.field) {
+            crate::nocode::parent_lock::check(table_schema, cfg, record)?;
+        }
     }
+    Ok(())
+}
 
-    match ds.preview_update_with(&table_schema.table, Some(&filter), &update_fields) {
-        Ok((s_sql, params_compiled)) => {
-            if *crate::ISDEBUG {
-                log_output("QUERY", "PUT(AST)", route, s_sql.clone(), true);
-                log_output_lazy("PARAM", "PUT(AST)", route, || format!("{:?}", params_compiled), true);
-            }
-        },
-        Err(e) => return Err(format!("Error compiling AST UPDATE: {}", e)),
+/// A token issued for one record and target state signs nothing else.
+fn check_signature_scope(sig: &AppliedSignature, route: &str, id_raw: &str) -> Result<(), String> {
+    match &sig.scope {
+        None if sig.bind_record => Err(format!(
+            "{}Signature required (the token must name entity, record_id and to)",
+            FORBIDDEN_PREFIX
+        )),
+        Some(s) if s.entity != route || s.record_id != id_raw || !s.to.eq_ignore_ascii_case(&sig.new_status) => {
+            Err(format!("{}Signature required (token was issued for another record or transition)", FORBIDDEN_PREFIX))
+        }
+        _ => Ok(()),
     }
+}
 
-    // Transaction
+/// Mark the signature token as used in the same transaction as the signed change. A second use,
+/// even a concurrent one on another replica, fails on the primary key.
+async fn consume_signature(
+    state: &AppState,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    sig: &AppliedSignature,
+) -> Result<(), String> {
+    match crate::nocode::idempotency::claim(tx, state.db_type.as_str(), &format!("sig:{}", sig.jti), "", sig.exp).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("{}Signature token has already been used", FORBIDDEN_PREFIX)),
+        Err(e) => Err(format!("Error executing database statement: {}", e)),
+    }
+}
+
+/// Everything [`update_in_tx`] needs besides the row's schema.
+pub struct UpdateRequest<'a> {
+    pub route: &'a str,
+    pub id_raw: &'a str,
+    pub patch_fields: serde_json::Map<String, Value>,
+    pub fk_checks: Vec<(String, String, String, String, String)>,
+    /// References of the detail lines. Existing lines are sent again on every save, so theirs
+    /// may point to a record that was soft-deleted since.
+    pub detail_fk_checks: Vec<(String, String, String, String, String)>,
+    pub details: Vec<PreparedDetailUpdateBatch>,
+    pub body: &'a Value,
+    pub auth_token: Option<&'a str>,
+    pub actor_id: Option<&'a str>,
+    pub claims: Option<&'a crate::auth::Claims>,
+    pub transition_caller: TransitionCaller<'a>,
+    pub audit_ctx: crate::nocode::audit_trail::AuditContext<'a>,
+    /// Nesting level of route actions fired by triggers (0 = the HTTP request itself).
+    pub depth: usize,
+}
+
+/// Result of an update.
+#[derive(Debug, Default)]
+pub struct UpdateOutcome {
+    /// Changed columns, synced details and trigger write-backs.
+    pub data: serde_json::Map<String, Value>,
+    /// Other routes written by its triggers; their caches must be invalidated after commit.
+    pub touched_routes: Vec<String>,
+    /// `(jti, exp)` of the signature token this update used.
+    pub signature: Option<(String, i64)>,
+}
+
+/// Update one record in its own transaction (`PUT` / `PATCH /<route>/{id}`).
+pub async fn perform_update(
+    state: &AppState,
+    table_schema: &TableSchema,
+    req: UpdateRequest<'_>,
+) -> Result<UpdateOutcome, String> {
     let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
-    
+    match update_in_tx(state, &mut *tx, table_schema, req).await {
+        Ok(outcome) => {
+            tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
+            // Other replicas and later requests refuse the token without a database round-trip.
+            if let Some((jti, exp)) = &outcome.signature {
+                crate::auth::revoke_jti(jti, *exp);
+            }
+            Ok(outcome)
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// The whole update pipeline of a route inside a transaction the caller owns: row lock, version
+/// check, state machine, `locked_when`, FK / unique checks, `validate_data`, pre/post-process,
+/// `details[]`, `on_update` triggers, webhooks and audit trail. Never commits or rolls back:
+/// on `Err` the caller must roll back.
+#[allow(clippy::collapsible_if)]
+pub async fn update_in_tx(
+    state: &AppState,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    table_schema: &TableSchema,
+    req: UpdateRequest<'_>,
+) -> Result<UpdateOutcome, String> {
+    let UpdateRequest {
+        route,
+        id_raw,
+        mut patch_fields,
+        mut fk_checks,
+        detail_fk_checks,
+        details: mut prepared_details,
+        body,
+        auth_token,
+        actor_id,
+        claims,
+        transition_caller,
+        audit_ctx,
+        depth,
+    } = req;
+
     // Fetch pre-update record state for triggers, state machine, and conditional evaluation
     let mut old_record: serde_json::Map<String, Value> = serde_json::Map::new();
     // Lock the row for the rest of the transaction so two concurrent updates
@@ -966,14 +1057,12 @@ pub async fn perform_update(
             }
         }
         Err(e) => {
-            let _ = tx.rollback().await;
             return Err(format!("Error reading current record: {}", e));
         }
     }
 
     // A missing or soft-deleted row is a 404 whatever the guards below would say.
     if old_record.is_empty() || old_record.get("deleted_at").is_some_and(|v| !v.is_null()) {
-        let _ = tx.rollback().await;
         return Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw));
     }
 
@@ -992,7 +1081,6 @@ pub async fn perform_update(
         if let (Some(exp), Some(cur)) = (expected, current)
             && exp != cur
         {
-            let _ = tx.rollback().await;
             return Err(format!(
                 "{}record {} is at version {}, request expected {}",
                 CONFLICT_PREFIX, id_raw, cur, exp
@@ -1010,10 +1098,11 @@ pub async fn perform_update(
     let guard_outcome = match check_transition_guards_detailed(table_schema, &old_record, &patch_fields, transition_caller) {
         Ok(outcome) => outcome,
         Err(e) => {
-            let _ = tx.rollback().await;
             return Err(e);
         }
     };
+
+    lock_details(table_schema, &old_record, &prepared_details)?;
 
     // 1b. Electronic signature auto-fill (`require_signature`):
     //     Populate server-authoritative `by_column`, `at_column`, and
@@ -1022,6 +1111,8 @@ pub async fn perform_update(
     let mut applied_signature_with_at: Option<(AppliedSignature, String)> = None;
     let mut pg_timestamp_at_col: Option<(String, String)> = None;
     if let Some(sig) = guard_outcome.applied_signature {
+        check_signature_scope(&sig, route, id_raw)?;
+        consume_signature(state, &mut *tx, &sig).await?;
         let now_utc = chrono::Utc::now();
         let signed_at_iso = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let signed_at_sql = now_utc.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1068,7 +1159,6 @@ pub async fn perform_update(
         if let Some(meta) = table_schema.columns.iter().find(|c| c.name == *col)
             && let Err(e) = crate::nocode::field_rules::validate_field_message(meta, &value)
         {
-            let _ = tx.rollback().await;
             return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
         }
         patch_fields.insert(col.clone(), value);
@@ -1089,16 +1179,19 @@ pub async fn perform_update(
             audit_ctx.reason,
         )
     {
-        let _ = tx.rollback().await;
         return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
     }
 
-    // Batch FK Validation
-    if !fk_checks.is_empty() {
-         if let Err(e) = validate_foreign_keys_batch_put(state, &mut *tx, &fk_checks).await {
-             let _ = tx.rollback().await;
-             return Err(e);
-         }
+    // Batch FK Validation. A reference that does not change may point to a soft-deleted record.
+    fk_checks.retain(|(col, _, _, value, _)| old_record.get(col).map(json_val_to_pk_str).as_deref() != Some(value));
+    validate_foreign_keys_batch_put(state, &mut *tx, &fk_checks, false).await?;
+    validate_foreign_keys_batch_put(state, &mut *tx, &detail_fk_checks, true).await?;
+
+    // Lines of a locked document cannot be changed, nor moved into or out of one.
+    if depth == 0 {
+        let mut moved = old_record.clone();
+        moved.extend(patch_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+        crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record, &moved]).await?;
     }
 
     // Unique Validation
@@ -1118,10 +1211,7 @@ pub async fn perform_update(
             let own_key: Vec<(String, DbParam)> =
                 table_schema.primary_key.columns.iter().cloned().zip(own_key_params.clone()).collect();
 
-            if let Err(msg) = validate_unique_constraints_batch_put(state, &mut *tx, &table_schema.table, &table_schema.indexes, &table_schema.columns, &effective_values, &own_key).await {
-                 let _ = tx.rollback().await;
-                 return Err(msg);
-            }
+            validate_unique_constraints_batch_put(state, &mut *tx, &table_schema.table, &table_schema.indexes, &table_schema.columns, &effective_values, &own_key).await?;
         }
     }
 
@@ -1151,10 +1241,7 @@ pub async fn perform_update(
 
     // Validate Data Formula (API based)
     if table_schema.put.validate_data.starts_with("API:") {
-         if let Err(e) = crate::nocode::validate::validate_api_formula(&table_schema.put.validate_data, formula_body.as_ref(), auth_token.as_deref(), claims).await {
-             let _ = tx.rollback().await;
-             return Err(e);
-         }
+         crate::nocode::validate::validate_api_formula(&table_schema.put.validate_data, formula_body.as_ref(), auth_token, claims).await?;
     }
 
     // Validate Data Formula
@@ -1164,18 +1251,15 @@ pub async fn perform_update(
                  match tx.raw_sql(&built_sql, params).await {
                      Ok(row) => {
                          if row.is_empty() || !crate::helpers::validation_row_is_truthy(&row[0]).unwrap_or(false) {
-                             let _ = tx.rollback().await;
                              return Err("Validation data from table is not valid/empty".to_string());
                          }
                      }
                      Err(e) => {
-                         let _ = tx.rollback().await;
                          return Err(format!("Error in validation_data: {}", e));
                      }
                  }
              }
              Err(e) => {
-                 let _ = tx.rollback().await;
                  return Err(format!("Error building validation formula: {}", e));
              }
          }
@@ -1184,7 +1268,6 @@ pub async fn perform_update(
     // Pre-Process
     if table_schema.put.pre_process.contains("SQL:") {
         if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.put.pre_process.clone(), formula_body.as_ref(), route, claims).await {
-            let _ = tx.rollback().await;
             return Err(format!("Error in pre-process: {}", err));
         }
     }
@@ -1205,11 +1288,9 @@ pub async fn perform_update(
     
     match tx.update(&table_schema.table, Some(filter), doc_json).await {
          Ok(0) if version_guard.is_some() => {
-             let _ = tx.rollback().await;
              Err(format!("{}record {} was modified concurrently, reload and retry", CONFLICT_PREFIX, id_raw))
          }
          Ok(0) => {
-             let _ = tx.rollback().await;
              Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw))
          }
          Ok(_) => {
@@ -1228,7 +1309,6 @@ pub async fn perform_update(
                      )
                  {
                      if let Err(e) = tx.raw_execute(&pg_sql, pg_params).await {
-                         let _ = tx.rollback().await;
                          return Err(format!("Error stamping signature timestamp: {}", e));
                      }
                      final_patch.insert(at_col.clone(), Value::String(iso.clone()));
@@ -1261,7 +1341,6 @@ pub async fn perform_update(
                              match crate::nocode::audit_trail::select_rows_where_eq(&mut *tx, t, &batch.foreign_key_column, &fk_val).await {
                                  Ok(rows) => rows,
                                  Err(e) => {
-                                     let _ = tx.rollback().await;
                                      return Err(format!("Error recording audit trail: {}", e));
                                  }
                              }
@@ -1292,7 +1371,6 @@ pub async fn perform_update(
                                  )
                                  .await
                              {
-                                 let _ = tx.rollback().await;
                                  return Err(if e.starts_with(crate::nocode::audit_trail::REASON_REQUIRED_PREFIX) {
                                      format!("{}{}", BAD_REQUEST_PREFIX, e)
                                  } else {
@@ -1302,7 +1380,6 @@ pub async fn perform_update(
                              final_patch.insert(batch.field.clone(), Value::Array(final_rows));
                          }
                          Err(e) => {
-                             let _ = tx.rollback().await;
                              return Err(e);
                          }
                      }
@@ -1336,7 +1413,6 @@ pub async fn perform_update(
                      Err(e) => Some(e),
                  };
                  if let Some(e) = rejected {
-                     let _ = tx.rollback().await;
                      return Err(e);
                  }
              }
@@ -1349,7 +1425,7 @@ pub async fn perform_update(
                      new_record.insert(k.clone(), v.clone());
                  }
 
-                 let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token.as_deref(), 0);
+                 let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, depth);
                  let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
                      parent_table: &table_schema.table,
                      parent_pk: id_raw,
@@ -1382,7 +1458,6 @@ pub async fn perform_update(
                          }
                      }
                      Err(err) => {
-                         let _ = tx.rollback().await;
                          return Err(crate::nocode::trigger_engine::wrap_error("Action trigger failed", &err));
                      }
                  }
@@ -1398,7 +1473,6 @@ pub async fn perform_update(
                      route,
                      claims,
                  ).await {
-                     let _ = tx.rollback().await;
                      return Err(format!("Error in post-process: {}", err));
                  }
              }
@@ -1412,7 +1486,6 @@ pub async fn perform_update(
                  if let Err(e) = crate::nocode::outbox::enqueue_in_tx(
                      &mut *tx, table_schema, route, "on_update", id_raw, actor_id, &new_record, Some(&old_record),
                  ).await {
-                     let _ = tx.rollback().await;
                      return Err(format!("Error queueing webhook: {}", e));
                  }
              }
@@ -1434,7 +1507,6 @@ pub async fn perform_update(
                      &changes,
                      audit_ctx.reason,
                  ) {
-                     let _ = tx.rollback().await;
                      return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
                  }
                  if let Err(e) = crate::nocode::audit_trail::record_update_in_tx(
@@ -1447,7 +1519,6 @@ pub async fn perform_update(
                  )
                  .await
                  {
-                     let _ = tx.rollback().await;
                      return Err(format!("Error recording audit trail: {}", e));
                  }
              }
@@ -1472,27 +1543,19 @@ pub async fn perform_update(
                  )
                  .await
              {
-                 let _ = tx.rollback().await;
                  return Err(format!("Error recording signature audit trail: {}", e));
              }
 
-             tx.commit()
-                 .await
-                 .map_err(|e| format!("Error committing transaction: {}", e))?;
-
-             crate::database::state::invalidate_routes(state, &effects.touched_routes).await;
              // Written back by triggers (`then_set_parent`), audited there as TRIGGER_UPDATE.
              final_patch.extend(effects.parent_patch);
 
-             // Single-use signature token: revoke `jti` after the signed transition commits.
-             if let Some((ref sig, _)) = applied_signature_with_at {
-                 crate::auth::revoke_jti(&sig.jti, sig.exp);
-             }
-
-             Ok(("Data updated successfully".to_string(), 1, Value::Object(final_patch)))
+             Ok(UpdateOutcome {
+                 data: final_patch,
+                 touched_routes: effects.touched_routes,
+                 signature: applied_signature_with_at.map(|(sig, _)| (sig.jti, sig.exp)),
+             })
          }
          Err(e) => {
-             let _ = tx.rollback().await;
              Err(format!("Error NCO-PUT: {}", e))
          }
     }
@@ -1986,6 +2049,7 @@ mod tests {
                     to: "IMPLEMENTATION".to_string(),
                     roles: vec!["plant_qa_manager".to_string()],
                     require_signature: Some(crate::model::RequireSignature {
+                        bind_record: false,
                         meaning_column: Some("approved_meaning".to_string()),
                         by_column: Some("approved_by".to_string()),
                         at_column: Some("approved_at".to_string()),
@@ -2015,6 +2079,7 @@ mod tests {
 
         // 2. Signature token belonging to another user -> 403
         let other_sig = crate::auth::SignatureClaims {
+            scope: None,
             id: "99".to_string(),
             nm: "Other".to_string(),
             cs: "NIP-0099".to_string(),
@@ -2036,6 +2101,7 @@ mod tests {
 
         // 3. Disallowed meaning -> 403
         let bad_meaning_sig = crate::auth::SignatureClaims {
+            scope: None,
             id: "42".to_string(),
             nm: "QA".to_string(),
             cs: "NIP-0042".to_string(),
@@ -2057,6 +2123,7 @@ mod tests {
 
         // 4. Valid signature for same user -> returns AppliedSignature with NIP identity
         let good_sig = crate::auth::SignatureClaims {
+            scope: None,
             id: "42".to_string(),
             nm: "QA".to_string(),
             cs: "NIP-0042".to_string(),

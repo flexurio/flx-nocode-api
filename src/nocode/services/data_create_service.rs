@@ -53,6 +53,26 @@ fn value_is_present(v: Option<&Value>) -> bool {
     }
 }
 
+/// Headers of a queued create. It always has an `Idempotency-Key`: a job delivered twice (worker
+/// died after its commit) must not create two records.
+pub(super) fn queued_create_headers(req: &actix_web::HttpRequest) -> Vec<(String, String)> {
+    let mut headers = crate::nocode::audit_trail::forwarded_headers(req);
+    let name = crate::nocode::idempotency::HEADER;
+    if !headers.iter().any(|(k, _)| k == name) {
+        headers.push((name.to_string(), format!("job-{}", crate::auth::new_jti())));
+    }
+    headers
+}
+
+/// Fields the caller may write through `req` (import): what its own rule allows, narrowed by the
+/// rule of `POST /<route>` when the caller has one.
+pub(super) fn create_access_fields(claims: &crate::auth::Claims, route: &str, req: &actix_web::HttpRequest) -> Option<Vec<String>> {
+    crate::auth::intersect_fields(
+        crate::auth::allowed_fields_for(claims, req),
+        crate::auth::allowed_fields_at(claims, &format!("/{}", route), "POST"),
+    )
+}
+
 /// `state_machine.initial` enforcement for one record about to be created.
 ///
 /// Opt-in: does nothing when the entity has no `state_machine` or no `initial`.
@@ -162,7 +182,7 @@ pub async fn process_insert_request(
             route: route.to_string(),
             op: crate::nocode::consumer::WriteOpKind::Post,
             body,
-            headers: crate::nocode::audit_trail::forwarded_headers(req),
+            headers: queued_create_headers(req),
             enqueued_at: chrono::Utc::now().to_rfc3339(),
             actor_id: actor_id_opt.clone(),
             claims: claims_opt.clone(),
@@ -181,6 +201,7 @@ pub async fn process_insert_request(
         };
     }
 
+    let once = crate::nocode::idempotency::IdemKey::from_request(req, route, actor_id_opt.as_deref(), &body).map_err(err)?;
     let prepared = prepare_insert(state, table_schema, route, &mut body, actor_id_opt.as_deref())?;
 
     // 7. Execute Repository
@@ -219,7 +240,7 @@ pub async fn process_insert_request(
     let mut attempt = 0u32;
     let insert_result = loop {
         attempt += 1;
-        let r = data_create_repo::perform_insert(state, table_schema, &body, prepared.clone(), &insert_req).await;
+        let r = data_create_repo::perform_insert(state, table_schema, &body, prepared.clone(), &insert_req, once.as_ref()).await;
         match &r {
             Err(e) if attempt < 8
                 && ((generated_id && is_generated_id_collision(e, &table_schema.table)) || is_retryable_tx_failure(e)) =>
@@ -265,7 +286,7 @@ pub async fn process_insert_request(
 /// Validate `body` against the route's `post` rules and turn it into bound column values, FK checks
 /// and detail batches. Pure in-memory work: nothing here touches the database.
 #[allow(clippy::collapsible_if)]
-fn prepare_insert(
+pub(super) fn prepare_insert(
     state: &AppState,
     table_schema: &TableSchema,
     route: &str,
@@ -923,7 +944,7 @@ fn is_generated_id_collision(e: &str, table: &str) -> bool {
 /// Whole-transaction failures that are safe to retry: an InnoDB deadlock (the server already rolled the
 /// transaction back) or a `{seq:}` scope whose first-use row could not be created because a concurrent
 /// creator won the race inside a transaction that was then rolled back.
-fn is_retryable_tx_failure(e: &str) -> bool {
+pub(super) fn is_retryable_tx_failure(e: &str) -> bool {
     let m = e.to_ascii_lowercase();
     m.contains("1213") || m.contains("deadlock") || m.contains("could not be initialised")
 }

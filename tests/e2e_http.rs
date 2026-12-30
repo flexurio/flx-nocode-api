@@ -670,7 +670,8 @@ async fn declared_filters_validate_and_undeclared_are_refused() {
         }
     }
     let (status, body) = get("/export/plant_sites?filter=%7B%22code.eq%22%3A%22TL%22%7D").await;
-    assert_eq!(status, 400, "{}", body);
+    assert_eq!(status, 200, "{}", body);
+    assert!(body.contains("TL") && !body.contains("TX"), "{}", body);
     // Not a filter: cache buster and control parameters.
     let (status, body) = get("/plant_sites?_=123&count=true&fields=code").await;
     assert_eq!((status, rows(&body)), (200, 2), "{}", body);

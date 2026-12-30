@@ -492,8 +492,38 @@ fn lint_trigger_actions(
                 );
             }
         }
-        if action.action_type.eq_ignore_ascii_case("create_via_route") {
-            lint_create_via_route(ctx, report, route, &format!("action_triggers '{}' action '{}'", trigger_name, label), action);
+        let action_type = action.action_type.to_ascii_lowercase();
+        if matches!(action_type.as_str(), "update" | "decrement" | "insert" | "insert_batch")
+            && let Some(target) = ctx.find_schema(&action.target_table)
+        {
+            let state = target.state_machine.as_ref().map(|s| s.field.as_str()).filter(|f| !f.is_empty());
+            let update = matches!(action_type.as_str(), "update" | "decrement");
+            let skipped = if update && !target.locked_when.is_empty() {
+                Some("locked_when")
+            } else if state.is_some_and(|s| !update || action.set.as_ref().is_some_and(|set| set.contains_key(s))) {
+                Some("state_machine")
+            } else {
+                None
+            };
+            if let Some(rule) = skipped {
+                report.warn(
+                    route,
+                    format!(
+                        "action_triggers '{}' action '{}' writes '{}' directly and skips its {}; use {} to apply it",
+                        trigger_name,
+                        label,
+                        action.target_table,
+                        rule,
+                        if update { "update_via_route" } else { "create_via_route" }
+                    ),
+                );
+            }
+        }
+        if action_type == "update_via_route" && action.id.as_deref().is_none_or(|i| i.trim().is_empty()) {
+            report.error(route, format!("action_triggers '{}' action '{}' requires 'id'", trigger_name, label));
+        }
+        if matches!(action_type.as_str(), "create_via_route" | "update_via_route") {
+            lint_via_route(ctx, report, route, &format!("action_triggers '{}' action '{}'", trigger_name, label), action);
         }
         lint_condition_expression(
             report,
@@ -515,7 +545,7 @@ fn lint_condition_expression(report: &mut LintReport, route: &str, what: &str, c
     }
 }
 
-fn lint_create_via_route(
+fn lint_via_route(
     ctx: &LintCtx<'_>,
     report: &mut LintReport,
     route: &str,
@@ -1959,6 +1989,8 @@ mod lint_tests {
 
         for (bad, message) in [
             (json!({ "type": "create_via_route", "route": "nope", "body": {} }), "is not a loaded route"),
+            (json!({ "type": "update_via_route", "route": "nope", "id": "1", "body": {} }), "is not a loaded route"),
+            (json!({ "type": "update_via_route", "route": target, "body": {} }), "requires 'id'"),
             (json!({ "type": "create_via_route", "route": target }), "requires 'body'"),
             (json!({ "type": "create_via_route", "route": target, "body": {}, "as": "parent" }), "reserved name"),
             (json!({ "type": "create_via_route", "route": target, "body": {}, "then_set_parent": { "nope": "1" } }), "then_set_parent 'nope'"),

@@ -728,7 +728,8 @@ impl SqlStore {
     }
 
     /// Build a batch UNION ALL query to validate foreign keys.
-    /// checks: (col_name, ref_table, ref_column, value_to_check)
+    /// checks: (col_name, ref_table, ref_column, value_to_check). Soft-deleted parents do not
+    /// count, unless `accept_deleted`.
     pub fn preview_validate_fk_batch(
         &self,
         // (col_name, ref_table, ref_column, value, type_data) — type_data is the FK column's
@@ -736,6 +737,7 @@ impl SqlStore {
         // variant. Binding an int PK check as TEXT unconditionally made valid FK references
         // fail validation on backends that don't implicitly cast text to int (e.g. Postgres).
         checks: &[(String, String, String, String, String)],
+        accept_deleted: bool,
     ) -> anyhow::Result<(String, Vec<DbParam>)> {
         if checks.is_empty() { return Ok(("".to_string(), vec![])); }
 
@@ -747,9 +749,14 @@ impl SqlStore {
             // Use CASE WHEN EXISTS(...) THEN 1 ELSE 0 END to ensure compatibility (MSSQL doesn't support raw EXISTS in select list)
             // Functionally returns 1 for valid (exists), 0 for invalid.
             idx += 1;
+            let active = if !accept_deleted && crate::registry::is_soft_deletable(ref_table) {
+                " AND deleted_at IS NULL"
+            } else {
+                ""
+            };
             queries.push(format!(
-                "SELECT '{}' as _col, '{}' as _table, CASE WHEN EXISTS(SELECT 1 FROM {} WHERE {} = {}) THEN 1 ELSE 0 END as _valid",
-                col_name, ref_table, ref_table, ref_column, next_placeholder_for(&self.db_type, idx)
+                "SELECT '{}' as _col, '{}' as _table, CASE WHEN EXISTS(SELECT 1 FROM {} WHERE {} = {}{}) THEN 1 ELSE 0 END as _valid",
+                col_name, ref_table, ref_table, ref_column, next_placeholder_for(&self.db_type, idx), active
             ));
             params.push(crate::nocode::pk_utils::dbparam_from_str_and_type(value, type_data));
         }

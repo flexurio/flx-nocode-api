@@ -51,7 +51,7 @@ pub async fn validate_foreign_keys_batch(
     // Use SqlStore to build the query safely
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
     let (union_sql, params) = ds
-        .preview_validate_fk_batch(fk_checks)
+        .preview_validate_fk_batch(fk_checks, false)
         .map_err(|e| format!("Error building FK check query: {}", e))?;
 
     log_output("QUERY", "FK BATCH", "POST", union_sql.clone(), true);
@@ -390,6 +390,23 @@ pub struct PreparedInsert {
     pub details: Vec<PreparedDetailBatch>,
 }
 
+impl PreparedInsert {
+    /// Use the id the client gives instead of the next generated one (import of existing records).
+    pub fn keep_given_id(&mut self, body: &Value) {
+        let id = match body.get("id") {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => return,
+        };
+        if id.is_empty() || self.function_id_split.is_empty() {
+            return;
+        }
+        self.function_id_split.clear();
+        self.doc_map.insert("id".to_string(), Value::String(id.clone()));
+        self.insert_fields.push(("id".to_string(), InsertValue::Param(DbParam::Str(id))));
+    }
+}
+
 /// Who is creating the record and through which route.
 #[derive(Clone)]
 pub struct InsertRequest<'a> {
@@ -586,14 +603,42 @@ pub async fn perform_insert(
     body: &Value,
     prepared: PreparedInsert,
     req: &InsertRequest<'_>,
+    once: Option<&crate::nocode::idempotency::IdemKey>,
 ) -> Result<InsertOutcome, String> {
     let mut tx = state
         .store
         .begin_tx()
         .await
         .map_err(|e| format!("Error starting transaction: {}", e))?;
-    match insert_in_tx(state, &mut *tx, table_schema, body, prepared, req).await {
-        Ok(outcome) => {
+    let dialect = state.db_type.as_str();
+    let created = async {
+        if let Some(key) = once
+            && !key.claim(&mut *tx, dialect).await.map_err(|e| format!("Error executing database statement: {}", e))?
+        {
+            return Ok(None);
+        }
+        let outcome = insert_in_tx(state, &mut *tx, table_schema, body, prepared, req).await?;
+        if let Some(key) = once {
+            // The response carries the caller's plaintext of encrypted columns: not for storage.
+            let mut data = outcome.data.clone();
+            data.retain(|k, _| !table_schema.columns.iter().any(|c| c.encrypt && c.name == *k));
+            key.save_response(&mut *tx, &data)
+                .await
+                .map_err(|e| format!("Error executing database statement: {}", e))?;
+        }
+        Ok(Some(outcome))
+    }
+    .await;
+    match created {
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            let data = match once {
+                Some(key) => key.replay(state).await?,
+                None => serde_json::Map::new(),
+            };
+            Ok(InsertOutcome { data, touched_routes: Vec::new() })
+        }
+        Ok(Some(outcome)) => {
             tx.commit()
                 .await
                 .map_err(|e| format!("Error committing transaction: {}", e))?;
@@ -623,6 +668,11 @@ pub async fn insert_in_tx(
 
     // Batch validate all foreign keys in one query (inside the transaction).
     validate_foreign_keys_batch(state, &mut *tx, &fk_checks).await?;
+
+    // A line cannot be added to a locked document.
+    if *depth == 0 {
+        crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&doc_map]).await?;
+    }
 
     // Batch validate unique constraints when all indexed columns are present.
     // The database unique index remains the final guard (a concurrent insert

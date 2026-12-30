@@ -237,6 +237,7 @@ cp .env.example .env
 | Variable | Description |
 |----------|-------------|
 | `CUSTOME_JWT_QUERY` | SQL run at login to enrich the JWT `cs` claim. Use `{:?}` as the user‑id placeholder, e.g. `SELECT email FROM flx_users WHERE id = {:?}`. (`CUSTOM_JWT_QUERY` is also accepted.) The first row is used: its `cs` column if present, otherwise the first column; keep the column textual to preserve leading zeros. The query runs once at boot for the `admin` user and logs a warning if it fails or returns nothing. |
+| `IDEMPOTENCY_TTL_HOURS` | How long an `Idempotency-Key` is remembered (default `24`). See [§25.5b](#255b-safe-retries-idempotency-key). |
 | `WHITE_LIST_IP` | Comma‑separated IPs / CIDR ranges that bypass JWT validation. They never count as admin (`/admin/*`, `/seed`). Do not list your reverse proxy's address. |
 | `TRUST_PROXY_HEADERS` | `true` to take the client address from `X-Forwarded-For` / `X-Real-IP`. Default `false`: the address of the TCP connection is used. Set it only when every request passes through your proxy. |
 | `TRUSTED_PROXIES` | IPs / CIDR ranges of your proxies. The client address is the last `X-Forwarded-For` hop that is not one of them. |
@@ -262,7 +263,6 @@ cp .env.example .env
 | `UPLOAD_TEXT_LIMIT_KB` | `1024` | Max size of a text form field. |
 | `UPLOAD_MAX_FILES` / `UPLOAD_MAX_FIELDS` | `10` / `200` | Multipart limits. |
 | `UPLOAD_EXT_ALLOW` | — | Comma‑separated allow‑list of upload file extensions. |
-| `IMPORT_BATCH_SIZE` | — | Rows per batch during import. |
 | `RATE_LIMIT_LOGIN_PER_MIN` | `10` | Login attempts per minute. |
 | `RATE_LIMIT_VERIFY_PASSWORD_PER_MIN` | `10` | Per‑user limit for `POST /auth/verify-password` (electronic signature re-auth; isolated from login rate limit). |
 | `JWT_SIGNATURE_TTL_SECS` | `120` | Lifetime in seconds of `signature_token` issued by `POST /auth/verify-password` (default 2 minutes). |
@@ -664,6 +664,7 @@ Configure one or more detail relationships inside `LOC_CONFIG/entity/<parent_rou
 | `columns` | `[]` | *(optional)* Column whitelist for child records. If specified, any extra keys in detail items are safely ignored. |
 | `update_strategy` | `"replace"` | Strategy on `PUT`/`PATCH /<route>/{id}`: `"replace"` (delete all existing child rows & insert new), `"upsert"` (update rows matching `id`, insert rows without `id`, and delete or keep omitted rows per `delete_missing`), or `"append"` (insert new rows only; existing rows are untouched). |
 | `delete_missing` | `true` | Only applies when `update_strategy` is `"upsert"`. When `true` (default), existing child rows omitted from the payload are soft-deleted (if `del.type_delete == "soft"` and the child table has `deleted_at`) or hard-deleted. Set to `false` to leave omitted child rows untouched. |
+| `lock_with_parent` | `true` | The lines share the lock of their document: while the parent matches [`locked_when`](#111-document-immutability-lock-locked_when), they cannot be changed through `PUT /<route>/{id}` or through the child's own route. `false` turns this off. |
 | `cascade_delete` | `true` | When `true`, deleting the parent via `DELETE /<route>/{id}` automatically deletes child records in the same transaction. |
 
 ### 9.2 Creating Master‑Detail Records (`POST`)
@@ -849,6 +850,8 @@ When calling `GET /<parent_route>` or `GET /<parent_route>/{id}`, Flexurio autom
 }
 ```
 
+Lines show the columns of the child's own `get.columns` when its `GET` is enabled, plus the key columns. Access to the parent includes its lines, unless `rules.json` has a `GET` rule for the child route: then that rule decides. Its `allowed_fields` apply to the lines, and a caller it refuses gets the document without the field.
+
 `GET /<route>/{id}` works for every entity with `get.enable_method: true`, with or without `details[]`:
 
 - It returns the same envelope as the list, so `data` is an array with exactly one record. An unknown (or soft-deleted) id returns **`404 Not Found`**.
@@ -1017,6 +1020,7 @@ Add an `"action_triggers"` (or `"triggers"`) array to `LOC_CONFIG/entity/<route>
 | `insert` | `target_table`, `values` (or `fields`) | Inserts a new single row into `target_table` with dynamic placeholder resolution, type coercion, and formula calculations. |
 | `insert_batch` | `target_table`, `rows[]`, `validate` | Bulk-inserts multiple rows within the transaction (e.g. balanced GL journal vouchers). Supports `validate.assert_balanced` for double-entry ledger verification. |
 | `create_via_route` | `route`, `body`, `as`, `then_set_parent`, `as_caller` | Creates a record through another route's `POST` rules in the same transaction. See [below](#create-a-document-in-another-route-create_via_route). |
+| `update_via_route` | `route`, `id`, `body`, `as`, `then_set_parent`, `as_caller`, `optional` | Updates a record through another route's `PUT` rules in the same transaction. See [below](#change-a-document-in-another-route-update_via_route). |
 | `sql` | `statement`, `params[]` | Parameterized raw SQL escape hatch. Placeholders (`{:?}`, `?`, `$1`, `@p1`) are automatically rehydrated per database dialect. |
 
 #### Create a Document in Another Route (`create_via_route`)
@@ -1054,6 +1058,26 @@ Add an `"action_triggers"` (or `"triggers"`) array to `LOC_CONFIG/entity/<route>
 * **What runs**: required fields and column rules, the `function` id (same `flx_sequences` counter as `POST`, so no duplicates or gaps), `state_machine.initial`, foreign keys, unique indexes, `validate_data`, `pre_process` / `post_process`, `details[]`, `on_create` triggers, webhooks and `audit_trail`.
 * **Audit**: the new record is logged as `TRIGGER_CREATE` and the write-back as `TRIGGER_UPDATE`, with the caller as actor.
 * **Limits**: at most 5 nested creates, to stop trigger loops. In cron schedules it works through the entity's `on_update` triggers, not as a direct `schedules[].actions[]` type.
+
+#### Change a Document in Another Route (`update_via_route`)
+`update` writes columns directly: it skips the target's `state_machine` and `locked_when` (the config lint warns about it). `update_via_route` applies the same code as `PUT /<route>/{id}`, inside the transaction of the request that fired the trigger:
+
+```json
+{
+  "type": "update_via_route",
+  "route": "purchase_order",
+  "id": "{parent.po_id}",
+  "body": { "status": "RECEIVED" },
+  "as": "po",
+  "then_set_parent": { "po_status": "{po.status}" }
+}
+```
+
+* `body`, `as` and `then_set_parent` work as in `create_via_route`. `as` holds the whole updated record.
+* A refusal (illegal transition, locked record, failed guard, missing field) rolls back the triggering change too.
+* `optional: true` skips the step when `id` is empty or the record does not exist; otherwise both are errors.
+* Without `as_caller`, transitions run with the role `system`, as in cron schedules: add it to `roles` of a transition that is restricted. With `as_caller: true` the caller's `PUT` access, `allowed_fields` and roles apply.
+* The change is audited as `TRIGGER_UPDATE`. Nested steps are limited to 5, as for creates.
 
 #### Concurrency & Atomic Row-Locking (`atomic: true`)
 High-volume ERP environments face race condition risks during inventory deductions and account balance updates (e.g. concurrent checkout requests attempting to fulfill orders against the same remaining stock).
@@ -1501,7 +1525,7 @@ Use an array when the editable columns depend on the state:
 - **Update**: rules are read in order and the **first** one that matches the current record decides which columns stay editable. Later rules are ignored.
 - **Delete**: a record matched by **any** rule cannot be deleted.
 - A `PUT`/`PATCH` is rejected when it *contains* a locked column, even with an unchanged value. Send only the columns that change.
-- The lock covers the record's own columns. `details[]` rows sent with an otherwise permitted update are still written.
+- The lock covers `details[]` too, also when a line is written through its own route. To keep the lines of one rule editable, list the detail `field` in its `except_columns`; to exempt a detail from every rule, set `lock_with_parent: false` on it.
 
 #### Restricting Deletes (`del.allowed_when`)
 
@@ -1635,8 +1659,8 @@ Signature semantics:
 
 - **`by_column`** receives the signer's NIP (`cs`) when the transition's effective `actor_claim` is `"cs"`, otherwise the user `id`. **`at_column`** receives the server time (UTC; on PostgreSQL temporal columns `CURRENT_TIMESTAMP` is used). **`meaning_column`** receives the meaning stored in the token. All three are optional; omit the ones your table does not have.
 - **`allowed_meanings`** *(optional)*: case-insensitive whitelist. When empty, any non-empty meaning (max 128 characters) is accepted.
-- **Single-use & short-lived**: the token lives `JWT_SIGNATURE_TTL_SECS` (default `120` s) and is revoked after the first successful signed transition. If the transaction fails (validation error, conflict, …) the token is **not** consumed and can be retried until it expires.
-- **Scope**: the token is bound to the user and the meaning, not to a specific record. Request a new token for every signature (one click = one `verify-password` call).
+- **Single-use & short-lived**: the token lives `JWT_SIGNATURE_TTL_SECS` (default `120` s) and is used up by the first successful signed transition, on every replica. If the transaction fails (validation error, conflict, …) the token is **not** consumed and can be retried until it expires.
+- **Scope**: the token is bound to the user and the meaning. Send `"entity"` (route), `"record_id"` and `"to"` (target state) to `verify-password` as well and it signs only that transition of that record. With `"bind_record": true` in `require_signature`, tokens without this scope are refused. Request a new token for every signature (one click = one `verify-password` call).
 - **Audit row**: the `SIGN` row is always written, even when `audit_trail.enabled` is false for the entity: `column_name` = state field, `old_value`/`new_value` = old/new status, `actor_id` / `actor_custom` = signer, `reason` = `"<meaning>"` or `"<meaning> | <X-Change-Reason>"`.
 - **Write queue**: `X-Signature-Token` is forwarded with the queued job and verified by the consumer, so the job must run before the token expires. Do not use `?isqueue=true` for signed transitions.
 
@@ -2553,7 +2577,7 @@ The default admin (email `admin`) is seeded on first start; its generated passwo
 * Routes in `route_publics` are public for `GET`, or for the `methods` listed there. `/login` is public; `/register` only with `ALLOW_REGISTER=true`.
 * All other routes require a valid `Bearer` token.
 * IPs/CIDRs in `WHITE_LIST_IP` bypass token checks.
-* Fine‑grained, role‑/endpoint‑based rules can be defined in `LOC_CONFIG/rules.json` (per‑method `permission_id`, `allowed_fields`, and `if` conditions such as `$user.role` / `$user.id`).
+* Fine‑grained, role‑/endpoint‑based rules can be defined in `LOC_CONFIG/rules.json` (per‑method `permission_id`, `allowed_fields`, and `if` conditions such as `$user.role` / `$user.id`). Several `allows` entries may name the same method, e.g. one per role: access needs one entry whose `if` holds, and the `allowed_fields` of all such entries are combined (an entry without `allowed_fields` allows every field).
 
 ### Converter‑token mode (external IdP)
 
@@ -2563,8 +2587,8 @@ When `routes.json` defines a non‑default `converter_token` mapping, JWTs are i
 
 ## 17. Import & export
 
-* **Import** — `POST /import/<route>` with a multipart file. CSV and XLSX are supported; column headers must match the entity's insertable columns. Rows are inserted in batches (`IMPORT_BATCH_SIZE`).
-* **Export** — `GET /export/<route>?type=csv|xlsx` returns the route's data in the requested format (defaults to CSV; falls back to CSV if XLSX generation fails). The same declared filters as `GET /<route>` apply; `?filter=` and `col->*` wildcards are not supported here and return `400`.
+* **Import** — `POST /import/<route>` with a multipart file. CSV and XLSX are supported; column headers must match `post.columns`. Every row passes the same pipeline as `POST /<route>` (required fields, field rules, `allowed_fields`, foreign keys, unique indexes, initial state, generated ids, triggers, webhooks, audit trail). All rows are saved in one transaction: the first bad row cancels the import and the error names it. Rows with an `id` keep it, also when the column has a `function`; the others get the next number. With `?isqueue=true` each row becomes its own queued `POST`.
+* **Export** — `GET /export/<route>?type=csv|xlsx` returns the route's data in the requested format (defaults to CSV; falls back to CSV if XLSX generation fails). It is the same query as `GET /<route>` (filters, `?filter=`, `?search=`, `?sort=`, `get.where_clause`, joins, `allowed_fields`, `decrypt_roles`), without paging; `?limit=` is capped by `EXPORT_LIMIT_MAX`.
 
 ---
 
@@ -2594,13 +2618,9 @@ Flexurio ships a built‑in [MCP](https://modelcontextprotocol.io) server so AI 
 | `delete_record` | `DELETE /<route>/{id}` | destructive (soft/hard per `type_delete`) |
 | `run_procedure` | `PATCH /<route>` | destructive |
 | `validate_entity` | `GET /validate/<route>` | read‑only |
-| `health` | `POST /token/refresh` | Exchange a refresh token for a new access + refresh pair. |
-| `POST /logout` | Revoke the current token. |
-| `POST /auth/verify-password` | Re-authenticate and obtain an `X-Signature-Token` for a signed transition. |
-| `POST /email/send` | Queue an e-mail (needs Redis and `EMAIL_CONSUMER_ENABLED`). |
-| `GET /audit_trail` | Query the structured audit trail (see [§11c](#11c-structured-audit-trail-audit_trail--get-audit_trail)). |
-| `GET /livez` / `GET /readyz` | Liveness (no dependencies) / readiness (database and Redis). |
-| `GET /healthz` | read‑only |
+| `health` | `GET /healthz` | read‑only |
+
+The write tools take the optional arguments `reason` (`X-Change-Reason`), `if_match`, `signature_token` and, for `create_record`, `idempotency_key`; they work like the headers of the REST call.
 
 Every tool publishes an `inputSchema` (JSON Schema 2020‑12, `entity` restricted to valid names), an `outputSchema`, and returns `structuredContent`. Mistakes the model can fix (unknown entity, bad arguments, validation or authorization failures) come back as results with `isError: true` plus a hint; only unknown tool names are JSON‑RPC errors. Write tools are hidden when `MCP_WRITE_TOOLS_ENABLED=false`, and a tool is hidden when no entity enables its operation.
 
@@ -2785,6 +2805,12 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | Weak or missing `SECRET_KEY` / `ENCRYPT_KEY` stop the boot | Set real keys. A new `SECRET_KEY` ends all sessions; a new `ENCRYPT_KEY` makes existing encrypted values unreadable. |
 | `DELETE` / `PUT` of a missing or soft-deleted record answers `404` | Clients that relied on `200` must accept `404`. |
 | Encrypted columns are no longer returned in plaintext by `POST` | Add `decrypt_roles` for the roles that need to read them. |
+| Import runs the full `POST` pipeline | Files must satisfy `post.columns`, field rules, unique indexes and `state_machine.initial`; triggers and webhooks now run for each row. `IMPORT_BATCH_SIZE` is gone. |
+| Export returns what `GET` returns | `get.where_clause` and `allowed_fields` now apply to files. |
+| Lines of a locked document are locked | Set `lock_with_parent: false` on a detail that must stay editable. |
+| Embedded lines follow the child's `get.columns` and `GET` rules | Add columns, or `rules.json` entries, where a client needs more. |
+| A foreign key cannot point to a soft-deleted record | Restore the record or choose another. Unchanged references are not checked. |
+| All matching `allows` entries of `rules.json` count | Before, only the first entry of a method was read; check entries that were never reached. |
 | Trigger `condition.expression` is a configuration error | It was never evaluated; use `field` / `from` / `to`. |
 
 ### Checklist
@@ -2854,14 +2880,18 @@ Related behaviour changes:
 
 ### 25.5 Optimistic locking
 
-If an entity has an integer column named `version`, every `PUT`/`PATCH` increments it and the `UPDATE` is guarded with `AND version = <current>`. Send `If-Match: <version>` (or `version` in the body) to assert the version you read; a mismatch or a concurrent write returns `409 Conflict`.
+If an entity has an integer column named `version`, every `PUT`/`PATCH` increments it and the `UPDATE` is guarded with `AND version = <current>`. Send `If-Match: <version>` (or `version` in the body) to assert the version you read; a mismatch or a concurrent write returns `409 Conflict`. `DELETE` accepts `If-Match` or `?version=` in the same way.
+
+### 25.5b Safe retries (`Idempotency-Key`)
+
+Send `Idempotency-Key: <unique text>` (up to 200 characters) with `POST /<route>`. Repeating the request with the same key returns the first response and creates nothing. The same key with a different body returns `422`. Keys belong to one user and one route, and are kept for `IDEMPOTENCY_TTL_HOURS` (default 24) in `flx_idempotency`. A failed request does not use up its key. Queued creates always carry a key, so a job delivered twice is applied once.
 
 ### 25.6 Write queue & cache semantics
 
 * `202 Accepted` is returned only after the job is durably added to a Redis Stream (`XADD`). `WRITE_QUEUE_FAST_ACK` is deprecated and ignored.
 * Workers read through a consumer group (`XREADGROUP`) and `XACK` after execution; entries left pending by a crashed process are claimed by another worker after `WRITE_CLAIM_IDLE_MS`. Unparseable payloads go to `flx:wq:dlq`.
 * Read-cache operations against Redis are bounded by `REDIS_CACHE_TIMEOUT_MS` (default 100 ms) and the connection reconnects automatically.
-* L1 cache capacity is a byte budget (`L1_CACHE_MAX_BYTES`, default 256 MB) and is invalidated per route on writes.
+* L1 cache capacity is a byte budget (`L1_CACHE_MAX_BYTES`, default 256 MB) and is invalidated per route on writes, together with the routes that embed the table in `details[]`.
 * Exports: `EXPORT_LIMIT_DEFAULT`, `EXPORT_LIMIT_MAX`, `EXPORT_CONCURRENCY` (excess requests get `503` + `Retry-After`).
 
 ### 25.7 Not implemented (documented for clarity)

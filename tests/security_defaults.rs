@@ -143,7 +143,7 @@ async fn sort_accepts_only_column_names_and_errors_carry_no_sql() {
     for bad in ["title%20desc%20x.title", "a%20b.title", "1.2.title", "(select%201).title"] {
         assert_eq!(srv.call("GET", &format!("/sd_notes?sort={bad}"), &admin, None).await.0, 200, "{bad}");
     }
-    for path in ["/sd_broken"] {
+    for path in ["/sd_broken", "/export/sd_broken?type=csv"] {
         let (status, body) = srv.call("GET", path, &admin, None).await;
         assert_eq!(status, 500, "{path}: {body}");
         assert!(!body.to_string().contains("no_such_column"), "{path}: {body}");

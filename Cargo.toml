@@ -92,7 +92,7 @@ reqwest = { version = "0.13.4", features = ["json"] }
 sanitize-filename = "0.6"
 infer = "0.22"
 csv = "1.4"
-calamine = { version = "0.36", default-features = false }
+calamine = { version = "0.36", default-features = false, features = ["chrono"] }
 rust_xlsxwriter = "0.99"
 redis = { version = "1.7", features = [
     "aio",

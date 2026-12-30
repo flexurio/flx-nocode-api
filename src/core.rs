@@ -475,6 +475,10 @@ struct VerifyPasswordRequest {
     password: String,
     #[serde(default)]
     meaning: String,
+    /// Record and target state the signature is for; all three or none.
+    entity: Option<String>,
+    record_id: Option<Value>,
+    to: Option<String>,
 }
 
 /// `POST /auth/verify-password` (Bearer access token required).
@@ -566,6 +570,23 @@ pub async fn verify_password(
         });
     }
 
+    let scope = match (payload.entity, payload.record_id, payload.to) {
+        (None, None, None) => None,
+        (Some(entity), Some(id @ (Value::String(_) | Value::Number(_))), Some(to)) => Some(crate::auth::SignatureScope {
+            entity,
+            record_id: id.as_str().map_or_else(|| id.to_string(), str::to_string),
+            to,
+        }),
+        _ => {
+            return HttpResponse::BadRequest().json(WebResponse {
+                success: false,
+                message: "Fields 'entity', 'record_id' and 'to' go together".into(),
+                total_data: 0,
+                data: Value::Null,
+            });
+        }
+    };
+
     let pass_in = payload.password;
     if pass_in.is_empty() {
         let _ = verify_password_async(String::new(), DUMMY_PASSWORD_HASH.clone()).await;
@@ -631,7 +652,7 @@ pub async fn verify_password(
         return generic_401();
     }
 
-    match crate::auth::create_signature_token(&claims, meaning) {
+    match crate::auth::create_signature_token(&claims, meaning, scope) {
         Ok((signature_token, _exp, ttl)) => HttpResponse::Ok().json(WebResponse {
             success: true,
             message: "Password verified".into(),

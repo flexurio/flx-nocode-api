@@ -22,34 +22,6 @@ pub async fn delete(
         } else {
              HttpResponse::Ok().json(res)
         },
-        Err(err) => {
-            let bad_request = err.strip_prefix(crate::nocode::repositories::data_update_repo::BAD_REQUEST_PREFIX);
-            let mut status = match bad_request {
-                // Guard rejections: fixed status, whatever words the config values contain.
-                Some(msg) => crate::error::ApiError {
-                    status: actix_web::http::StatusCode::BAD_REQUEST,
-                    message: msg.to_string(),
-                    detail: None,
-                },
-                None => crate::error::ApiError::from_message(&err),
-            };
-            let missing_row = err.starts_with(crate::nocode::repositories::data_update_repo::NOT_FOUND_PREFIX);
-            if bad_request.is_none() && !missing_row && err.contains("not found") {
-                // The route's own configuration is missing.
-                status.status = actix_web::http::StatusCode::FAILED_DEPENDENCY;
-            }
-            let message = status.message.clone();
-            let mut status = {
-                if let Some(d) = &status.detail { tracing::warn!(detail = %d, "delete failed"); }
-                HttpResponse::build(status.status)
-            };
-
-            status.json(crate::model::WebResponse {
-                success: false,
-                message,
-                total_data: 0,
-                data: Value::Null,
-            })
-        }
+        Err(err) => crate::error::ApiError::from_delete_error(&err).respond(),
     }
 }

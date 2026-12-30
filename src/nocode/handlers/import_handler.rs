@@ -18,19 +18,20 @@ pub async fn import(
     match process_import_request(state, parameters, route, table_schema, multipart, req).await {
         Ok(res) => HttpResponse::Ok().json(res),
         Err(res) => {
-            // Map WebResponse back to specific HTTP Status codes if possible
-            // The service returns WebResponse in both Ok and Err
-            // We can infer status from message or use default BadRequest
-            if res.message == "Unauthorized" || res.message == "Invalid token" {
-                 return HttpResponse::Unauthorized().json(res);
-            } else if res.message.contains("not found") {
-                 return HttpResponse::FailedDependency().json(res);
+            use actix_web::http::StatusCode;
+            let mut e = crate::error::ApiError::from_message(&res.message);
+            if res.message.starts_with("Entity ") {
+                e.status = StatusCode::FAILED_DEPENDENCY;
             } else if res.message.contains("too large") {
-                 return HttpResponse::PayloadTooLarge().json(res);
-            } else if res.message == "No content" {
-                 return HttpResponse::NoContent().json(res);
+                e.status = StatusCode::PAYLOAD_TOO_LARGE;
+            } else if e.status == StatusCode::INTERNAL_SERVER_ERROR && e.detail.is_none() {
+                e.status = StatusCode::BAD_REQUEST;
             }
-             HttpResponse::BadRequest().json(res)
+            // A generic database message still names the row.
+            if e.detail.is_some() && let Some((row, _)) = res.message.split_once(": ").filter(|(r, _)| r.starts_with("Row ")) {
+                e.message = format!("{}: {}", row, e.message);
+            }
+            e.respond()
         }
     }
 }

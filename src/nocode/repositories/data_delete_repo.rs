@@ -4,7 +4,7 @@ use crate::model::{TableSchema, ReferenceForeignKey};
 use crate::storage::sql_store::{SqlStore, InsertValue};
 use crate::log::log_output;
 use crate::nocode::foreign_key::process_foreign_keys_delete_update_txstore;
-use crate::nocode::repositories::data_update_repo::{BAD_REQUEST_PREFIX, NOT_FOUND_PREFIX};
+use crate::nocode::repositories::data_update_repo::{BAD_REQUEST_PREFIX, CONFLICT_PREFIX, NOT_FOUND_PREFIX, json_to_i64};
 use crate::database::state::DbParam;
 use crate::nocode::pk_utils::{dbparam_from_str_and_type, pk_filter};
 use crate::storage::ast::Filter as QF;
@@ -45,6 +45,28 @@ fn check_delete_allowed(
     Ok(())
 }
 
+/// `If-Match` / `?version=` of the request against the locked row, as on PUT.
+fn check_expected_version(
+    table_schema: &TableSchema,
+    record: &serde_json::Map<String, Value>,
+    id_raw: &str,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let current = table_schema
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case("version"))
+        .and_then(|c| record.get(&c.name))
+        .and_then(json_to_i64);
+    match (expected.and_then(|v| v.trim().parse::<i64>().ok()), current) {
+        (Some(exp), Some(cur)) if exp != cur => Err(format!(
+            "{}record {} is at version {}, request expected {}",
+            CONFLICT_PREFIX, id_raw, cur, exp
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The addressed row unless it is soft-deleted already.
 fn active_row_filter(table_schema: &TableSchema, id_raw: &str, is_soft: bool) -> Result<QF, String> {
     let filter = pk_filter(table_schema, id_raw)?;
@@ -67,6 +89,7 @@ pub async fn perform_delete_sql(
     claims: Option<&crate::auth::Claims>,
     audit_ctx: crate::nocode::audit_trail::AuditContext<'_>,
     auth_token: Option<&str>,
+    expected_version: Option<&str>,
 ) -> Result<(), String> {
     
     let (exec_sql, exec_params) = if is_soft {
@@ -157,8 +180,15 @@ pub async fn perform_delete_sql(
         }
     };
 
-    // 1. Document immutability (`locked_when`) and `del.allowed_when`
-    if let Err(e) = check_delete_allowed(table_schema, &old_record) {
+    // 1. Version, document immutability (`locked_when`) and `del.allowed_when`; the lines of a
+    //    locked document stay as well.
+    let mut guards = check_expected_version(table_schema, &old_record, id_raw, expected_version)
+        .and_then(|()| check_delete_allowed(table_schema, &old_record));
+    if guards.is_ok() {
+        guards =
+            crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record]).await;
+    }
+    if let Err(e) = guards {
         let _ = tx.rollback().await;
         return Err(e);
     }

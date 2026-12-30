@@ -207,11 +207,25 @@ impl ApiError {
         if msg == "Invalid token" || lower.starts_with("unauthorized") || lower.contains("invalid or expired token") {
             return plain(StatusCode::UNAUTHORIZED);
         }
+        // Guard rejections: fixed status, whatever words the config values contain.
+        use crate::nocode::repositories::data_update_repo as guards;
+        if let Some(rest) = msg.strip_prefix(guards::BAD_REQUEST_PREFIX) {
+            return ApiError { status: StatusCode::BAD_REQUEST, message: rest.to_string(), detail: None };
+        }
+        if msg.starts_with(guards::CONFLICT_PREFIX) {
+            return plain(StatusCode::CONFLICT);
+        }
+        if msg.starts_with(guards::NOT_FOUND_PREFIX) {
+            return plain(StatusCode::NOT_FOUND);
+        }
         if lower.starts_with("forbidden") {
             return plain(StatusCode::FORBIDDEN);
         }
         if lower.contains("too many") {
             return plain(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if msg.starts_with(crate::nocode::idempotency::ERROR_PREFIX) {
+            return plain(StatusCode::UNPROCESSABLE_ENTITY);
         }
         match classify_db_error(msg) {
             DbErrorKind::UniqueViolation => {
@@ -275,6 +289,18 @@ impl ApiError {
             };
         }
         plain(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    /// Failure of a DELETE. "Entity ... not found" means that the route's own configuration is
+    /// missing (424); a missing row is reported with its own prefix (404).
+    pub fn from_delete_error(msg: &str) -> ApiError {
+        let mut e = ApiError::from_message(msg);
+        if e.status == StatusCode::NOT_FOUND
+            && !msg.starts_with(crate::nocode::repositories::data_update_repo::NOT_FOUND_PREFIX)
+        {
+            e.status = StatusCode::FAILED_DEPENDENCY;
+        }
+        e
     }
 
     /// Build the JSON response; logs the server-side detail when there is one.

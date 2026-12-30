@@ -1311,14 +1311,6 @@ async fn set_parent_columns(
     Ok(())
 }
 
-/// Schema of a database table. Actions name tables, the registry is keyed by route.
-fn schema_of_table(table: &str) -> Option<std::sync::Arc<TableSchema>> {
-    let registry = crate::registry::current();
-    registry.schema(table).filter(|s| s.table == table).or_else(|| {
-        registry.schemas.values().find(|s| s.table.eq_ignore_ascii_case(table)).cloned()
-    })
-}
-
 fn has_column(schema: Option<&std::sync::Arc<TableSchema>>, name: &str) -> bool {
     schema.is_some_and(|s| s.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)))
 }
@@ -1333,7 +1325,7 @@ fn action_filter(
     runtime: &TriggerRuntime,
     item_opt: Option<&Map<String, Value>>,
 ) -> Result<(String, Vec<DbParam>), String> {
-    let schema = schema_of_table(table);
+    let schema = crate::registry::schema_of_table(table);
     let mut clauses = Vec::with_capacity(filter.len() + 1);
     let mut params = Vec::with_capacity(filter.len());
     for (col, tmpl) in filter {
@@ -1364,7 +1356,7 @@ fn null_if_empty(table: &str, col: &str, param: DbParam) -> DbParam {
     if !matches!(&param, DbParam::Str(s) if s.trim().is_empty()) {
         return param;
     }
-    let binds_null = schema_of_table(table)
+    let binds_null = crate::registry::schema_of_table(table)
         .as_ref()
         .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
         .is_some_and(crate::nocode::pk_utils::empty_binds_null);
@@ -1904,7 +1896,7 @@ fn execute_action<'a>(
                     .unwrap_or("sales_order_id");
 
                 // Query active child items belonging to this parent header (exclude soft-deleted rows)
-                let has_deleted_at = has_column(schema_of_table(detail_table).as_ref(), "deleted_at");
+                let has_deleted_at = has_column(crate::registry::schema_of_table(detail_table).as_ref(), "deleted_at");
                 let select_sql = if has_deleted_at {
                     format!(
                         "SELECT * FROM {} WHERE {} = ? AND deleted_at IS NULL",
@@ -2023,7 +2015,7 @@ fn execute_action<'a>(
 
                 // 3. Compute and write every matched row on its own: `{current} - 1` or a
                 //    `validate.min` must see that row's value, not the first one's.
-                let schema = schema_of_table(target_table);
+                let schema = crate::registry::schema_of_table(target_table);
                 let bump_version = has_column(schema.as_ref(), "version")
                     && !set_map.keys().any(|k| k.eq_ignore_ascii_case("version"));
                 let key_columns = schema
@@ -2308,7 +2300,97 @@ fn execute_action<'a>(
                 Ok(item_opt)
             }
 
-            // ── 8. Raw/Parameterized SQL ─────────────────────────────────────────
+            // ── 8. Update through another route's PUT pipeline ───────────────────
+            "update_via_route" => {
+                let env = ctx
+                    .env
+                    .ok_or_else(|| "Action 'update_via_route' is not available here".to_string())?;
+                let route = action
+                    .route
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(|| "Action 'update_via_route' requires 'route'".to_string())?;
+                let (Some(id_template), Some(template)) = (action.id.as_deref(), action.body.as_ref()) else {
+                    return Err(format!("Action 'update_via_route' on '{}' requires 'id' and 'body'", route));
+                };
+                if env.depth >= MAX_ROUTE_DEPTH {
+                    return Err(format!(
+                        "update_via_route '{}': more than {} nested updates (trigger loop?)",
+                        route, MAX_ROUTE_DEPTH
+                    ));
+                }
+                let schema = crate::registry::schema(route)
+                    .ok_or_else(|| format!("update_via_route: route '{}' is not loaded", route))?;
+                let optional = action.optional == Some(true);
+                let id = match resolve_template_json(&Value::String(id_template.to_string()), ctx, runtime, item_opt.as_ref())? {
+                    Value::Null => String::new(),
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                if id.trim().is_empty() {
+                    return if optional {
+                        Ok(item_opt)
+                    } else {
+                        Err(format!("update_via_route '{}': id '{}' is empty", route, id_template))
+                    };
+                }
+
+                let mut body = Map::with_capacity(template.len());
+                for (col, val) in template {
+                    body.insert(col.clone(), resolve_template_json(val, ctx, runtime, item_opt.as_ref())?);
+                }
+                let reason = trigger_audit_reason(runtime);
+                let update = crate::nocode::services::data_update_service::RouteUpdate {
+                    route,
+                    id: &id,
+                    as_caller: action.as_caller == Some(true),
+                    actor_id: ctx
+                        .actor_id
+                        .filter(|s| !matches!(*s, "" | "0" | crate::nocode::scheduler::SYSTEM_ROLE)),
+                    claims: ctx.claims,
+                    auth_token: env.auth_token,
+                    audit_ctx: crate::nocode::audit_trail::AuditContext {
+                        action: crate::nocode::audit_trail::TRIGGER_ACTIONS.update,
+                        actor_id: ctx.actor_id.filter(|s| !s.is_empty()).unwrap_or("0"),
+                        actor_custom: runtime.audit.actor_custom.as_deref(),
+                        reason: Some(reason.as_str()),
+                        request_id: runtime.audit.request_id.as_deref(),
+                    },
+                    depth: env.depth + 1,
+                };
+                let updated = crate::nocode::services::data_update_service::update_route_in_tx(
+                    env.state,
+                    tx,
+                    &schema,
+                    Value::Object(body),
+                    update,
+                )
+                .await;
+                let updated = match updated {
+                    Ok(u) => u,
+                    Err(e) if optional && e.starts_with(crate::nocode::repositories::data_update_repo::NOT_FOUND_PREFIX) => {
+                        return Ok(item_opt);
+                    }
+                    Err(e) => return Err(wrap_error(&format!("update_via_route '{}'", route), &e)),
+                };
+                {
+                    let mut effects = env.effects();
+                    effects.touched_routes.push(route.to_string());
+                    effects.touched_routes.extend(
+                        schema.details.iter().map(|d| d.target_table.clone()).filter(|t| !t.is_empty()),
+                    );
+                    effects.touched_routes.extend(updated.touched_routes);
+                }
+                let alias = action.alias.as_deref().filter(|s| !s.is_empty()).unwrap_or(route);
+                runtime.lookups.insert(alias.to_string(), Value::Object(updated.data));
+
+                if let Some(set) = &action.then_set_parent {
+                    set_parent_columns(tx, set, ctx, runtime, env, item_opt.as_ref()).await?;
+                }
+                Ok(item_opt)
+            }
+
+            // ── 9. Raw/Parameterized SQL ─────────────────────────────────────────
             "sql" => {
                 let stmt = action
                     .statement

@@ -485,16 +485,29 @@ async fn electronic_signature_verify_password_and_state_machine_e2e() {
     assert_eq!(r.status(), 403, "consumed signature token must not be replayable");
 
     // 11. Dedicated per-user rate limit on /auth/verify-password (limit=5) does NOT affect /login
-    // We already made 2 calls for qa_token above; 3 more succeed/401, 6th hits 429.
-    for _ in 0..3 {
+    // We already made 2 calls for qa_token above; 3 more succeed, the 6th hits 429.
+    // Their tokens are bound to one record and target state: only the exact match signs.
+    for (record_id, to, expected) in
+        [(capa_ids[0], "IMPLEMENTATION", 403), (capa_ids[1], "CLOSED", 403), (capa_ids[1], "IMPLEMENTATION", 200)]
+    {
         let r = client
             .post(format!("{}/auth/verify-password", srv.base))
             .bearer_auth(&qa_token)
-            .json(&json!({ "password": "QaSecret#2026", "meaning": "APPROVED" }))
+            .json(&json!({ "password": "QaSecret#2026", "meaning": "APPROVED", "entity": "capas", "record_id": record_id, "to": to }))
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
+        let scoped: Value = r.json().await.unwrap();
+        let r = client
+            .patch(format!("{}/capas/{}", srv.base, capa_ids[1]))
+            .bearer_auth(&qa_token)
+            .header("X-Signature-Token", scoped["data"]["signature_token"].as_str().unwrap())
+            .json(&json!({ "status": "IMPLEMENTATION" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), expected, "token for {} -> {}", record_id, to);
     }
     let r_429 = client
         .post(format!("{}/auth/verify-password", srv.base))

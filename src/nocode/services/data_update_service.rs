@@ -32,124 +32,46 @@ fn server_error(msg: impl Into<String>) -> HttpResponse {
     crate::error::ApiError::respond_message(&msg.into())
 }
 
-#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
-pub async fn process_update_request(
-    state: &web::Data<AppState>,
-    parameters: &web::Query<Value>,
-    route: &str,
-    table_schema: &Arc<TableSchema>,
-    _ref_fks: &Arc<Vec<ReferenceForeignKey>>,
-    mut body: Value,
-    path: web::Path<String>,
-    req: &actix_web::HttpRequest,
-) -> HttpResponse {
-    let id_raw = path.into_inner();
-
-    // Auth Check — single mutable `claims` so the id propagates out of the if-block.
-    let mut claims = Claims::default();
-    let actor_id_opt: Option<String>;
-    let auth_required = !state.is_anonymous(route, req.method().as_str());
-
-    if auth_required {
-        claims = match get_user_info_from_token(req, state.clone()) {
-            Ok(c) => c,
-            Err(_) => return unauthorized("Invalid token"),
-        };
-        if let Err(e) = check_access(&claims, req) {
-            return unauthorized(format!("Unauthorized: {}", e));
-        }
-        // rules.json `allowed_fields`: reject keys this role may not write (before any injection).
-        if let Err(e) = crate::auth::enforce_allowed_fields(&claims, req, &mut body) {
-            return HttpResponse::Forbidden().json(web_err(format!("Forbidden: {}", e)));
-        }
-        actor_id_opt = Some(claims.id.clone());
+/// Status of a pipeline error, from its prefix or, for database errors, its kind.
+fn error_response(e: String) -> HttpResponse {
+    if e.starts_with(data_update_repo::FORBIDDEN_PREFIX) {
+        HttpResponse::Forbidden().json(web_err(e))
+    } else if let Some(msg) = e.strip_prefix(data_update_repo::BAD_REQUEST_PREFIX) {
+        bad_request(msg)
+    } else if e.starts_with(data_update_repo::NOT_FOUND_PREFIX) {
+        HttpResponse::NotFound().json(web_err(e))
+    } else if e.starts_with(data_update_repo::CONFLICT_PREFIX) {
+        HttpResponse::Conflict().json(web_err(e))
     } else {
-        claims.id = "0".to_string();
-        actor_id_opt = Some("0".to_string());
+        server_error(e)
     }
+}
 
-    // Optimistic locking: `If-Match: <version>` (or body.version) must equal the
-    // row's current `version` column, when the entity has one.
-    if let Some(v) = req
-        .headers()
-        .get("if-match")
-        .and_then(|h| h.to_str().ok())
-        .map(|h| h.trim().trim_start_matches("W/").trim_matches('"').to_string())
-        && !v.is_empty()
-        && let Some(map) = body.as_object_mut()
-    {
-        map.insert("__expected_version__".to_string(), Value::String(v));
-    }
+fn rejected(msg: impl AsRef<str>) -> String {
+    format!("{}{}", data_update_repo::BAD_REQUEST_PREFIX, msg.as_ref())
+}
 
-    // Queue Handling
-    let isqueue = parameters
-        .as_object()
-        .and_then(|m| m.get("isqueue"))
-        .map(|v| v.as_bool().unwrap_or(false) || v.as_str() == Some("true"))
-        .unwrap_or(false);
+/// Validated changes of one `PUT` body, ready for the transaction.
+struct PreparedUpdate {
+    patch_fields: serde_json::Map<String, Value>,
+    fk_checks: Vec<(String, String, String, String, String)>,
+    detail_fk_checks: Vec<(String, String, String, String, String)>,
+    details: Vec<data_update_repo::PreparedDetailUpdateBatch>,
+}
 
-    if state.write_queue_enabled && isqueue {
-        if auth_required {
-            if let Some(map) = body.as_object_mut() {
-                map.insert("__actor_id__".into(), serde_json::json!(claims.id));
-            }
-        }
-
-        // CPOB: reject a missing `X-Change-Reason` now (400) instead of letting the
-        // queued job dead-letter after the client already received 202.
-        if let Err(e) = crate::nocode::audit_trail::precheck_reason_for_queue(
-            state,
-            table_schema,
-            &id_raw,
-            &body,
-            crate::nocode::audit_trail::extract_change_reason(req).as_deref(),
-        )
-        .await
-        {
-            return bad_request(&e);
-        }
-
-        let fwd_headers = crate::nocode::audit_trail::forwarded_headers(req);
-
-        let job = crate::nocode::consumer::WriteJob {
-            route: route.to_string(),
-            op: crate::nocode::consumer::WriteOpKind::Put { id: id_raw },
-            body,
-            headers: fwd_headers,
-            enqueued_at: chrono::Utc::now().to_rfc3339(),
-            actor_id: actor_id_opt,
-            claims: if auth_required { Some(claims.clone()) } else { None },
-        };
-
-        // Acknowledge only after the job is durably in Redis (see create service).
-        return match crate::nocode::consumer::enqueue_job(&job).await {
-            Ok(_) => HttpResponse::Accepted().json(WebResponse {
-                success: true,
-                message: "Enqueued".to_string(),
-                total_data: 0,
-                data: Value::Null,
-            }),
-            Err(e) => server_error(format!("Queue error: {}", e)),
-        };
-    }
-
-    // Schema Check
-    if table_schema.table.is_empty() {
-        return HttpResponse::FailedDependency()
-            .json(web_err(format!("Entity {} not found", route)));
-    }
-
-    // Validate composite PK shape (only meaningful when the schema declares PK columns).
-    if !table_schema.primary_key.columns.is_empty()
-        && let Err(e) = validate_pk_path(&id_raw, table_schema.primary_key.columns.len())
-    {
-        return bad_request(e);
-    }
-
+/// Validate `body` against the route's `put` rules. Pure in-memory work, like `prepare_insert`.
+#[allow(clippy::collapsible_if)]
+fn prepare_update(
+    state: &AppState,
+    table_schema: &TableSchema,
+    route: &str,
+    body: &Value,
+    actor_id: &str,
+) -> Result<PreparedUpdate, String> {
     // Prepare Update Fields
-    let mut update_fields: Vec<(String, InsertValue)> = Vec::new();
     let mut patch_fields = serde_json::Map::new();
     let mut fk_checks: Vec<(String, String, String, String, String)> = Vec::new();
+    let mut detail_fk_checks: Vec<(String, String, String, String, String)> = Vec::new();
 
     if let Some(body_obj) = body.as_object() {
         for column in table_schema.put.columns.iter() {
@@ -171,7 +93,7 @@ pub async fn process_update_request(
                     Some(_) => true,
                 };
                 if !present {
-                    return bad_request(format!("Missing required field: {}", clean_column));
+                    return Err(rejected(format!("Missing required field: {}", clean_column)));
                 }
             }
 
@@ -181,22 +103,21 @@ pub async fn process_update_request(
 
             // Metadata Check (ahead of null/FK handling so col.nullable/type_data are available)
             let Some(col) = table_schema.columns.iter().find(|c| c.name == clean_column) else {
-                return bad_request(format!(
+                return Err(rejected(format!(
                     "Unknown column '{}' for route '{}'",
                     clean_column, route
-                ));
+                )));
             };
 
             // Explicit JSON null: clear a nullable column, reject on NOT NULL.
             // (Empty strings from form posts keep the old "skip" behaviour below.)
             if raw_value.is_null() {
                 if !col.nullable {
-                    return bad_request(format!(
+                    return Err(rejected(format!(
                         "Field '{}' cannot be null (column is NOT NULL)",
                         clean_column
-                    ));
+                    )));
                 }
-                update_fields.push((clean_column.to_string(), InsertValue::Param(DbParam::Null)));
                 patch_fields.insert(clean_column.to_string(), Value::Null);
                 continue;
             }
@@ -214,19 +135,18 @@ pub async fn process_update_request(
 
             // Declarative column rules (enum/pattern/min/max/length/email/url).
             if let Err(e) = field_rules::validate_field_message(col, raw_value) {
-                return bad_request(e);
+                return Err(rejected(e));
             }
 
             // Boolean columns: bind a real boolean (bool/boolean) or 0/1 (bit/tinyint(1)).
             if is_bool_type(&col.type_data) {
                 let dbparam = dbparam_from_value_and_type(raw_value, &col.type_data);
                 if matches!(dbparam, DbParam::Str(_)) {
-                    return bad_request(format!(
+                    return Err(rejected(format!(
                         "Invalid field '{}': must be a boolean (true/false, 1/0, yes/no)",
                         clean_column
-                    ));
+                    )));
                 }
-                update_fields.push((clean_column.to_string(), InsertValue::Param(dbparam)));
                 patch_fields.insert(
                     clean_column.to_string(),
                     json_value_from_value_and_type(raw_value, &col.type_data),
@@ -249,18 +169,13 @@ pub async fn process_update_request(
 
             // Encrypt
             let value_for_db = if col.encrypt {
-                match protect_column(&state.encrypt_key, &table_schema.table, clean_column, &str_value) {
-                    Ok(v) => v,
-                    Err(e) => return server_error(e),
-                }
+                protect_column(&state.encrypt_key, &table_schema.table, clean_column, &str_value)?
             } else {
                 str_value.clone()
             };
 
             // Type-aware binding via shared helpers.
-            let dbparam = dbparam_from_str_and_type(&value_for_db, &col.type_data);
             let json_val = json_value_from_str_and_type(&value_for_db, &col.type_data);
-            update_fields.push((clean_column.to_string(), InsertValue::Param(dbparam)));
             patch_fields.insert(clean_column.to_string(), json_val);
         }
     }
@@ -280,7 +195,7 @@ pub async fn process_update_request(
             let items_arr = match items_val {
                 Value::Array(arr) => arr,
                 Value::Null => continue,
-                _ => return bad_request(format!("Field '{}' must be an array of objects", detail.field)),
+                _ => return Err(rejected(format!("Field '{}' must be an array of objects", detail.field))),
             };
 
             let registry = crate::registry::current();
@@ -410,10 +325,10 @@ pub async fn process_update_request(
 
                 for (idx, item) in items_arr.iter().enumerate() {
                     let Some(item_obj) = item.as_object() else {
-                        return bad_request(format!("Detail item #{} in '{}' must be an object", idx + 1, detail.field));
+                        return Err(rejected(format!("Detail item #{} in '{}' must be an object", idx + 1, detail.field)));
                     };
                     if let Err(e) = field_rules::validate_body(&detail_schema.columns, item_obj) {
-                        return bad_request(format!("Item #{} in '{}': {}", idx + 1, detail.field, e));
+                        return Err(rejected(format!("Item #{} in '{}': {}", idx + 1, detail.field, e)));
                     }
 
                     // Extract PK if upsert strategy is active and item supplies a non-empty PK
@@ -448,7 +363,7 @@ pub async fn process_update_request(
                             }
                             if col_name == "created_by_id" {
                                 let td = created_by_col.map(|c| c.type_data.as_str()).unwrap_or("int");
-                                row_values.push(InsertValue::Param(dbparam_from_str_and_type(&claims.id, td)));
+                                row_values.push(InsertValue::Param(dbparam_from_str_and_type(actor_id, td)));
                                 continue;
                             }
 
@@ -527,10 +442,10 @@ pub async fn process_update_request(
 
                     if let Some(pk_raw) = upsert_pk_opt {
                         if !seen_update_pks.insert(pk_raw.clone()) {
-                            return bad_request(format!(
+                            return Err(rejected(format!(
                                 "Duplicate detail {} '{}' in '{}'",
                                 pk_column, pk_raw, detail.field
-                            ));
+                            )));
                         }
 
                         let mut set_fields: Vec<(String, InsertValue)> = Vec::new();
@@ -544,10 +459,10 @@ pub async fn process_update_request(
 
                             if raw_val.is_null() {
                                 if !col_def.nullable {
-                                    return bad_request(format!(
+                                    return Err(rejected(format!(
                                         "Item #{} in '{}': Field '{}' cannot be null (column is NOT NULL)",
                                         idx + 1, detail.field, col_name
-                                    ));
+                                    )));
                                 }
                                 set_fields.push((col_name.clone(), InsertValue::Param(DbParam::Null)));
                                 continue;
@@ -562,7 +477,7 @@ pub async fn process_update_request(
                             if !str_val.is_empty() {
                                 for fk in &detail_schema.foreign_keys {
                                     if &fk.column == col_name {
-                                        fk_checks.push((
+                                        detail_fk_checks.push((
                                             col_name.clone(),
                                             fk.reference_table.clone(),
                                             fk.reference_column.clone(),
@@ -576,20 +491,17 @@ pub async fn process_update_request(
                             if is_bool_type(&col_def.type_data) {
                                 let param = dbparam_from_value_and_type(raw_val, &col_def.type_data);
                                 if matches!(param, DbParam::Str(_)) {
-                                    return bad_request(format!(
+                                    return Err(rejected(format!(
                                         "Item #{} in '{}': Invalid field '{}': must be a boolean (true/false, 1/0, yes/no)",
                                         idx + 1, detail.field, col_name
-                                    ));
+                                    )));
                                 }
                                 set_fields.push((col_name.clone(), InsertValue::Param(param)));
                                 continue;
                             }
 
                             let value_for_db = if col_def.encrypt {
-                                match protect_column(&state.encrypt_key, &detail_schema.table, col_name, &str_val) {
-                                    Ok(v) => v,
-                                    Err(e) => return server_error(e),
-                                }
+                                protect_column(&state.encrypt_key, &detail_schema.table, col_name, &str_val)?
                             } else {
                                 str_val.clone()
                             };
@@ -612,15 +524,15 @@ pub async fn process_update_request(
                             if let Some(upd_by) = updated_by_col {
                                 set_fields.push((
                                     "updated_by_id".to_string(),
-                                    InsertValue::Param(dbparam_from_str_and_type(&claims.id, &upd_by.type_data)),
+                                    InsertValue::Param(dbparam_from_str_and_type(actor_id, &upd_by.type_data)),
                                 ));
                             }
                         }
 
                         let fallback_insert_row = if !pk_auto_increment {
-                            match build_insert_row(&mut fk_checks) {
+                            match build_insert_row(&mut detail_fk_checks) {
                                 Ok(r) => Some(r),
-                                Err(msg) => return bad_request(msg),
+                                Err(msg) => return Err(rejected(msg)),
                             }
                         } else {
                             None
@@ -634,9 +546,9 @@ pub async fn process_update_request(
                             fallback_insert_row,
                         });
                     } else {
-                        match build_insert_row(&mut fk_checks) {
+                        match build_insert_row(&mut detail_fk_checks) {
                             Ok(r) => insert_rows.push(r),
-                            Err(msg) => return bad_request(msg),
+                            Err(msg) => return Err(rejected(msg)),
                         }
                     }
                 }
@@ -666,24 +578,216 @@ pub async fn process_update_request(
     }
 
     // Add updated_at/by
-    update_fields.push((
-        "updated_at".to_string(),
-        InsertValue::Raw(state.query_converter.datetime_now.clone()),
-    ));
     let updated_by_type = table_schema
         .columns
         .iter()
         .find(|c| c.name == "updated_by_id")
         .map(|c| c.type_data.clone())
         .unwrap_or_else(|| "int".to_string());
-    update_fields.push((
-        "updated_by_id".to_string(),
-        InsertValue::Param(dbparam_from_str_and_type(&claims.id, &updated_by_type)),
-    ));
     patch_fields.insert(
         "updated_by_id".to_string(),
-        json_value_from_str_and_type(&claims.id, &updated_by_type),
+        json_value_from_str_and_type(actor_id, &updated_by_type),
     );
+
+    Ok(PreparedUpdate { patch_fields, fk_checks, detail_fk_checks, details: prepared_details })
+}
+
+/// An update made on behalf of a trigger (`update_via_route`).
+pub struct RouteUpdate<'a> {
+    pub route: &'a str,
+    pub id: &'a str,
+    /// Apply the caller's `rules.json` access, `allowed_fields` and transition rights; otherwise
+    /// the update runs with role `system`.
+    pub as_caller: bool,
+    pub actor_id: Option<&'a str>,
+    pub claims: Option<&'a Claims>,
+    pub auth_token: Option<&'a str>,
+    pub audit_ctx: crate::nocode::audit_trail::AuditContext<'a>,
+    pub depth: usize,
+}
+
+/// Same rules as `PUT /<route>/{id}`, inside a transaction the caller owns (and rolls back on
+/// `Err`). The returned record is the stored row.
+pub async fn update_route_in_tx(
+    state: &AppState,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    table_schema: &TableSchema,
+    body: Value,
+    update: RouteUpdate<'_>,
+) -> Result<data_update_repo::UpdateOutcome, String> {
+    let route = update.route;
+    if !table_schema.primary_key.columns.is_empty() {
+        validate_pk_path(update.id, table_schema.primary_key.columns.len()).map_err(rejected)?;
+    }
+    let mut caller = data_update_repo::TransitionCaller {
+        role: Some(crate::nocode::scheduler::SYSTEM_ROLE),
+        reason: update.audit_ctx.reason,
+        ..Default::default()
+    };
+    if update.as_caller {
+        if !table_schema.put.enable_method {
+            return Err(format!("Forbidden: PUT is disabled for '{}'", route));
+        }
+        if !state.is_anonymous(route, "PUT") {
+            let claims =
+                update.claims.ok_or_else(|| format!("Forbidden: '{}' requires an authenticated caller", route))?;
+            crate::auth::check_update_access(claims, route, update.id, &body).map_err(|e| format!("Forbidden: {}", e))?;
+        }
+        caller.role = Some(update.claims.map_or("", |c| c.rl.as_str()));
+        caller.id = update.claims.map(|c| c.id.as_str()).filter(|s| !s.is_empty());
+        caller.cs = update.claims.map(|c| c.cs.as_str()).filter(|s| !s.is_empty());
+    }
+    let prepared = prepare_update(state, table_schema, route, &body, update.actor_id.unwrap_or(""))?;
+    let mut outcome = data_update_repo::update_in_tx(
+        state,
+        &mut *tx,
+        table_schema,
+        data_update_repo::UpdateRequest {
+            route,
+            id_raw: update.id,
+            patch_fields: prepared.patch_fields,
+            fk_checks: prepared.fk_checks,
+            detail_fk_checks: prepared.detail_fk_checks,
+            details: prepared.details,
+            body: &body,
+            auth_token: update.auth_token,
+            actor_id: update.actor_id,
+            claims: update.claims,
+            transition_caller: caller,
+            audit_ctx: update.audit_ctx,
+            depth: update.depth,
+        },
+    )
+    .await?;
+    let (pk_where, params) = crate::nocode::pk_utils::pk_where_clause(table_schema, update.id);
+    let sql = crate::database::state::rehydrate_placeholders(
+        &format!("SELECT * FROM {} WHERE {}", table_schema.table, pk_where),
+        state.db_type.as_str(),
+    );
+    let rows = tx.raw_sql(&sql, params).await.map_err(|e| format!("Error reading updated record: {}", e))?;
+    if let Some(Value::Object(row)) = rows.into_iter().next() {
+        outcome.data.extend(row);
+    }
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+pub async fn process_update_request(
+    state: &web::Data<AppState>,
+    parameters: &web::Query<Value>,
+    route: &str,
+    table_schema: &Arc<TableSchema>,
+    _ref_fks: &Arc<Vec<ReferenceForeignKey>>,
+    mut body: Value,
+    path: web::Path<String>,
+    req: &actix_web::HttpRequest,
+) -> HttpResponse {
+    let id_raw = path.into_inner();
+
+    // Auth Check — single mutable `claims` so the id propagates out of the if-block.
+    let mut claims = Claims::default();
+    let actor_id_opt: Option<String>;
+    let auth_required = !state.is_anonymous(route, req.method().as_str());
+
+    if auth_required {
+        claims = match get_user_info_from_token(req, state.clone()) {
+            Ok(c) => c,
+            Err(_) => return unauthorized("Invalid token"),
+        };
+        if let Err(e) = check_access(&claims, req) {
+            return unauthorized(format!("Unauthorized: {}", e));
+        }
+        // rules.json `allowed_fields`: reject keys this role may not write (before any injection).
+        if let Err(e) = crate::auth::enforce_allowed_fields(&claims, req, &mut body) {
+            return HttpResponse::Forbidden().json(web_err(format!("Forbidden: {}", e)));
+        }
+        actor_id_opt = Some(claims.id.clone());
+    } else {
+        claims.id = "0".to_string();
+        actor_id_opt = Some("0".to_string());
+    }
+
+    // Optimistic locking: `If-Match: <version>` (or body.version) must equal the
+    // row's current `version` column, when the entity has one.
+    if let Some(v) = crate::nocode::audit_trail::extract_if_match(req)
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("__expected_version__".to_string(), Value::String(v));
+    }
+
+    // Queue Handling
+    let isqueue = parameters
+        .as_object()
+        .and_then(|m| m.get("isqueue"))
+        .map(|v| v.as_bool().unwrap_or(false) || v.as_str() == Some("true"))
+        .unwrap_or(false);
+
+    if state.write_queue_enabled && isqueue {
+        if auth_required {
+            if let Some(map) = body.as_object_mut() {
+                map.insert("__actor_id__".into(), serde_json::json!(claims.id));
+            }
+        }
+
+        // CPOB: reject a missing `X-Change-Reason` now (400) instead of letting the
+        // queued job dead-letter after the client already received 202.
+        if let Err(e) = crate::nocode::audit_trail::precheck_reason_for_queue(
+            state,
+            table_schema,
+            &id_raw,
+            &body,
+            crate::nocode::audit_trail::extract_change_reason(req).as_deref(),
+        )
+        .await
+        {
+            return bad_request(&e);
+        }
+
+        let fwd_headers = crate::nocode::audit_trail::forwarded_headers(req);
+
+        let job = crate::nocode::consumer::WriteJob {
+            route: route.to_string(),
+            op: if req.method() == actix_web::http::Method::PATCH {
+                crate::nocode::consumer::WriteOpKind::Patch { id: id_raw }
+            } else {
+                crate::nocode::consumer::WriteOpKind::Put { id: id_raw }
+            },
+            body,
+            headers: fwd_headers,
+            enqueued_at: chrono::Utc::now().to_rfc3339(),
+            actor_id: actor_id_opt,
+            claims: if auth_required { Some(claims.clone()) } else { None },
+        };
+
+        // Acknowledge only after the job is durably in Redis (see create service).
+        return match crate::nocode::consumer::enqueue_job(&job).await {
+            Ok(_) => HttpResponse::Accepted().json(WebResponse {
+                success: true,
+                message: "Enqueued".to_string(),
+                total_data: 0,
+                data: Value::Null,
+            }),
+            Err(e) => server_error(format!("Queue error: {}", e)),
+        };
+    }
+
+    // Schema Check
+    if table_schema.table.is_empty() {
+        return HttpResponse::FailedDependency()
+            .json(web_err(format!("Entity {} not found", route)));
+    }
+
+    // Validate composite PK shape (only meaningful when the schema declares PK columns).
+    if !table_schema.primary_key.columns.is_empty()
+        && let Err(e) = validate_pk_path(&id_raw, table_schema.primary_key.columns.len())
+    {
+        return bad_request(e);
+    }
+
+    let prepared = match prepare_update(state, table_schema, route, &body, &claims.id) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
 
     // Extract Authorization header to forward to API validation
     let auth_token = req
@@ -735,25 +839,25 @@ pub async fn process_update_request(
     };
 
     // Call Repository
-    match data_update_repo::perform_update(
-        state,
-        table_schema,
+    let update = data_update_repo::UpdateRequest {
         route,
-        &id_raw,
-        update_fields,
-        patch_fields,
-        fk_checks,
-        prepared_details,
-        &body,
-        auth_token,
-        actor_id_opt.as_deref(),
-        if auth_required { Some(&claims) } else { None },
+        id_raw: &id_raw,
+        patch_fields: prepared.patch_fields,
+        fk_checks: prepared.fk_checks,
+        detail_fk_checks: prepared.detail_fk_checks,
+        details: prepared.details,
+        body: &body,
+        auth_token: auth_token.as_deref(),
+        actor_id: actor_id_opt.as_deref(),
+        claims: if auth_required { Some(&claims) } else { None },
         transition_caller,
         audit_ctx,
-    )
-    .await
-    {
-        Ok((msg, count, mut updated_data)) => {
+        depth: 0,
+    };
+    match data_update_repo::perform_update(state, table_schema, update).await {
+        Ok(outcome) => {
+            crate::database::state::invalidate_routes(state, &outcome.touched_routes).await;
+            let mut updated_data = outcome.data;
             // Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
             crate::database::state::invalidate_route(state, route).await;
             for detail in &table_schema.details {
@@ -774,32 +878,16 @@ pub async fn process_update_request(
                 });
             }
 
-            if let Some(obj) = updated_data.as_object_mut() {
-                if !obj.contains_key("id") {
-                    obj.insert("id".to_string(), serde_json::Value::String(id_raw.clone()));
-                }
-            }
+            updated_data.entry("id").or_insert_with(|| Value::String(id_raw.clone()));
 
             HttpResponse::Ok().json(WebResponse {
                 success: true,
-                message: msg,
-                total_data: count,
-                data: updated_data,
+                message: "Data updated successfully".to_string(),
+                total_data: 1,
+                data: Value::Object(updated_data),
             })
         }
-        Err(e) if e.starts_with(data_update_repo::FORBIDDEN_PREFIX) => {
-            HttpResponse::Forbidden().json(web_err(e))
-        }
-        Err(e) if e.starts_with(data_update_repo::BAD_REQUEST_PREFIX) => {
-            bad_request(e.trim_start_matches(data_update_repo::BAD_REQUEST_PREFIX))
-        }
-        Err(e) if e.starts_with(data_update_repo::NOT_FOUND_PREFIX) => {
-            HttpResponse::NotFound().json(web_err(e))
-        }
-        Err(e) if e.starts_with(data_update_repo::CONFLICT_PREFIX) => {
-            HttpResponse::Conflict().json(web_err(e))
-        }
-        Err(e) => server_error(e),
+        Err(e) => error_response(e),
     }
 }
 

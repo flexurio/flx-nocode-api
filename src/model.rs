@@ -136,6 +136,10 @@ pub struct DetailSchema {
     /// When `false`, missing child rows are left untouched.
     #[serde(default)]
     pub delete_missing: Option<bool>,
+    /// Lines cannot be added, changed or deleted while the parent is locked by `locked_when`
+    /// (default: true). List `field` in the rule's `except_columns` to exempt one rule.
+    #[serde(default)]
+    pub lock_with_parent: Option<bool>,
     /// Cascade delete detail records when parent header is deleted (default: true)
     #[serde(default)]
     pub cascade_delete: Option<bool>,
@@ -278,7 +282,7 @@ pub struct TriggerCondition {
 pub struct TriggerAction {
     #[serde(default)]
     pub name: Option<String>,
-    /// Action type: "iterate_detail", "update", "insert", "insert_batch", "create_via_route", "sql"
+    /// Action type: "iterate_detail", "update", "insert", "insert_batch", "create_via_route", "update_via_route", "sql"
     #[serde(default, rename = "type")]
     pub action_type: String,
     /// Target table
@@ -332,10 +336,13 @@ pub struct TriggerAction {
     /// Route whose POST pipeline creates the record (for type "create_via_route")
     #[serde(default)]
     pub route: Option<String>,
+    /// Key of the record to update (for type "update_via_route"), e.g. "{parent.po_id}"
+    #[serde(default)]
+    pub id: Option<String>,
     /// Request body template for `route`, may contain `details[]` arrays
     #[serde(default)]
     pub body: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Also apply the caller's rules.json access / allowed_fields for `POST /<route>`
+    /// Also apply the caller's rules.json access / allowed_fields for `POST /<route>` (or `PUT`)
     #[serde(default)]
     pub as_caller: Option<bool>,
     /// Columns written back to the triggering record (e.g. { "capa_no": "{capa.id}" })
@@ -401,6 +408,9 @@ pub struct RequireSignature {
     /// When empty, any non-empty meaning in the verified token is accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_meanings: Vec<String>,
+    /// Refuse tokens that were not issued for this record and target state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind_record: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]

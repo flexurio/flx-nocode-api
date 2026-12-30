@@ -123,6 +123,7 @@ pub struct ServiceRequest {
     pub method: Method,
     pub path: String,
     pub query: Map<String, Value>,
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl ServiceRequest {
@@ -135,7 +136,16 @@ impl ServiceRequest {
             method,
             path,
             query: Map::new(),
+            headers: Vec::new(),
         }
+    }
+
+    /// Add a header when the tool argument was given. Control characters cannot be in one.
+    pub fn with_header(mut self, name: &'static str, value: Option<String>) -> Self {
+        if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+            self.headers.push((name, v.replace(|c: char| c.is_control(), " ")));
+        }
+        self
     }
 
     pub fn with_query(mut self, query: Map<String, Value>) -> Self {
@@ -172,6 +182,9 @@ impl ServiceRequest {
         }
         if let Some(v) = &identity.real_ip {
             tr = tr.insert_header(("x-real-ip", v.as_str()));
+        }
+        for (name, value) in &self.headers {
+            tr = tr.insert_header((*name, value.as_str()));
         }
 
         let req = tr.to_http_request();

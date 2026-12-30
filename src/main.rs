@@ -311,6 +311,15 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("ERROR: could not create flx_sequences ({}); inserts with custom ids (000ID) will fail", msg);
     }
 
+    // ── Idempotency keys and used signature tokens ───────────────────────────
+    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::idempotency::table_schema());
+    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_idempotency".into(), &app_state, sql_t, sql_i).await;
+    if ok {
+        flx_nocode_api::nocode::idempotency::start_cleanup(app_state.clone().into_inner());
+    } else {
+        eprintln!("ERROR: could not create flx_idempotency ({}); signed transitions and Idempotency-Key requests will fail", msg);
+    }
+
     // ── CPOB Audit Trail table (flx_audit_trail) ────────────────────────────
     let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
     let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::audit_trail::table_schema());

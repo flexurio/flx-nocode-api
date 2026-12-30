@@ -63,7 +63,8 @@ pub async fn process_get_request(
     // Role-specific projection from rules.json `allowed_fields` (None = no restriction).
     let mut field_filter: Option<Vec<String>> = None;
     let mut decrypt_columns: Vec<&str> = Vec::new();
-    
+    let mut caller = None;
+
     // Auth Check
     if !state.is_anonymous(route, "GET") {
         let claims = match get_user_info_from_token(req, state.clone()) {
@@ -78,8 +79,8 @@ pub async fn process_get_request(
             }
         };
 
-        // NOTE: the cache key is intentionally NOT scoped to the user. Read results
-        // are not user-specific (rules.json only gates route+method), and every
+        // NOTE: the cache key is intentionally NOT scoped to the user. Read results depend
+        // on the caller only through the details they may see (part of the key), and every
         // writer invalidates `flx:public:<route>*`; a per-user key was never
         // invalidated and served stale rows until the Redis TTL expired.
         if let Err(e) = check_access(&claims, req) {
@@ -92,7 +93,9 @@ pub async fn process_get_request(
         }
         field_filter = crate::auth::allowed_fields_for(&claims, req);
         decrypt_columns = super::decryptable_columns(table_schema, Some(&claims));
+        caller = Some(claims);
     }
+    let details = data_read_repo::detail_views(state, table_schema, caller.as_ref());
 
     // Schema Validations
     if table_schema.table.is_empty() {
@@ -189,10 +192,15 @@ pub async fn process_get_request(
 
     if use_cache {
         let version = route_version(route, state.is_cachedb).await;
+        // Callers who see other details share no page.
+        let mut key_params = params_map.clone();
+        if !details.is_empty() {
+            key_params.insert("__details".to_string(), Value::String(format!("{:?}", details)));
+        }
         // A route never contains '/', so by-id keys cannot collide with list keys.
         let key = match id {
-            Some(id) => build_cache_key(&format!("{}/{}", route, Value::from(id)), version, &params_map),
-            None => build_cache_key(route, version, &params_map),
+            Some(id) => build_cache_key(&format!("{}/{}", route, Value::from(id)), version, &key_params),
+            None => build_cache_key(route, version, &key_params),
         };
         let if_none_match = req
             .headers()
@@ -228,7 +236,7 @@ pub async fn process_get_request(
                 METRICS.record_cache_miss();
 
                 let (rows, total, next_cursor) =
-                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter).await?;
+                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter, &details).await?;
                 let result = WebResponse {
                     success: true,
                     message: "Data found".to_string(),
@@ -273,7 +281,7 @@ pub async fn process_get_request(
     }
 
     // Uncached path (role-specific projection, or caching disabled for the entity).
-    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter).await {
+    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter, &details).await {
         Ok((mut rows, total, next_cursor)) => {
             super::decrypt_rows(&state.encrypt_key, &decrypt_columns, &mut rows);
             if let Some(id) = id && rows.is_empty() {

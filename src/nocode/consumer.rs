@@ -16,6 +16,7 @@ use crate::AppState;
 pub enum WriteOpKind {
     Post,
     Put { id: String },
+    Patch { id: String },
     Delete { id: String },
 }
 
@@ -51,6 +52,7 @@ fn op_name(op: &WriteOpKind) -> &'static str {
     match op {
         WriteOpKind::Post => "POST",
         WriteOpKind::Put { .. } => "PUT",
+        WriteOpKind::Patch { .. } => "PATCH",
         WriteOpKind::Delete { .. } => "DELETE",
     }
 }
@@ -438,8 +440,13 @@ async fn execute_job(state: Data<AppState>, job: WriteJob) -> Result<()> {
             .map(|_| ())
             .map_err(|e| anyhow!("{}", e.message))
         }
-        WriteOpKind::Put { id } => {
-            let req = synthetic_request(actix_web::http::Method::PUT, &format!("/{}/{}", route, id), &job);
+        ref op @ (WriteOpKind::Put { ref id } | WriteOpKind::Patch { ref id }) => {
+            let id = id.clone();
+            let method = match op {
+                WriteOpKind::Patch { .. } => actix_web::http::Method::PATCH,
+                _ => actix_web::http::Method::PUT,
+            };
+            let req = synthetic_request(method, &format!("/{}/{}", route, id), &job);
             let resp = crate::nocode::services::data_update_service::process_update_request(
                 &state,
                 &empty_query,

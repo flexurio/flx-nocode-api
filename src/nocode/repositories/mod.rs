@@ -6,6 +6,5 @@ pub mod data_update_repo;
 pub mod data_create_repo;
 pub mod data_delete_repo;
 pub mod data_trace_repo;
-pub mod data_import_repo;
 pub mod data_patch_repo;
 pub mod data_export_repo;

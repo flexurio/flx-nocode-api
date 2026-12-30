@@ -1,9 +1,7 @@
 use actix_web::web::Data;
-use serde_json::Value;
 
 use crate::{
-    database::state::{AppState, DbParam, DbTransaction},
-    log::log_output,
+    database::state::{AppState, DbParam},
     model::ReferenceForeignKey,
     storage::sql_store::SqlStore, // Restore SqlStore import
 };
@@ -18,6 +16,16 @@ fn actor_param(id_user: &str) -> DbParam {
         Err(_) if id_user.is_empty() => DbParam::Null,
         Err(_) => DbParam::Str(id_user.to_string()),
     }
+}
+
+/// Active rows of `table` that reference the parent `id`.
+fn child_filter(table: &str, column: &str, id: &str) -> F {
+    let value = id.parse::<i64>().map_or_else(|_| V::Str(id.to_string()), V::I64);
+    let by_key = F::Eq(column.to_string(), value);
+    if crate::registry::is_soft_deletable(table) {
+        return F::And(vec![by_key, F::IsNull("deleted_at".to_string())]);
+    }
+    by_key
 }
 
 // TxStore variant to support new generic transaction path
@@ -45,7 +53,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                         let now_fn = state.query_converter.datetime_now.clone();
                         let mut fields: Vec<(String, IV)> = vec![("deleted_at".into(), IV::Raw(now_fn))];
                         fields.push(("deleted_by_id".into(), IV::Param(actor_param(&id_user))));
-                        let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
+                        let filter = child_filter(&data_table.table, &data_table.column, &id_data);
                         match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                             Ok((sql_u, params_u)) => {
                                 let built = crate::database::state::rehydrate_placeholders(&sql_u, state.db_type.as_str());
@@ -54,7 +62,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                             Err(err) => { status_executed = false; error_message = err.to_string(); break; }
                         }
                     } else if data_table.type_delete == "hard" {
-                        let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
+                        let filter = child_filter(&data_table.table, &data_table.column, &id_data);
                         match ds.preview_delete(&data_table.table, Some(&filter)) {
                             Ok((sql_d, params_d)) => {
                                 let built = crate::database::state::rehydrate_placeholders(&sql_d, state.db_type.as_str());
@@ -67,7 +75,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                     let now_fn = state.query_converter.datetime_now.clone();
                     let mut fields: Vec<(String, IV)> = vec![(data_table.column.clone(), IV::Raw("NULL".into())), ("updated_at".into(), IV::Raw(now_fn))];
                     fields.push(("updated_by_id".into(), IV::Param(actor_param(&id_user))));
-                    let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
+                    let filter = child_filter(&data_table.table, &data_table.column, &id_data);
                     match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                         Ok((sql_u, params_u)) => {
                             let built = crate::database::state::rehydrate_placeholders(&sql_u, state.db_type.as_str());
@@ -76,7 +84,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                         Err(err) => { status_executed = false; error_message = err.to_string(); break; }
                     }
                 } else if data_table.action == "restrict" {
-                    let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
+                    let filter = child_filter(&data_table.table, &data_table.column, &id_data);
                     let q = Q::from(data_table.table.clone()).select(["1"]).r#where(filter).limit(1);
                     let (sql_q, params_q) = ds.preview_sql(&q);
                     let built = crate::database::state::rehydrate_placeholders(&sql_q, state.db_type.as_str());
@@ -95,7 +103,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                     if let Ok(n) = id_new.clone().parse::<i64>() { fields.push((data_table.column.clone(), IV::Param(DbParam::I64(n)))); } else { fields.push((data_table.column.clone(), IV::Param(DbParam::Str(id_new.clone())))); }
                     fields.push(("updated_at".into(), IV::Raw(now_fn)));
                     fields.push(("updated_by_id".into(), IV::Param(actor_param(&id_user))));
-                    let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
+                    let filter = child_filter(&data_table.table, &data_table.column, &id_data);
                     match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                         Ok((sql_u, params_u)) => {
                             let built = crate::database::state::rehydrate_placeholders(&sql_u, state.db_type.as_str());
@@ -107,7 +115,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                     let now_fn = state.query_converter.datetime_now.clone();
                     let mut fields: Vec<(String, IV)> = vec![(data_table.column.clone(), IV::Raw("NULL".into())), ("updated_at".into(), IV::Raw(now_fn))];
                     fields.push(("updated_by_id".into(), IV::Param(actor_param(&id_user))));
-                    let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
+                    let filter = child_filter(&data_table.table, &data_table.column, &id_data);
                     match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                         Ok((sql_u, params_u)) => {
                             let built = crate::database::state::rehydrate_placeholders(&sql_u, state.db_type.as_str());
@@ -116,7 +124,7 @@ pub async fn process_foreign_keys_delete_update_txstore(
                         Err(err) => { status_executed = false; error_message = err.to_string(); break; }
                     }
                 } else if data_table.action == "restrict" {
-                    let filter = if let Ok(n) = id_data.clone().parse::<i64>() { F::Eq(data_table.column.clone(), V::I64(n)) } else { F::Eq(data_table.column.clone(), V::Str(id_data.clone())) };
+                    let filter = child_filter(&data_table.table, &data_table.column, &id_data);
                     let q = Q::from(data_table.table.clone()).select(["1"]).r#where(filter).limit(1);
                     let (sql_q, params_q) = ds.preview_sql(&q);
                     let built = crate::database::state::rehydrate_placeholders(&sql_q, state.db_type.as_str());
@@ -132,57 +140,4 @@ pub async fn process_foreign_keys_delete_update_txstore(
     }
 
     (status_executed, error_message)
-}
-
-#[allow(dead_code)]
-async fn execute(
-    transaction: &mut Box<dyn DbTransaction>,
-    s_sql_fk: &str,
-    bind_params_fk: Vec<DbParam>,
-    type_process: &str,
-) -> Result<Vec<Value>, anyhow::Error> {
-    log_output(
-        "FOREIGN KEY",
-        type_process,
-        "QUERY",
-        s_sql_fk.to_string(),
-        true,
-    );
-    log_output(
-        "FOREIGN KEY",
-        type_process,
-        "PARAM",
-        format!("{:?}", bind_params_fk),
-        true,
-    );
-
-    match transaction
-        .query_with_params(s_sql_fk, bind_params_fk)
-        .await
-    {
-        Ok(rows) => Ok(rows),
-        Err(err) => Err(err),
-    }
-}
-
-// create function to check master if column foreign key
-pub async fn check_data_foreign_key(
-    state: &Data<AppState>,
-    reference_table: String,
-    reference_column: String,
-    id_data: String,
-) -> bool {
-    // portable AST query: SELECT 1 FROM ref WHERE col = ? LIMIT 1
-    let val = if let Ok(n) = id_data.clone().parse::<i64>() { V::I64(n) } else { V::Str(id_data.clone()) };
-    let q = Q::from(reference_table)
-        .select(["1"]) // lighter projection
-        .r#where(F::Eq(reference_column, val))
-        .limit(1);
-    match state.store.query(&q).await {
-        Ok(rows) => !rows.is_empty(),
-        Err(err) => {
-            log_output("ERROR", "CHECK FOREIGN KEY", "QUERY", err.to_string(), false);
-            false
-        }
-    }
 }

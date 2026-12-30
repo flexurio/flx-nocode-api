@@ -8,7 +8,7 @@ use crate::log::{log_output, log_output_lazy};
 use crate::model::{ParamJoin, TableSchema};
 use crate::AppState;
 use crate::database::state::DbParam;
-use crate::nocode::pk_utils::{dbparam_from_str_and_type, validate_pk_path};
+use crate::nocode::pk_utils::{dbparam_from_str_and_type, dbparam_from_value_and_type, validate_pk_path};
 use crate::storage::ast::{Filter as QF, Query as QQ, Val as QV, Expr as QE, Join as QJ, JoinKind as QJK};
 use crate::helpers::{escape_like, is_supported_operator, operator_query};
 
@@ -863,6 +863,135 @@ pub fn pk_read_filter(table_schema: &TableSchema, id_raw: &str) -> Result<Option
     Ok(Some(QF::And(filters)))
 }
 
+/// What one caller sees of one `details[]` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailView {
+    /// Index into `TableSchema::details`.
+    index: usize,
+    /// Columns to return; `None` = all.
+    columns: Option<Vec<String>>,
+}
+
+/// The `details[]` a caller may see. The parent's rule grants its lines, unless the child route has
+/// `GET` rules of its own: then those decide, with their `allowed_fields`. A line shows the same
+/// columns as `GET` on its own route (key columns always). A refused detail is left out of the
+/// record, not shown empty: an empty array sent back on `PUT` would delete the lines.
+pub fn detail_views(state: &AppState, table_schema: &TableSchema, claims: Option<&crate::auth::Claims>) -> Vec<DetailView> {
+    let registry = crate::registry::current();
+    let mut views = Vec::new();
+    for (index, detail) in table_schema.details.iter().enumerate() {
+        if detail.field.is_empty() || detail.target_table.is_empty() || detail.foreign_key_column.is_empty() {
+            continue;
+        }
+        let mut columns = None;
+        let child = registry
+            .schemas
+            .get_key_value(&detail.target_table)
+            .or_else(|| registry.schemas.iter().find(|(_, s)| s.table.eq_ignore_ascii_case(&detail.target_table)));
+        if let Some((child_route, child)) = child {
+            if child.get.enable_method {
+                columns = projected_columns(child);
+            }
+            if !state.is_anonymous(child_route, "GET") && crate::auth::has_rule(child_route, "GET") {
+                let access = claims.ok_or_else(String::new).and_then(|c| crate::auth::check_read_access(c, child_route));
+                match access {
+                    Ok(allowed) => columns = crate::auth::intersect_fields(columns, allowed),
+                    Err(_) => continue,
+                }
+            }
+            if let Some(cols) = &mut columns {
+                cols.extend(child.primary_key.columns.iter().cloned());
+                cols.push(detail.foreign_key_column.clone());
+                cols.sort();
+                cols.dedup();
+            }
+        }
+        views.push(DetailView { index, columns });
+    }
+    views
+}
+
+/// Plain column names in `get.columns`; `None` when it selects everything.
+fn projected_columns(schema: &TableSchema) -> Option<Vec<String>> {
+    if schema.get.columns.is_empty() || schema.get.columns.iter().any(|c| bare(c.trim()) == "*") {
+        return None;
+    }
+    let names = schema.get.columns.iter().map(|c| bare(c.trim()));
+    Some(names.filter(|n| schema.columns.iter().any(|c| c.name == *n)).map(str::to_string).collect())
+}
+
+/// Text form of a key, to match a line's foreign key with its parent's key.
+fn key_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+async fn embed_details(
+    state: &AppState,
+    route: &str,
+    table_schema: &TableSchema,
+    views: &[DetailView],
+    rows: &mut [Value],
+) -> Result<(), String> {
+    for view in views {
+        let Some(detail) = table_schema.details.get(view.index) else { continue };
+        let parent_key = detail.parent_key_column.as_deref().filter(|s| !s.is_empty()).unwrap_or("id");
+        let child = crate::registry::schema_of_table(&detail.target_table);
+        // Typed after the line's own column: PostgreSQL compares no text with a number, and
+        // "0001" must stay text.
+        let fk_type = child
+            .as_ref()
+            .and_then(|s| s.columns.iter().find(|c| c.name == detail.foreign_key_column))
+            .map_or("", |c| c.type_data.as_str());
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<QV> = rows
+            .iter()
+            .filter_map(|r| r.get(parent_key))
+            .filter(|v| !v.is_null() && seen.insert(key_text(v)))
+            .map(|v| match dbparam_from_value_and_type(v, fk_type) {
+                DbParam::I64(i) => QV::I64(i),
+                DbParam::F64(f) => QV::F64(f),
+                DbParam::Bool(b) => QV::Bool(b),
+                DbParam::Str(s) => QV::Str(s),
+                DbParam::Null => QV::Null,
+            })
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let mut filter = QF::In(detail.foreign_key_column.clone(), ids);
+        if child.as_ref().is_some_and(|s| s.columns.iter().any(|c| c.name == "deleted_at")) {
+            filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
+        }
+        let mut query = QQ::from(child.as_ref().map_or_else(|| detail.target_table.clone(), |s| s.table.clone()))
+            .select(view.columns.clone().unwrap_or_else(|| vec!["*".to_string()]))
+            .r#where(filter);
+        // Without an order PostgreSQL returns updated lines last.
+        for col in child.as_ref().map(|s| s.primary_key.columns.as_slice()).unwrap_or_default() {
+            query = query.order_by(col.clone(), true);
+        }
+        let lines = state.store.query(&query).await.map_err(|e| {
+            log_output("ERROR", "DATA READ DETAILS", route, format!("{}: {}. Query: {:?}", detail.field, e, query), true);
+            format!("Error executing database query on {}.{}: {}", route, detail.field, e)
+        })?;
+        let mut groups: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
+        for line in lines {
+            if let Some(fk) = line.get(&detail.foreign_key_column).map(key_text) {
+                groups.entry(fk).or_default().push(line);
+            }
+        }
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(key) = row.get(parent_key).map(key_text) {
+                let lines = groups.get(&key).cloned().unwrap_or_default();
+                row.insert(detail.field.clone(), Value::Array(lines));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns `(rows, total, next_cursor)`. `pk_filter` (see [`pk_read_filter`])
 /// narrows the read to one record. `next_cursor` is `Some` when the page
 /// is full and the last row carries all active sort-key values.
@@ -873,6 +1002,7 @@ pub async fn fetch_dynamic_data(
     table_schema: &Arc<TableSchema>,
     params_map: &serde_json::Map<String, Value>,
     pk_filter: Option<QF>,
+    details: &[DetailView],
 ) -> Result<(Vec<Value>, usize, Option<String>), String> {
     let plan = build_read_query(table_schema, params_map, state.db_type.as_str())?;
     let mut q = plan.query;
@@ -899,85 +1029,8 @@ pub async fn fetch_dynamic_data(
         rows.last().and_then(|r| next_cursor_from_row(r, &plan.sort_keys))
     } else { None };
 
-    // Embed child details if configured and rows are present
     let mut enriched_rows = rows;
-    if !table_schema.details.is_empty() && !enriched_rows.is_empty() {
-        for detail in &table_schema.details {
-            if detail.field.is_empty()
-                || detail.target_table.is_empty()
-                || detail.foreign_key_column.is_empty()
-            {
-                continue;
-            }
-
-            let parent_key_col = detail
-                .parent_key_column
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("id");
-
-            let parent_ids: Vec<QV> = enriched_rows
-                .iter()
-                .filter_map(|r| r.get(parent_key_col))
-                .map(|v| match v {
-                    Value::Number(n) => {
-                        if let Some(i) = n.as_i64() { QV::I64(i) } else { QV::F64(n.as_f64().unwrap_or(0.0)) }
-                    }
-                    Value::String(s) => {
-                        if let Ok(i) = s.parse::<i64>() { QV::I64(i) } else { QV::Str(s.clone()) }
-                    }
-                    _ => QV::Null,
-                })
-                .collect();
-
-            if !parent_ids.is_empty() {
-                let mut detail_filter = QF::In(detail.foreign_key_column.clone(), parent_ids);
-                let registry = crate::registry::current();
-                let d_schema = registry.schemas.get(&detail.target_table);
-                if let Some(d_schema) = d_schema
-                    && d_schema.columns.iter().any(|c| c.name == "deleted_at")
-                {
-                    detail_filter = QF::And(vec![detail_filter, QF::IsNull("deleted_at".to_string())]);
-                }
-                let mut detail_query = QQ::from(detail.target_table.clone())
-                    .select(vec!["*".to_string()])
-                    .r#where(detail_filter);
-                // Without an order PostgreSQL returns updated lines last.
-                for col in d_schema.map(|s| s.primary_key.columns.as_slice()).unwrap_or_default() {
-                    detail_query = detail_query.order_by(col.clone(), true);
-                }
-
-                if let Ok(detail_rows) = state.store.query(&detail_query).await {
-                    let mut detail_groups: std::collections::HashMap<String, Vec<Value>> =
-                        std::collections::HashMap::new();
-                    for d_row in detail_rows {
-                        if let Some(fk_val) = d_row.get(&detail.foreign_key_column) {
-                            let fk_key = match fk_val {
-                                Value::Number(n) => n.to_string(),
-                                Value::String(s) => s.clone(),
-                                _ => fk_val.to_string(),
-                            };
-                            detail_groups.entry(fk_key).or_default().push(d_row);
-                        }
-                    }
-
-                    for row in &mut enriched_rows {
-                        if let Some(parent_id_val) = row.get(parent_key_col) {
-                            let parent_key = match parent_id_val {
-                                Value::Number(n) => n.to_string(),
-                                Value::String(s) => s.clone(),
-                                _ => parent_id_val.to_string(),
-                            };
-                            let items = detail_groups.get(&parent_key).cloned().unwrap_or_default();
-                            if let Some(row_obj) = row.as_object_mut() {
-                                row_obj.insert(detail.field.clone(), Value::Array(items));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    embed_details(state, route, table_schema, details, &mut enriched_rows).await?;
 
     let total = match plan.count_query {
         Some(cq) => match state.store.query(&cq).await {

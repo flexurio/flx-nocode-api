@@ -35,10 +35,14 @@ pub async fn process_delete_request(
     }
 
     // 2. Queueing
+    let parameters = parameters.into_inner();
+    let expected_version = crate::nocode::audit_trail::extract_if_match(&req).or_else(|| match parameters.get("version") {
+        Some(Value::String(v)) => Some(v.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    });
     let isqueue = parameters
-        .into_inner()
-        .as_object()
-        .and_then(|map| map.get("isqueue"))
+        .get("isqueue")
         .map(|v| *v == Value::Bool(true) || *v == Value::String("true".to_string()))
         .unwrap_or(false);
 
@@ -55,7 +59,13 @@ pub async fn process_delete_request(
             route: route.clone(),
             op: crate::nocode::consumer::WriteOpKind::Delete { id: id_raw.clone() },
             body: Value::Null,
-            headers: crate::nocode::audit_trail::forwarded_headers(&req),
+            headers: {
+                let mut headers = crate::nocode::audit_trail::forwarded_headers(&req);
+                if let Some(v) = &expected_version && !headers.iter().any(|(k, _)| k == "if-match") {
+                    headers.push(("if-match".to_string(), v.clone()));
+                }
+                headers
+            },
             enqueued_at: Local::now().to_rfc3339(),
             actor_id: actor_id_opt.clone(),
             claims: if actor_id_opt.is_some() { Some(claims.clone()) } else { None },
@@ -110,6 +120,7 @@ pub async fn process_delete_request(
         if auth_required { Some(&claims) } else { None },
         audit_ctx,
         req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
+        expected_version.as_deref(),
     ).await?;
 
     // 5. Invalidate cached GET pages (L1 + L2) in O(1) via the route version.

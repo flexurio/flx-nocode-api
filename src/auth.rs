@@ -223,6 +223,16 @@ pub struct SignatureClaims {
     pub exp: usize,
     pub jti: String,
     pub typ: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SignatureScope>,
+}
+
+/// The record and target state a signature token is good for.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct SignatureScope {
+    pub entity: String,
+    pub record_id: String,
+    pub to: String,
 }
 
 pub fn new_jti() -> String {
@@ -356,7 +366,7 @@ pub fn verify_refresh_token(auth_header: &str) -> Result<Claims, &'static str> {
 
 /// Issue a short-lived GxP electronic-signature token (`typ = "signature"`,
 /// default TTL 120 s via `JWT_SIGNATURE_TTL_SECS`). Returns `(token, exp, ttl_secs)`.
-pub fn create_signature_token(claims: &Claims, meaning: &str) -> Result<(String, usize, i64), String> {
+pub fn create_signature_token(claims: &Claims, meaning: &str, scope: Option<SignatureScope>) -> Result<(String, usize, i64), String> {
     let ttl = *JWT_SIGNATURE_TTL_SECS;
     let now = Utc::now().timestamp();
     let exp = (now + ttl) as usize;
@@ -369,6 +379,7 @@ pub fn create_signature_token(claims: &Claims, meaning: &str) -> Result<(String,
         exp,
         jti: new_jti(),
         typ: SIGNATURE_TOKEN_TYPE.to_string(),
+        scope,
     };
     let token = encode(&Header::default(), &sig_claims, &JWT_ENCODING_KEY)
         .map_err(|e| format!("Failed to encode signature token: {}", e))?;
@@ -981,38 +992,39 @@ fn route_matches(pattern: &str, path: &str) -> bool {
         .all(|(r, p)| (r.starts_with('{') && r.ends_with('}')) || r == p)
 }
 
-/// Shared rule-matching core used by both `check_access` and the
-/// `allowed_fields` enforcement helpers. Finds the rule whose `match` pattern
-/// fits `current_path`, then the `allows[]` entry for `current_method`
-/// (case-insensitive), then evaluates its `if` condition against `claims`.
-/// Returns the matched allow entry on success.
-fn match_allow<'a>(
+/// Shared rule-matching core used by both `check_access` and the `allowed_fields` helpers.
+/// Takes the first rule whose `match` pattern fits `current_path` (plus any later rule with the
+/// same pattern) and returns every `allows[]` entry for `current_method` whose `if` holds, so
+/// one method may be granted to several roles in separate entries.
+fn match_allows<'a>(
     rules: &'a [Rule],
     claims: &Claims,
     current_path: &str,
     current_method: &str,
-) -> Result<&'a AllowDef, String> {
-    let rule = rules
+) -> Result<Vec<&'a AllowDef>, String> {
+    let first = rules
         .iter()
         .find(|r| route_matches(&r.endpoint, current_path))
         .ok_or_else(|| format!("Rule not defined for endpoint: {}", current_path))?;
-
-    let allow = rule
-        .allows
+    let mut entries = rules
         .iter()
-        .find(|a| a.method.trim().eq_ignore_ascii_case(current_method.trim()))
-        .ok_or_else(|| format!("Method {} not allowed for this rule", current_method))?;
-
-    if let Some(cond) = &allow.condition
-        && !evaluate_condition(cond, claims)
-    {
+        .filter(|r| path_segments(&r.endpoint).eq(path_segments(&first.endpoint)))
+        .flat_map(|r| &r.allows)
+        .filter(|a| a.method.trim().eq_ignore_ascii_case(current_method.trim()))
+        .peekable();
+    if entries.peek().is_none() {
+        return Err(format!("Method {} not allowed for this rule", current_method));
+    }
+    let granted: Vec<&AllowDef> =
+        entries.filter(|a| a.condition.as_ref().is_none_or(|c| evaluate_condition(c, claims))).collect();
+    if granted.is_empty() {
         return Err("Access denied by rule condition".to_string());
     }
-    Ok(allow)
+    Ok(granted)
 }
 
 pub fn evaluate_access(rules: &[Rule], claims: &Claims, current_path: &str, current_method: &str) -> Result<(), String> {
-    match_allow(rules, claims, current_path, current_method).map(|_| ())
+    match_allows(rules, claims, current_path, current_method).map(|_| ())
 }
 
 pub fn check_access(claims: &Claims, req: &actix_web::HttpRequest) -> Result<(), String> {
@@ -1050,10 +1062,15 @@ pub fn allowed_fields_in(
     current_path: &str,
     current_method: &str,
 ) -> Option<Vec<String>> {
-    match match_allow(rules, claims, current_path, current_method) {
-        Ok(allow) if !allow.allowed_fields.is_empty() => Some(allow.allowed_fields.clone()),
-        _ => None,
+    let granted = match_allows(rules, claims, current_path, current_method).ok()?;
+    // One entry without a restriction grants every field.
+    if granted.iter().any(|a| a.allowed_fields.is_empty()) {
+        return None;
     }
+    let mut fields: Vec<String> = granted.iter().flat_map(|a| a.allowed_fields.iter().cloned()).collect();
+    fields.sort();
+    fields.dedup();
+    Some(fields)
 }
 
 /// Return the `allowed_fields` of the `rules.json` allow entry that matched this
@@ -1071,9 +1088,17 @@ pub fn allowed_fields_for(claims: &Claims, req: &actix_web::HttpRequest) -> Opti
     allowed_fields_in(&load_rules(), claims, req.path(), req.method().as_str())
 }
 
+/// [`allowed_fields_for`] for another endpoint than the one being called.
+pub fn allowed_fields_at(claims: &Claims, path: &str, method: &str) -> Option<Vec<String>> {
+    if claims.cs == "converter_token" {
+        return None;
+    }
+    allowed_fields_in(&load_rules(), claims, path, method)
+}
+
 /// Strict write-side check over an already-resolved restriction.
 /// `body` may be an object or an array of objects (bulk insert).
-fn enforce_fields_on(allowed: &[String], body: &Value) -> Result<(), String> {
+pub fn enforce_fields_on(allowed: &[String], body: &Value) -> Result<(), String> {
     let check_obj = |map: &serde_json::Map<String, Value>| -> Result<(), String> {
         for key in map.keys() {
             if is_always_allowed(key) || allowed.iter().any(|f| f == key) {
@@ -1135,6 +1160,50 @@ pub fn check_create_access(claims: &Claims, route: &str, body: &Value) -> Result
     }
 }
 
+/// Does `rules.json` say anything about `method` on `/<route>`?
+pub fn has_rule(route: &str, method: &str) -> bool {
+    let path = format!("/{}", route);
+    load_rules()
+        .iter()
+        .filter(|r| route_matches(&r.endpoint, &path))
+        .flat_map(|r| &r.allows)
+        .any(|a| a.method.trim().eq_ignore_ascii_case(method))
+}
+
+/// May `claims` read `GET /<route>`? `Ok(Some(fields))` when only some fields are allowed.
+pub fn check_read_access(claims: &Claims, route: &str) -> Result<Option<Vec<String>>, String> {
+    if claims.cs == "converter_token" {
+        return Ok(None);
+    }
+    let rules = load_rules();
+    let path = format!("/{}", route);
+    evaluate_access(&rules, claims, &path, "GET")?;
+    Ok(allowed_fields_in(&rules, claims, &path, "GET"))
+}
+
+/// Access and `allowed_fields` check for an update of `route` made by a trigger
+/// (`update_via_route` with `as_caller`).
+pub fn check_update_access(claims: &Claims, route: &str, id: &str, body: &Value) -> Result<(), String> {
+    if claims.cs == "converter_token" {
+        return Ok(());
+    }
+    let rules = load_rules();
+    let path = format!("/{}/{}", route, id);
+    evaluate_access(&rules, claims, &path, "PUT")?;
+    match allowed_fields_in(&rules, claims, &path, "PUT") {
+        Some(allowed) => enforce_fields_on(&allowed, body),
+        None => Ok(()),
+    }
+}
+
+/// Fields two restrictions leave over; `None` is "no restriction".
+pub fn intersect_fields(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option<Vec<String>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.into_iter().filter(|f| b.contains(f)).collect()),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Read-side projection over an already-resolved restriction.
 pub fn retain_fields_on(allowed: &[String], data: &mut Value) {
     let keep = |key: &str| is_always_allowed(key) || allowed.iter().any(|f| f == key);
@@ -1151,13 +1220,6 @@ pub fn retain_fields_on(allowed: &[String], data: &mut Value) {
     }
 }
 
-/// Project a GET response down to the `allowed_fields` of the matched rule.
-///
-/// If a restriction applies (see [`allowed_fields_for`]), every object in
-/// `data` (a single object or an array of objects) keeps only the allowed
-/// fields plus `id`; everything else is removed in place. No-op when no
-/// restriction applies. Because the result is role-specific, a filtered
-/// response must not be written to or served from the shared response cache.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1232,6 +1294,28 @@ mod tests {
             claims.rl = format!("{}/1", role);
         }
         claims
+    }
+
+    #[test]
+    fn every_matching_allow_entry_counts() {
+        let rules = parse_rules_value(&serde_json::json!([
+            { "match": "/t", "allows": [
+                { "method": "GET", "permission_id": "1", "if": { "eq": ["$user.role", "a"] }, "allowed_fields": ["x"] },
+                { "method": "GET", "permission_id": "2", "if": { "eq": ["$user.role", "b"] }, "allowed_fields": ["y"] }
+            ] },
+            { "match": "/t/", "allows": [
+                { "method": "GET", "permission_id": "3", "if": { "eq": ["$user.role", "c"] } }
+            ] }
+        ]));
+        let fields = |rl: &str| {
+            let claims = Claims { rl: rl.into(), ..Claims::default() };
+            evaluate_access(&rules, &claims, "/t", "GET").map(|_| allowed_fields_in(&rules, &claims, "/t", "GET"))
+        };
+        let v = |x: &[&str]| Some(x.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(fields("b/1").unwrap(), v(&["y"]));
+        assert_eq!(fields("a/1,b/1").unwrap(), v(&["x", "y"]));
+        assert_eq!(fields("a/1,c/1").unwrap(), None);
+        assert!(fields("d/1").is_err());
     }
 
     #[test]
@@ -1355,7 +1439,7 @@ mod tests {
         let claims = create_claims("admin", "1");
         assert_eq!(
             allowed_fields_in(&rules, &claims, "/banks/7", "PUT"),
-            Some(vec!["name".to_string(), "bank_type_id".to_string(), "foto".to_string()])
+            Some(vec!["bank_type_id".to_string(), "foto".to_string(), "name".to_string()])
         );
     }
 
@@ -1701,7 +1785,7 @@ mod tests {
             typ: None,
         };
 
-        let (tok, exp, ttl) = create_signature_token(&claims, "  APPROVED  ").unwrap();
+        let (tok, exp, ttl) = create_signature_token(&claims, "  APPROVED  ", None).unwrap();
         assert_eq!(ttl, *JWT_SIGNATURE_TTL_SECS);
         assert!(exp > Utc::now().timestamp() as usize);
 

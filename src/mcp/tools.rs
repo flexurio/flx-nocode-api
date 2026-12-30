@@ -40,6 +40,7 @@ use crate::database::state::AppState;
 use crate::log::log_output;
 use crate::metrics::METRICS;
 use crate::model::TableSchema;
+use crate::nocode::audit_trail::{CHANGE_REASON_HEADER, SIGNATURE_TOKEN_HEADER};
 
 // ── Tool names ────────────────────────────────────────────────────────────────
 
@@ -369,6 +370,12 @@ pub struct CreateRecordArgs {
     /// Column values for the new record. Master-detail entities accept their
     /// detail arrays here too (see `describe_entity` → `details[].field`).
     pub data: Map<String, Value>,
+    /// Why the change is made; stored in the audit trail. Required by entities that ask for a reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Any unique text; repeating the call with the same key does not create a second record.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -380,6 +387,15 @@ pub struct UpdateRecordArgs {
     pub id: RecordId,
     /// Column values to write.
     pub data: Map<String, Value>,
+    /// Why the change is made; stored in the audit trail. Required by entities that ask for a reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Token of `POST /auth/verify-password`, for changes that need an electronic signature.
+    #[serde(default)]
+    pub signature_token: Option<String>,
+    /// `version` of the record as last read; the call fails when it was changed since.
+    #[serde(default)]
+    pub if_match: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -389,6 +405,12 @@ pub struct DeleteRecordArgs {
     pub entity: String,
     /// Primary-key value of the record to delete.
     pub id: RecordId,
+    /// Why the change is made; stored in the audit trail. Required by entities that ask for a reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// `version` of the record as last read; the call fails when it was changed since.
+    #[serde(default)]
+    pub if_match: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1218,33 +1240,12 @@ fn write_output(
     })
 }
 
-/// HTTP status `post_handler::insert` would return for a create failure.
-fn create_error_status(msg: &str) -> u16 {
-    if msg == "Invalid token" || msg.starts_with("Unauthorized") {
-        401
-    } else if msg.contains("not found") {
-        404
-    } else if msg.contains("Missing required field")
-        || msg.contains("Invalid")
-        || msg.contains("must be an array")
-    {
-        400
-    } else {
-        500
+/// Outcome of a failed call: status and client-safe message, as over HTTP.
+fn failed(e: crate::error::ApiError) -> ServiceOutcome {
+    if let Some(detail) = &e.detail {
+        tracing::warn!(status = e.status.as_u16(), detail = %detail, "MCP call failed");
     }
-}
-
-/// HTTP status `delete_handler::delete` would return for a delete failure.
-fn delete_error_status(msg: &str) -> u16 {
-    if msg == "Invalid token" || msg.starts_with("Unauthorized") {
-        401
-    } else if msg.contains("not found") {
-        424
-    } else if msg.contains("mismatch") {
-        400
-    } else {
-        500
-    }
+    ServiceOutcome { status: e.status.as_u16(), body: json!({ "success": false, "message": e.message }) }
 }
 
 fn enqueued_status(message: &str) -> u16 {
@@ -1264,7 +1265,9 @@ async fn create_record(
         return Err(fail("`data` must contain at least one column value."));
     }
 
-    let sr = ServiceRequest::new(Op::Create.method(), Op::Create.path(&a.entity, None));
+    let sr = ServiceRequest::new(Op::Create.method(), Op::Create.path(&a.entity, None))
+        .with_header(CHANGE_REASON_HEADER, a.reason)
+        .with_header(crate::nocode::idempotency::HEADER, a.idempotency_key);
     let req = sr.build(identity);
     let res = crate::nocode::services::data_create_service::process_insert_request(
         state,
@@ -1277,7 +1280,7 @@ async fn create_record(
     .await;
     let outcome = match res {
         Ok(r) => ServiceOutcome::from_web_response(enqueued_status(&r.message), &r),
-        Err(r) => ServiceOutcome::from_web_response(create_error_status(&r.message), &r),
+        Err(r) => failed(crate::error::ApiError::from_message(&r.message)),
     };
     if !outcome.is_success() {
         return Err(service_error(&outcome));
@@ -1300,7 +1303,10 @@ async fn update_record(
         return Err(fail("`data` must contain at least one column value."));
     }
 
-    let sr = ServiceRequest::new(op.method(), op.path(&a.entity, Some(&id)));
+    let sr = ServiceRequest::new(op.method(), op.path(&a.entity, Some(&id)))
+        .with_header(CHANGE_REASON_HEADER, a.reason)
+        .with_header(SIGNATURE_TOKEN_HEADER, a.signature_token)
+        .with_header("if-match", a.if_match);
     let req = sr.build(identity);
     let resp = crate::nocode::services::data_update_service::process_update_request(
         state,
@@ -1331,7 +1337,9 @@ async fn delete_record(
     require_op(&a.entity, &schema, Op::Delete)?;
     let id = a.id.as_path_segment()?;
 
-    let sr = ServiceRequest::new(Op::Delete.method(), Op::Delete.path(&a.entity, Some(&id)));
+    let sr = ServiceRequest::new(Op::Delete.method(), Op::Delete.path(&a.entity, Some(&id)))
+        .with_header(CHANGE_REASON_HEADER, a.reason)
+        .with_header("if-match", a.if_match);
     let req = sr.build(identity);
     let res = crate::nocode::services::data_delete_service::process_delete_request(
         state.clone(),
@@ -1345,10 +1353,7 @@ async fn delete_record(
     .await;
     let outcome = match res {
         Ok(r) => ServiceOutcome::from_web_response(enqueued_status(&r.message), &r),
-        Err(msg) => ServiceOutcome {
-            status: delete_error_status(&msg),
-            body: json!({ "success": false, "message": msg }),
-        },
+        Err(msg) => failed(crate::error::ApiError::from_delete_error(&msg)),
     };
     if !outcome.is_success() {
         return Err(service_error(&outcome));
@@ -1641,12 +1646,15 @@ mod tests {
 
     #[test]
     fn test_error_status_mapping_matches_rest_handlers() {
-        assert_eq!(create_error_status("Invalid token"), 401);
-        assert_eq!(create_error_status("Unauthorized: rule"), 401);
-        assert_eq!(create_error_status("Missing required field: x"), 400);
-        assert_eq!(create_error_status("boom"), 500);
-        assert_eq!(delete_error_status("record not found"), 424);
-        assert_eq!(delete_error_status("id mismatch"), 400);
+        let status = |msg: &str| failed(crate::error::ApiError::from_message(msg)).status;
+        assert_eq!(status("Invalid token"), 401);
+        assert_eq!(status("Unauthorized: rule"), 401);
+        assert_eq!(status("Missing required field: x"), 400);
+        assert_eq!(status("boom"), 500);
+        let deleted = |msg: &str| failed(crate::error::ApiError::from_delete_error(msg)).status;
+        assert_eq!(deleted("Entity x not found"), 424);
+        assert_eq!(deleted("Record not found: 1"), 404);
+        assert_eq!(deleted("id mismatch"), 400);
         assert_eq!(enqueued_status("Enqueued"), 202);
         assert_eq!(enqueued_status("Data inserted"), 200);
     }

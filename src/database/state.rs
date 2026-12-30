@@ -134,8 +134,12 @@ pub fn build_cache_key(route: &str, version: u64, params: &serde_json::Map<Strin
 
 /// Invalidate every cached GET page of `route` (L1 on this process, L2 and the
 /// L1 of other replicas through the shared version key). O(1), never scans.
+/// Documents that embed the route's table in `details[]` are invalidated with it.
 pub async fn invalidate_route(state: &AppState, route: &str) {
     crate::database::redis::bump_route_version(route, state.is_cachedb).await;
+    for parent in crate::registry::routes_embedding(route) {
+        crate::database::redis::bump_route_version(&parent, state.is_cachedb).await;
+    }
 }
 
 /// Invalidate every route written as a side effect of a request. Call after commit.

@@ -90,6 +90,35 @@ pub fn schema(route: &str) -> Option<Arc<TableSchema>> {
 }
 
 /// Does `route_publics` of the live registry open `method` on `route`?
+/// Schema of a database table. Triggers, details and foreign keys name tables, the registry is
+/// keyed by route.
+pub fn schema_of_table(table: &str) -> Option<Arc<TableSchema>> {
+    let registry = current();
+    registry
+        .schema(table)
+        .filter(|s| s.table == table)
+        .or_else(|| registry.schemas.values().find(|s| s.table.eq_ignore_ascii_case(table)).cloned())
+}
+
+/// Other routes whose `details[]` show rows of `route`'s table.
+pub fn routes_embedding(route: &str) -> Vec<String> {
+    let registry = current();
+    let table = registry.schema(route).map_or_else(|| route.to_string(), |s| s.table.clone());
+    registry
+        .schemas
+        .iter()
+        .filter(|(name, s)| {
+            name.as_str() != route && s.details.iter().any(|d| d.target_table.eq_ignore_ascii_case(&table))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Does a registered `table` have soft-deleted rows to leave out?
+pub fn is_soft_deletable(table: &str) -> bool {
+    schema_of_table(table).is_some_and(|s| s.columns.iter().any(|c| c.name == "deleted_at"))
+}
+
 pub fn is_public(route: &str, method: &str) -> bool {
     REGISTRY.load().is_public(route, method)
 }

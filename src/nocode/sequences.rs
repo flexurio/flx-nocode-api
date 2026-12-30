@@ -126,7 +126,7 @@ pub async fn seed_and_take(tx: &mut (dyn TxStore + '_), dialect: &str, scope: &s
 }
 
 /// True when `e` is a unique / primary-key violation on any supported dialect.
-fn is_duplicate_key_error(e: &anyhow::Error) -> bool {
+pub fn is_duplicate_key_error(e: &anyhow::Error) -> bool {
     let msg = e.to_string().to_ascii_lowercase();
     ["unique", "duplicate", "primary key", "23505", "1062", "2627", "2601", "1555", "2067"]
         .iter()
