@@ -751,6 +751,10 @@ pub async fn process_update_request(
         actor_id_opt = Some("0".to_string());
     }
 
+    if let Err(e) = crate::files::check_body(state, route, table_schema, &body).await {
+        return error_response(e);
+    }
+
     // Optimistic locking: `If-Match: <version>` (or body.version) must equal the
     // row's current `version` column, when the entity has one.
     if let Some(v) = crate::nocode::audit_trail::extract_if_match(req)

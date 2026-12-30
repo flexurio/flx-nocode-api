@@ -510,7 +510,7 @@ fn no_task() -> ApiError {
 }
 
 /// The record as `route` shows it to the caller, `None` when it is outside its rows.
-async fn visible(state: &AppState, claims: Option<&Claims>, route: &str, schema: &TableSchema, id: &str) -> Result<Option<Record>, String> {
+pub(crate) async fn visible(state: &AppState, claims: Option<&Claims>, route: &str, schema: &TableSchema, id: &str) -> Result<Option<Record>, String> {
     let Some(pk) = crate::nocode::repositories::data_read_repo::pk_read_filter(schema, id)? else { return Ok(None) };
     let mut q = Query::from(schema.table.clone()).select(["*"]).r#where(pk).limit(1);
     if let Some(scope) = read_scope(route, schema, claims) {

@@ -20,6 +20,7 @@ Ship full CRUD plus advanced data operations (GET / POST / PUT / DELETE / PATCH 
 4. [Installation](#4-installation)
 5. [Environment variables (`.env`)](#5-environment-variables-env)
 6. [Configuration layout (`LOC_CONFIG`)](#6-configuration-layout-loc_config)
+    - 6b. [Files of records (`file`)](#6b-files-of-records-file)
 7. [Entity schema reference](#7-entity-schema-reference)
 8. [Custom ID generation (`function`)](#8-custom-id-generation-function)
 9. [Master‑Detail (Header‑Detail) transactional orchestration](#9-master-detail-header-detail-transactional-orchestration)
@@ -195,6 +196,7 @@ services:
       - "2121:8080"        # access at http://localhost:2121
     volumes:
       - "./static:/app/static"
+      - "./files:/app/files"
       - "./config:/app/config"
       - "./.env:/app/.env"
 ```
@@ -230,6 +232,7 @@ cp .env.example .env
 |----------|---------|-------------|
 | `LOC_STATIC` | `static` | Directory served under `/static`. |
 | `LOC_IMAGE` | `DB` | `DB` stores uploads inside the database row as a data URI; any other value is the upload directory inside `LOC_STATIC`. |
+| `LOC_FILES` | `files` | Folder of the [files of records](#6b-files-of-records-file). Must not be inside `LOC_STATIC`. |
 | `LOC_LOGGING` | `logs` | Directory for log files. |
 | `LOC_AUDIT` | — | Path to the audit event log (keep outside `static/` to avoid exposing it). |
 | `LOC_SEED` | `seed` | Directory containing seed data files (`.json`, `.csv`, `.sql`). |
@@ -254,6 +257,17 @@ cp .env.example .env
 | `CONVERTER_JWT_INSECURE_SKIP_VERIFY` | `true` to accept external JWTs **without** signature verification (only if an upstream gateway already validates them). |
 
 > Converter‑token mode is **fail‑closed**: if it is active and none of the verification variables are set, all converter‑token requests are rejected. See [§16](#16-authentication--authorization).
+
+### Files of records
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `FILE_STORE` | `local` | `local` keeps files in `LOC_FILES`, `s3` in a bucket. |
+| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | — | Required with `s3`. `S3_SESSION_TOKEN` is optional. |
+| `S3_REGION` | `us-east-1` | Region of the bucket. |
+| `S3_ENDPOINT` | AWS | Address of another S3 server, e.g. `http://minio:9000`. |
+| `S3_PATH_STYLE` | `true` with `S3_ENDPOINT` | Bucket name in the path rather than in the host name. |
+| `S3_PREFIX` | — | Folder inside the bucket. |
 
 ### Limits, uploads & rate limiting
 
@@ -493,6 +507,31 @@ A complete purchasing example (supplier, product, purchase order with approval, 
 
 ---
 
+## 6b. Files of records (`file`)
+
+A column with `file` holds a contract, a photo or a certificate:
+
+```json
+{ "name": "scan", "type_data": "varchar(200)", "nullable": true, "file": { "accept": ["pdf", "jpg"], "max_mb": 5 } }
+```
+
+The column stores the key of the file. The content goes to a folder or to an S3 bucket ([§5](#files-of-records)), and can only be read through the record.
+
+| Request | Purpose |
+|---|---|
+| `POST /files/{route}/{column}` | Upload a file (multipart). Answers `{ "key", "name", "type", "size" }`; write `key` into the column with the next `POST` or `PUT`. Works for lines too. |
+| `POST` / `PUT /{route}` as multipart form | Send the file with the other fields, in the part named like the column. |
+| `GET /{route}/{id}/files/{column}` | Download. `?inline=true` lets the browser show images and PDFs; `?info=true` answers name, type, size and SHA-256. |
+
+* **Rights**: whoever may `GET` the record, including `row_scope` and `allowed_fields`, may download its files. Uploading needs the right to write the column, or to write a document that has the entity as lines. `rules.json` needs no entry of its own.
+* `accept` lists extensions. The content must match the extension, and programs are always refused. Without `accept`: `UPLOAD_EXT_ALLOW`, or else pdf, png, jpg, gif, webp, txt, csv, json, xlsx, docx, pptx and zip. `max_mb` cannot exceed `UPLOAD_LIMIT_MB`.
+* A column accepts only the key of a file that was uploaded for it, or what it holds already. `null` removes the file from the record.
+* A file that no record has used is deleted a day after its upload. Files that were used are kept, also when the record is changed or deleted: the audit trail still names them.
+* With several replicas, use `s3` or a shared folder. Back the files up together with the database.
+* The column needs `varchar(190)` or longer. Columns without `file` keep taking uploads as described at `LOC_IMAGE`; everyone with a token can read those under `/static`.
+
+---
+
 ## 7. Entity schema reference
 
 Each `entity/<route>.json` deserializes into a `TableSchema` (see [src/model.rs](src/model.rs)). Sections:
@@ -550,6 +589,7 @@ Each HTTP method answers `405` unless its section sets `"enable_method": true`.
 | `encrypt` | If `true`, the value is stored encrypted with `ENCRYPT_KEY` — see [§19](#19-column-encryption). |
 | `decrypt_roles` | Roles that receive the plaintext of an `encrypt` column on `GET`; `["*"]` means every authenticated caller. Others get the ciphertext. |
 | `default` | Default value used by `generate/table`. |
+| `file` | The column holds a file ([§6b](#6b-files-of-records-file)). |
 | `compute` | Expression that always gives this column its value ([below](#computed-columns-and-checks)). |
 | `required_when` | Expression; while it holds, the column must have a value ([below](#computed-columns-and-checks)). |
 
@@ -2853,6 +2893,7 @@ Core / system endpoints:
 | `POST /mcp` | MCP Streamable HTTP endpoint (see [§18](#18-mcp-server-model-context-protocol)). |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | MCP Protected Resource Metadata (RFC 9728), public. |
 | `GET` / `POST /admin/api-keys`, `DELETE /admin/api-keys/{id}` | API keys for programs (admin). See [§16](#api-keys). |
+| `POST /files/<route>/<column>`, `GET /<route>/{id}/files/<column>` | Upload and download files of records. See [§6b](#6b-files-of-records-file). |
 | `GET /static/...` | Static files from `LOC_STATIC` (directory listing in debug mode). |
 
 ---

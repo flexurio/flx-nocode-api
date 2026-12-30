@@ -800,6 +800,9 @@ pub struct Column {
     /// Name shown to people (`GET /meta`); derived from `name` when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// The column holds a file: its key, with the content in the file store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<crate::files::FileRule>,
     /// Free-form hints for the client (`widget`, `help`, `group`, ...), passed on by `GET /meta`.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub ui: serde_json::Value,

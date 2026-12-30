@@ -357,6 +357,19 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("ERROR: could not create flx_api_keys ({}); API keys will not work", msg);
     }
 
+    // ── Files of records ─────────────────────────────────────────────────────
+    if let Err(e) = flx_nocode_api::files::check_settings() {
+        eprintln!("ERROR: {}", e);
+        std::process::exit(1);
+    }
+    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::files::table_schema());
+    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table(flx_nocode_api::files::TABLE.into(), &app_state, sql_t, sql_i).await;
+    if ok {
+        flx_nocode_api::files::start_sweep(app_state.clone());
+    } else {
+        eprintln!("ERROR: could not create flx_files ({}); columns with 'file' will not work", msg);
+    }
+
     // ── CUSTOM_JWT_QUERY sanity check (after table generation) ───────────────
     if require_auth {
         flx_nocode_api::auth::check_custom_jwt_query(&app_state).await;

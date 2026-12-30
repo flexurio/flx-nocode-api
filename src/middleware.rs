@@ -207,7 +207,8 @@ where
             crate::registry::is_public(route, method)
                 // `/<route>/{id}` follows `/<route>`.
                 || route.split_once('/').is_some_and(|(entity, id)| {
-                    !id.contains('/')
+                    // `/<route>/{id}/files/{column}` shows a part of the same record.
+                    (!id.contains('/') || method == "GET" && id.split('/').nth(1) == Some("files") && id.split('/').count() == 3)
                         && crate::registry::is_public(entity, method)
                         && crate::registry::schema(entity).is_some()
                 })

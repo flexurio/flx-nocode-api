@@ -372,6 +372,9 @@ async fn import_rows(
         let e = e.strip_prefix(BAD_REQUEST_PREFIX).unwrap_or(&e);
         crate::nocode::trigger_engine::wrap_error(&format!("Row {}", i + 1), e)
     };
+    for (i, body) in bodies.iter().enumerate() {
+        crate::files::check_body(state, route, table_schema, body).await.map_err(|e| at_row(i, e))?;
+    }
     let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
     let mut touched: Vec<String> = Vec::new();
     for (i, body) in bodies.iter().enumerate() {

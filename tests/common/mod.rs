@@ -100,6 +100,7 @@ pub struct Spec {
 
 pub struct TestServer {
     child: Child,
+    command: Command,
     pub base: String,
     pub dir: PathBuf,
     pub db: [(&'static str, String); 2],
@@ -194,7 +195,8 @@ impl TestServer {
         let db = fresh_db(&dir).await;
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let log = std::fs::File::create(dir.join("server.log")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_flx-nocode-api"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flx-nocode-api"));
+        command
             .current_dir(&dir)
             .envs(db.iter().map(|(k, v)| (*k, v.as_str())))
             .env("LOC_CONFIG", &cfg)
@@ -219,22 +221,33 @@ impl TestServer {
             .env("LOGGING", "false")
             .envs(spec.env)
             .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .expect("spawn flx-nocode-api");
+            .stderr(Stdio::from(log));
+        let child = command.spawn().expect("spawn flx-nocode-api");
         let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
-        let mut srv = TestServer { child, base: format!("http://127.0.0.1:{port}"), dir, db, http };
+        let mut srv = TestServer { child, command, base: format!("http://127.0.0.1:{port}"), dir, db, http };
+        srv.live().await.map(|()| srv)
+    }
+
+    /// Stop the process and start it again on the same database.
+    pub async fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = self.command.spawn().expect("spawn flx-nocode-api");
+        self.live().await.unwrap_or_else(|log| panic!("server did not start again:\n{}", log));
+    }
+
+    async fn live(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if let Ok(Some(status)) = srv.child.try_wait() {
-                return Err(format!("exited with {}\n{}", status, srv.log()));
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Err(format!("exited with {}\n{}", status, self.log()));
             }
-            if let Ok(r) = srv.http.get(srv.url("/livez")).send().await
+            if let Ok(r) = self.http.get(self.url("/livez")).send().await
                 && r.status().is_success()
             {
-                return Ok(srv);
+                return Ok(());
             }
-            assert!(Instant::now() < deadline, "server did not become live:\n{}", srv.log());
+            assert!(Instant::now() < deadline, "server did not become live:\n{}", self.log());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }

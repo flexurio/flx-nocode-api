@@ -156,6 +156,8 @@ pub async fn process_insert_request(
         enforce_initial_state(table_schema, map).map_err(err)?;
     }
 
+    crate::files::check_body(state, route, table_schema, &body).await.map_err(err)?;
+
     // A column that decides who sees the record is set for the caller.
     let scope = crate::nocode::row_scope::WriteScope::of(state, table_schema, claims_opt.as_ref(), &[(req.path(), "POST")]);
     scope.fill(&mut body);

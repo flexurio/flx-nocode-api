@@ -260,7 +260,7 @@ pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
 /// Keys a `columns[]` object may contain (mirrors `model::Column` + aliases).
 pub const KNOWN_COLUMN_KEYS: &[&str] = &[
     "name", "auto_increment", "nullable", "type_data", "function", "function_endpoint",
-    "function_endpoint_path", "encrypt", "decrypt_roles", "collate", "default", "default_value", "compute", "required_when", "label", "ui",
+    "function_endpoint_path", "encrypt", "decrypt_roles", "collate", "default", "default_value", "compute", "required_when", "label", "ui", "file",
     // flattened `model::FieldRules`
     "enum", "values", "enum_values", "pattern", "min", "max", "min_length", "max_length",
     "email", "url", "message",
@@ -1422,6 +1422,9 @@ pub fn lint_schemas(schemas: &HashMap<String, Arc<TableSchema>>, routes: &[Strin
                     continue;
                 }
                 lint_one(&ctx, &mut report, route, s);
+                for problem in crate::files::lint(s) {
+                    report.error(route, problem);
+                }
             }
         }
     }

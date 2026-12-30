@@ -319,6 +319,81 @@ async fn entity_restore(state: web::Data<AppState>, req: HttpRequest, path: Path
     }
 }
 
+/// `POST /files/{route}/{column}`: a file for a record that is saved afterwards.
+async fn file_upload(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>, mut form: Multipart) -> HttpResponse {
+    use actix_web::http::StatusCode;
+    use futures_util::StreamExt;
+    let (route, name) = path.into_inner();
+    let schema = match resolve(&state, &route) { Ok(s) => s, Err(r) => return *r };
+    let Some(column) = schema.columns.iter().find(|c| c.name == name && c.file.is_some()) else {
+        return json_err(StatusCode::NOT_FOUND, format!("'{}' has no file column '{}'", route, name));
+    };
+    let caller = caller_of(&req);
+    if state.require_auth && !caller.as_ref().is_some_and(|c| crate::files::may_upload(c, &route, &name)) {
+        return json_err(StatusCode::FORBIDDEN, format!("Forbidden: you may not write '{}' of '{}'", name, route));
+    }
+    let max = column.file.as_ref().map_or(0, |f| f.max_bytes());
+    while let Some(part) = form.next().await {
+        let mut part = match part {
+            Ok(p) => p,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("Failed to parse request payload: {}", e)),
+        };
+        let Some(filename) = part.content_disposition().and_then(|cd| cd.get_filename()).map(str::to_string) else { continue };
+        let content = match crate::helpers::read_part(&mut part, max).await {
+            Ok(c) => c,
+            Err(e) => return json_err(e.as_response_error().status_code(), e.to_string()),
+        };
+        return match crate::files::store(&state, &route, column, &filename, content, caller.as_ref().map(|c| c.id.as_str())).await {
+            Ok(file) => envelope("Success", 1, file),
+            Err(e) => e.respond(),
+        };
+    }
+    json_err(StatusCode::BAD_REQUEST, "Send the file as a part of a multipart form")
+}
+
+/// `GET /{route}/{id}/files/{column}[?inline=true|?info=true]`
+async fn file_download(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String, String)>, query: QueryMap) -> HttpResponse {
+    use actix_web::http::header::{self, Charset, ContentDisposition, DispositionParam, DispositionType, ExtendedValue};
+    let (route, id, column) = path.into_inner();
+    let schema = match resolve(&state, &route) { Ok(s) => s, Err(r) => return *r };
+    let caller = if state.is_anonymous(&route, "GET") { None } else { caller_of(&req) };
+    if caller.is_none() && !state.is_anonymous(&route, "GET") {
+        return json_err(actix_web::http::StatusCode::UNAUTHORIZED, "Invalid token");
+    }
+    let file = match crate::files::of_record(&state, caller.as_ref(), &route, &schema, &id, &column).await {
+        Ok(f) => f,
+        Err(e) => return e.respond(),
+    };
+    let asked = |name: &str| query.get(name).is_some_and(|v| v == "true" || v == "1");
+    if asked("info") {
+        return envelope("Success", 1, file.describe());
+    }
+    let etag = format!("\"{}\"", file.sha256);
+    if req.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains(&etag)) {
+        return HttpResponse::NotModified().insert_header((header::ETAG, etag)).finish();
+    }
+    let content = match file.content().await {
+        Ok(c) => c,
+        Err(e) => return e.respond(),
+    };
+    let plain: String = file.name.chars().map(|c| if c.is_ascii() && !matches!(c, '"' | '\\') { c } else { '_' }).collect();
+    let disposition = ContentDisposition {
+        disposition: if asked("inline") && file.is_displayable() { DispositionType::Inline } else { DispositionType::Attachment },
+        parameters: vec![
+            DispositionParam::Filename(plain),
+            DispositionParam::FilenameExt(ExtendedValue { charset: Charset::Ext("UTF-8".into()), language_tag: None, value: file.name.clone().into_bytes() }),
+        ],
+    };
+    HttpResponse::Ok()
+        .content_type(file.mime.clone())
+        .insert_header((header::ETAG, etag))
+        .insert_header((header::CACHE_CONTROL, "private, no-cache"))
+        .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .insert_header(disposition)
+        .no_chunking(file.size)
+        .streaming(content)
+}
+
 /// PUT and PATCH on `/{route}/{id}` share the update handler (PATCH = partial / status update).
 async fn entity_put(
     state: web::Data<AppState>,
@@ -1087,6 +1162,8 @@ pub fn configure_routes(
     cfg.service(web::resource("/generate/seed/{route}").route(web::post().to(entity_seed)));
     cfg.service(web::resource("/seed/{route}").route(web::post().to(entity_seed)));
     cfg.service(web::resource("/{route}/{id}/restore").route(web::post().to(entity_restore)));
+    cfg.service(web::resource("/{route}/{id}/files/{column}").route(web::get().to(file_download)));
+    cfg.service(web::resource("/files/{route}/{column}").route(web::post().to(file_upload)));
     cfg.service(web::resource("/{route}/{id}/transitions").route(web::get().to(record_transitions)));
     cfg.service(
         web::resource("/{route}/{id}/approvals")

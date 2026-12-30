@@ -24,4 +24,5 @@ services:
       net.core.somaxconn: 4096
     volumes:
       - "/home/DOCKER/FLEXURIO/flx-nocode-api/static:/app/static"
+      - "/home/DOCKER/FLEXURIO/flx-nocode-api/files:/app/files"
       - "/home/DOCKER/FLEXURIO/flx-nocode-api/config:/app/config"

@@ -12,7 +12,7 @@ use crate::{log::log_output, ISDEBUG};
 
 // Env vars are loaded once at process start (dotenv in main()) and never change
 // afterward, so resolve upload limits once instead of on every multipart request.
-static UPLOAD_MAX_FILE_SIZE: Lazy<usize> = Lazy::new(|| {
+pub(crate) static UPLOAD_MAX_FILE_SIZE: Lazy<usize> = Lazy::new(|| {
     let mb: usize = std::env::var("UPLOAD_LIMIT_MB").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
     mb * 1024 * 1024
 });
@@ -26,7 +26,7 @@ static UPLOAD_MAX_FILES: Lazy<usize> = Lazy::new(|| {
 static UPLOAD_MAX_FIELDS: Lazy<usize> = Lazy::new(|| {
     std::env::var("UPLOAD_MAX_FIELDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200)
 });
-static UPLOAD_EXT_ALLOW: Lazy<Option<HashSet<String>>> = Lazy::new(|| {
+pub(crate) static UPLOAD_EXT_ALLOW: Lazy<Option<HashSet<String>>> = Lazy::new(|| {
     std::env::var("UPLOAD_EXT_ALLOW").ok().map(|v| {
         v.split(',')
             .filter_map(|s| {
@@ -275,7 +275,7 @@ pub fn escape_like(value: &str) -> String {
 }
 
 /// Sortable, unguessable file name: UTC timestamp and 80 random bits.
-fn new_file_id() -> String {
+pub(crate) fn new_file_id() -> String {
     let random: [u8; 10] = rand::random();
     let hex: String = random.iter().map(|b| format!("{:02x}", b)).collect();
     format!("{}{}", chrono::Utc::now().format("%Y%m%d%H%M%S"), hex)
@@ -344,9 +344,30 @@ async fn save_upload(
     Ok(())
 }
 
-/// Multipart form as a JSON object. Files are stored as described by `LOC_IMAGE`;
-/// with `allow_files = false` a file part is an error.
-pub async fn multipart_to_json(mut multipart: Multipart, allow_files: bool) -> Result<Value, actix_web::Error> {
+/// The whole part, at most `max` bytes.
+pub(crate) async fn read_part(field: &mut actix_multipart::Field, max: usize) -> Result<actix_web::web::Bytes, actix_web::Error> {
+    let mut content = actix_web::web::BytesMut::new();
+    while let Some(chunk) = field.next().await.transpose()? {
+        if content.len() + chunk.len() > max {
+            return Err(actix_web::error::ErrorPayloadTooLarge("File too large"));
+        }
+        content.extend_from_slice(&chunk);
+    }
+    Ok(content.freeze())
+}
+
+/// The entity a form is for: its `file` columns take their parts.
+#[derive(Clone, Copy)]
+pub struct FormOf<'a> {
+    pub state: &'a crate::AppState,
+    pub route: &'a str,
+    pub schema: &'a crate::model::TableSchema,
+    pub actor: Option<&'a str>,
+}
+
+/// Multipart form as a JSON object. Files for a column with `file` go to the file store, others are
+/// stored as described by `LOC_IMAGE`; without an entity a file part is an error.
+pub async fn multipart_to_json(mut multipart: Multipart, target: Option<FormOf<'_>>) -> Result<Value, actix_web::Error> {
     let mut json_data = json!({});
     // Limits (configurable via env; cached at process start — see statics above)
     let max_file_size: usize = *UPLOAD_MAX_FILE_SIZE;
@@ -379,12 +400,23 @@ pub async fn multipart_to_json(mut multipart: Multipart, allow_files: bool) -> R
             .as_ref()
             .and_then(|cd| cd.get_filename())
         {
-            if !allow_files {
+            let Some(form) = target else {
                 return Err(actix_web::error::ErrorBadRequest("Files are not accepted here"));
-            }
+            };
             file_count += 1;
             if file_count > max_files {
                 return Err(actix_web::error::ErrorPayloadTooLarge("Too many files"));
+            }
+
+            if let Some(column) = form.schema.columns.iter().find(|c| c.name == field_name && c.file.is_some()) {
+                let filename = filename.to_string();
+                let content = read_part(&mut field, column.file.as_ref().map_or(0, |f| f.max_bytes())).await?;
+                // Browsers send an empty part for a file input that was left alone.
+                if !(content.is_empty() && filename.is_empty()) {
+                    let stored = crate::files::store(form.state, form.route, column, &filename, content, form.actor).await;
+                    json_data[field_name] = stored.map_err(|e| actix_web::error::ErrorBadRequest(e.message))?["key"].take();
+                }
+                continue;
             }
 
             // MIME validation (declared by client); verify later with sniffing
@@ -507,6 +539,7 @@ pub async fn multipart_to_json(mut multipart: Multipart, allow_files: bool) -> R
 pub async fn extract_request_payload(
     req: &actix_web::HttpRequest,
     mut payload: actix_web::web::Payload,
+    target: FormOf<'_>,
 ) -> Result<Value, actix_web::Error> {
     let content_type = req
         .headers()
@@ -517,7 +550,7 @@ pub async fn extract_request_payload(
 
     if content_type.starts_with("multipart/form-data") {
         let multipart = Multipart::new(req.headers(), payload);
-        multipart_to_json(multipart, true).await
+        multipart_to_json(multipart, Some(target)).await
     } else {
         let mut buffer = Vec::new();
         let max_size: usize = *UPLOAD_MAX_FIELD_SIZE;

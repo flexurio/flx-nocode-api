@@ -14,6 +14,7 @@ pub mod crypt;
 pub mod database;
 pub mod embedded;
 pub mod error;
+pub mod files;
 pub mod helpers;
 pub mod log;
 #[cfg(feature = "mcp")]

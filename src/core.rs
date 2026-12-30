@@ -695,7 +695,7 @@ pub async fn register(state: Data<AppState>, multipart: Multipart) -> impl Respo
     if !enabled {
         return refuse(actix_web::http::StatusCode::FORBIDDEN, "Registration is disabled");
     }
-    let body = match multipart_to_json(multipart, false).await {
+    let body = match multipart_to_json(multipart, None).await {
         Ok(v) => v,
         Err(e) => return refuse(actix_web::http::StatusCode::BAD_REQUEST, &format!("Invalid multipart: {}", e)),
     };

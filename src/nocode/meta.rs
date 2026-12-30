@@ -137,7 +137,11 @@ fn describe_column(schema: &TableSchema, c: &Column, rights: &Rights) -> Option<
         let route = crate::registry::route_of_table(&f.reference_table).map(|(route, _)| route);
         put("reference", json!({ "route": route, "column": f.reference_column }));
     }
+    if let Some(rule) = &c.file {
+        put("file", json!({ "accept": rule.extensions(), "max_bytes": rule.max_bytes() }));
+    }
     let widget = match kind {
+        _ if c.file.is_some() => "file",
         _ if c.rules.enum_values.is_some() => "select",
         _ if reference.is_some() => "lookup",
         _ if c.rules.email == Some(true) => "email",
@@ -353,6 +357,29 @@ pub fn openapi(state: &AppState, claims: Option<&Claims>) -> Value {
         }
         if may("delete") {
             one.insert("delete".into(), operation("delete", answer(json!({ "type": "null" }))));
+        }
+        for column in columns.iter().filter(|c| c["file"].is_object()) {
+            let name = column["name"].as_str().unwrap_or_default();
+            let verb = |what: &str| format!("{}_{}_{}", what, route, name);
+            if column["create"] == true || column["update"] == true {
+                let form = json!({ "type": "object", "required": ["file"], "properties": { "file": { "type": "string", "format": "binary" } } });
+                let mut op = operation("upload", answer(json!({ "type": "object", "properties": {
+                    "key": { "type": "string" }, "name": { "type": "string" }, "type": { "type": "string" }, "size": { "type": "integer" }
+                } })));
+                op["operationId"] = verb("upload").into();
+                op["requestBody"] = json!({ "required": true, "content": { "multipart/form-data": { "schema": form } } });
+                paths.insert(format!("/files/{}/{}", route, name), json!({ "post": op }));
+            }
+            if column["read"] == true && may("list") {
+                let mut op = operation("download", json!({
+                    "200": { "description": "The file", "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } } },
+                    "default": { "$ref": "#/components/responses/Error" }
+                }));
+                op["operationId"] = verb("download").into();
+                op["parameters"] = json!([query("inline", json!({ "type": "boolean" }), false), query("info", json!({ "type": "boolean" }), false)]);
+                let id = json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }]);
+                paths.insert(format!("/{}/{{id}}/files/{}", route, name), json!({ "get": op, "parameters": id }));
+            }
         }
         if !all.is_empty() {
             paths.insert(format!("/{}", route), Value::Object(all));

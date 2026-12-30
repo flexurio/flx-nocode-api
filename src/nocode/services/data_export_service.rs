@@ -111,7 +111,7 @@ pub async fn process_export_request(
 
     // 2. From multipart body if provided
     if let Some(mp) = multipart {
-        if let Ok(body_val) = multipart_to_json(mp, false).await {
+        if let Ok(body_val) = multipart_to_json(mp, None).await {
             if let Some(obj) = body_val.as_object() {
                 for (k, v) in obj {
                     merged_map.insert(k.clone(), v.clone());
