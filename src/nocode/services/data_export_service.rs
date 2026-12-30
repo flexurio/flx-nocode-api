@@ -195,7 +195,11 @@ pub async fn process_export_request(
     if let Some(message) = super::refuse_ignored_filters(table_schema, route, &ignored) {
         return HttpResponse::BadRequest().json(super::web_err(message));
     }
-    let mut q = match data_read_repo::build_read_query(table_schema, &params_map, state.db_type.as_str()) {
+    if let Err(e) = super::refuse_hidden_columns(table_schema, &params_map, field_filter.as_deref()) {
+        return crate::error::ApiError::respond_message(&e);
+    }
+    let visible = data_read_repo::searchable_for(table_schema, field_filter.as_deref());
+    let mut q = match data_read_repo::build_read_query(visible.as_ref().unwrap_or(table_schema), &params_map, state.db_type.as_str()) {
         Ok(plan) => plan.query,
         Err(e) => return HttpResponse::BadRequest().json(super::web_err(e)),
     };

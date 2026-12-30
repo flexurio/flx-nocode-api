@@ -611,6 +611,14 @@ fn ser_locked_when<S: serde::Serializer>(rules: &[LockedWhen], s: S) -> Result<S
 pub struct TableSchema {
     #[serde(default)]
     pub table: String,
+    /// Name shown to people (`GET /meta`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Free-form hints for the client (menu group, icon, ...), passed on by `GET /meta`.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub ui: serde_json::Value,
     #[serde(default)]
     pub primary_key: PrimaryKey,
     #[serde(default)]
@@ -694,6 +702,9 @@ pub struct TableSchema {
 impl Default for TableSchema {
     fn default() -> Self {
         TableSchema {
+            label: String::new(),
+            description: String::new(),
+            ui: serde_json::Value::Null,
             table: "".to_string(),
             primary_key: PrimaryKey { columns: vec![] },
             columns: vec![],
@@ -783,6 +794,12 @@ pub struct PrimaryKey {
 pub struct Column {
     #[serde(default)]
     pub name: String,
+    /// Name shown to people (`GET /meta`); derived from `name` when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Free-form hints for the client (`widget`, `help`, `group`, ...), passed on by `GET /meta`.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub ui: serde_json::Value,
     #[serde(default)]
     pub auto_increment: bool,
     #[serde(default)]

@@ -70,6 +70,18 @@ pub fn refuse_ignored_filters(
     None
 }
 
+/// 403 for a request that filters or sorts by columns missing from the caller's `allowed_fields`.
+pub fn refuse_hidden_columns(
+    table_schema: &crate::model::TableSchema,
+    params: &serde_json::Map<String, Value>,
+    allowed: Option<&[String]>,
+) -> Result<(), String> {
+    match crate::nocode::repositories::data_read_repo::hidden_columns_used(table_schema, params, allowed) {
+        hidden if hidden.is_empty() => Ok(()),
+        hidden => Err(format!("Forbidden: field '{}' is not allowed for this role", hidden.join("', '"))),
+    }
+}
+
 /// Encrypted columns whose plaintext `claims` may read (`decrypt_roles`). Never the
 /// user password, which older installations stored reversibly.
 pub fn decryptable_columns<'a>(

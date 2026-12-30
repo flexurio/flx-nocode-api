@@ -112,12 +112,11 @@ fn expand(template: &str, html: bool, resolve: &dyn Fn(&str) -> String, write: &
     out
 }
 
-fn template_file(name: &str) -> Result<String, String> {
+pub fn template_file(dir: &str, name: &str) -> Result<String, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
         return Err(format!("template '{}' may only contain letters, digits, _ and -", name));
     }
-    let dir = std::env::var("LOC_CONFIG").unwrap_or_else(|_| "config".into());
-    let path = std::path::Path::new(&dir).join("email").join(format!("{}.html", name));
+    let path = std::path::Path::new(dir).join("email").join(format!("{}.html", name));
     std::fs::read_to_string(&path).map_err(|e| format!("template '{}': email/{}.html: {}", name, name, e))
 }
 
@@ -143,7 +142,7 @@ impl EmailDef {
         let subject = plain(&self.subject).split_whitespace().collect::<Vec<_>>().join(" ");
         let html = match self.template.trim() {
             "" => self.html.clone(),
-            name => template_file(name)?,
+            name => template_file(&crate::config::CONFIG_LOCATION, name)?,
         };
         let body = if html.is_empty() { plain(&self.text) } else { expand(&html, true, resolve, &escape_html) };
         let mut job = EmailJob::new(to, people(&self.cc), subject, body);
@@ -161,11 +160,6 @@ impl EmailDef {
         }
         if [&self.text, &self.html, &self.template].iter().filter(|s| !s.trim().is_empty()).count() != 1 {
             out.push("requires one of 'text', 'html' and 'template'".to_string());
-        }
-        if !self.template.trim().is_empty()
-            && let Err(e) = template_file(self.template.trim())
-        {
-            out.push(e);
         }
         out
     }
@@ -213,7 +207,7 @@ mod tests {
         assert_eq!(job.content_email, "<style>p{color:red} .a { margin: 0 }</style><p>&lt;b&gt;Budi &amp; Co&lt;/b&gt; x;y</p>");
         let nobody = EmailDef { to: OneOrMany::One("{parent.none}".into()), ..def };
         assert!(nobody.render(&resolve).unwrap().is_none());
-        assert!(!EmailDef { template: "../secret".into(), ..Default::default() }.lint().is_empty());
+        assert!(template_file("/", "../etc/passwd").unwrap_err().contains("may only contain"));
     }
 
     #[test]

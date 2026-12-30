@@ -519,6 +519,38 @@ pub fn table_ddl(data: &TableSchema, db_type: &str) -> DdlCreateTable {
 }
 
 /// `CREATE TABLE` and the `CREATE INDEX` statements of an entity.
+/// `routes` in an order that creates a referenced table before the tables that refer to it.
+pub fn creation_order<'a>(
+    routes: impl IntoIterator<Item = &'a String>,
+    schemas: &std::collections::HashMap<String, std::sync::Arc<TableSchema>>,
+) -> Vec<&'a String> {
+    fn visit<'a>(
+        route: &'a String,
+        routes: &[&'a String],
+        schemas: &std::collections::HashMap<String, std::sync::Arc<TableSchema>>,
+        seen: &mut std::collections::HashSet<&'a String>,
+        out: &mut Vec<&'a String>,
+    ) {
+        // A table in a circle of references comes after those reached first.
+        if !seen.insert(route) {
+            return;
+        }
+        for fk in schemas.get(route).map(|s| s.foreign_keys.as_slice()).unwrap_or_default() {
+            let target = routes.iter().find(|r| schemas.get(**r).is_some_and(|s| s.table.eq_ignore_ascii_case(&fk.reference_table)));
+            if let Some(target) = target {
+                visit(target, routes, schemas, seen, out);
+            }
+        }
+        out.push(route);
+    }
+    let routes: Vec<&'a String> = routes.into_iter().collect();
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::with_capacity(routes.len()));
+    for route in &routes {
+        visit(route, &routes, schemas, &mut seen, &mut out);
+    }
+    out
+}
+
 pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>) {
     let db_type = ds.dialect();
     let ddl = Ddl::CreateTable(table_ddl(data, db_type));
@@ -593,6 +625,18 @@ mod tests {
     }
 
     #[test]
+    fn referenced_tables_come_first() {
+        let entity = |table: &str, refs: &[&str]| {
+            let fks: Vec<_> = refs.iter().map(|r| serde_json::json!({ "column": "x", "reference_table": r, "reference_column": "id" })).collect();
+            let schema: TableSchema = serde_json::from_value(serde_json::json!({ "table": table, "foreign_keys": fks })).unwrap();
+            (format!("r_{table}"), std::sync::Arc::new(schema))
+        };
+        let schemas = std::collections::HashMap::from([entity("a", &["b", "a", "elsewhere"]), entity("b", &["c"]), entity("c", &["a"]), entity("d", &[])]);
+        let routes: Vec<String> = ["r_d", "r_a", "r_b", "r_c"].map(String::from).to_vec();
+        assert_eq!(creation_order(&routes, &schemas), ["r_d", "r_c", "r_b", "r_a"]);
+    }
+
+    #[test]
     fn test_generate_table_with_default() {
         let repo = Arc::new(MockDbRepo);
         // Use "mysql" dialect for testing as it was the context of the issue
@@ -616,7 +660,7 @@ mod tests {
             function_endpoint_path: "".to_string(),
             encrypt: false,
             collate: "".to_string(),
-            rules: Default::default(),
+            ..Default::default()
         });
         schema.primary_key = PrimaryKey { columns: vec![] }; // No PK for simple test
 

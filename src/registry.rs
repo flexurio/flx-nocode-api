@@ -146,6 +146,35 @@ pub struct ReloadReport {
     pub elapsed_ms: u128,
 }
 
+/// Lint a loaded configuration as `CONFIG_LINT` asks. Returns the warnings.
+pub fn check(loaded: &LoadedConfig, dir: &str) -> Result<Vec<String>, String> {
+    let mode = crate::startup::LintMode::from_env();
+    let mut lint_warnings = Vec::new();
+    if mode != crate::startup::LintMode::Off {
+        let mut report = crate::nocode::validate::lint_schemas(&loaded.schemas, &loaded.config.routes);
+        let mut raw_routes: Vec<&String> = loaded.raw.keys().collect();
+        raw_routes.sort();
+        for route in raw_routes {
+            report.merge(crate::nocode::validate::lint_raw_entity(route, &loaded.raw[route]));
+        }
+        report.merge(crate::nocode::validate::lint_rules(&loaded.rules, &loaded.schemas));
+        report.merge(crate::nocode::validate::lint_schedules(&loaded.schedules, &loaded.schemas));
+        report.merge(crate::nocode::validate::lint_email_templates(dir, &loaded.schemas, &loaded.schedules));
+        if !report.errors.is_empty() && mode == crate::startup::LintMode::Strict {
+            return Err(format!("configuration lint failed ({} error(s)): {}", report.errors.len(), report.errors.join(" | ")));
+        }
+        lint_warnings = report.warnings;
+    }
+    // Same rule as at boot.
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (route, s) in loaded.schemas.iter() {
+        if !s.table.is_empty() && !seen.insert(s.table.as_str()) {
+            return Err(format!("table '{}' (route '{}') is declared more than once", s.table, route));
+        }
+    }
+    Ok(lint_warnings)
+}
+
 /// Re-read the configuration directory and, if it is valid, swap it in.
 ///
 /// Steps: load (no panics) → configuration lint (strict unless
@@ -159,35 +188,7 @@ pub async fn reload(state: &AppState) -> Result<ReloadReport, String> {
     let dir = CONFIG_LOCATION.as_str();
     let loaded = load_config_from(dir, state.db_type.as_str())?;
 
-    // ── Lint ─────────────────────────────────────────────────────────────
-    let mode = crate::startup::LintMode::from_env();
-    let mut lint_warnings = Vec::new();
-    if mode != crate::startup::LintMode::Off {
-        let mut report = crate::nocode::validate::lint_schemas(&loaded.schemas, &loaded.config.routes);
-        let mut raw_routes: Vec<&String> = loaded.raw.keys().collect();
-        raw_routes.sort();
-        for route in raw_routes {
-            report.merge(crate::nocode::validate::lint_raw_entity(route, &loaded.raw[route]));
-        }
-        report.merge(crate::nocode::validate::lint_rules(&loaded.rules, &loaded.schemas));
-        report.merge(crate::nocode::validate::lint_schedules(&loaded.schedules, &loaded.schemas));
-        lint_warnings = report.warnings.clone();
-        if !report.errors.is_empty() && mode == crate::startup::LintMode::Strict {
-            return Err(format!(
-                "configuration lint failed ({} error(s)): {}",
-                report.errors.len(),
-                report.errors.join(" | ")
-            ));
-        }
-    }
-
-    // ── Duplicate table guard (same rule as boot) ────────────────────────
-    let mut seen: HashSet<&str> = HashSet::new();
-    for (route, s) in loaded.schemas.iter() {
-        if !s.table.is_empty() && !seen.insert(s.table.as_str()) {
-            return Err(format!("table '{}' (route '{}') is declared more than once", s.table, route));
-        }
-    }
+    let lint_warnings = check(&loaded, dir)?;
 
     // ── Diff against the running registry ───────────────────────────────
     let old = snapshot();
@@ -206,7 +207,7 @@ pub async fn reload(state: &AppState) -> Result<ReloadReport, String> {
     // ── DDL for new / changed entities (idempotent CREATE IF NOT EXISTS) ──
     let mut tables_generated = Vec::new();
     let ds = crate::storage::sql_store::SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-    for route in added.iter().chain(changed.iter()) {
+    for route in crate::nocode::generate::creation_order(added.iter().chain(changed.iter()), &loaded.schemas) {
         let Some(schema) = loaded.schemas.get(route) else { continue };
         let should_generate = if schema.table == "flx_users" || schema.table == "flx_roles" {
             state.require_auth

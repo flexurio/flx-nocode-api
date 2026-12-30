@@ -498,6 +498,73 @@ pub fn undeclared_filter_keys(table_schema: &TableSchema, params_map: &serde_jso
         .collect()
 }
 
+/// Columns of this entity that a request filters or sorts by although the caller may not read
+/// them: the rows that match would tell their values.
+pub fn hidden_columns_used(table_schema: &TableSchema, params_map: &serde_json::Map<String, Value>, allowed: Option<&[String]>) -> Vec<String> {
+    fn leaves(node: &Value, out: &mut Vec<String>) {
+        match node {
+            Value::Array(items) => items.iter().for_each(|n| leaves(n, out)),
+            Value::Object(map) => {
+                for (key, value) in map {
+                    match key.to_ascii_lowercase().as_str() {
+                        "and" | "or" | "not" => leaves(value, out),
+                        _ => out.push(key.clone()),
+                    }
+                }
+            }
+            Value::String(text) => {
+                if let Ok(parsed @ (Value::Array(_) | Value::Object(_))) = serde_json::from_str::<Value>(text) {
+                    leaves(&parsed, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(allowed) = allowed else { return Vec::new() };
+    let mut keys: Vec<String> = params_map.keys().filter(|k| !is_reserved(k)).flat_map(|k| k.split('|').map(str::to_string)).collect();
+    if let Some(filter) = params_map.get("filter") {
+        leaves(filter, &mut keys);
+    }
+    let mut names: Vec<String> = keys
+        .iter()
+        .filter_map(|k| parse_param_key(k, &table_schema.table, "", false).ok())
+        .map(|(col, _, _)| col.key.split("->").next().unwrap_or_default().to_string())
+        .collect();
+    if let Some(sort) = params_map.get("sort") {
+        names.extend(param_str(sort).split(',').filter_map(parse_sort_token).map(|(name, _)| name.to_string()));
+    }
+    let own = |name: &str| name.rsplit_once('.').is_none_or(|(table, _)| table.eq_ignore_ascii_case(&table_schema.table));
+    names.retain(|n| own(n));
+    let mut hidden: Vec<String> = names.iter().map(|n| bare(n).to_string()).filter(|n| hides(table_schema, allowed, n)).collect();
+    hidden.sort();
+    hidden.dedup();
+    hidden
+}
+
+fn hides(table_schema: &TableSchema, allowed: &[String], column: &str) -> bool {
+    table_schema.columns.iter().any(|c| c.name == column)
+        && !table_schema.primary_key.columns.iter().any(|c| bare(c) == column)
+        && !allowed.iter().any(|a| bare(a) == column)
+}
+
+/// `?search=` looks only into columns the caller may read. `None` = the entity as it is.
+pub fn searchable_for(table_schema: &TableSchema, allowed: Option<&[String]>) -> Option<TableSchema> {
+    let allowed = allowed?;
+    let used: Vec<&String> = if table_schema.search_columns.is_empty() {
+        table_schema.primary_key.columns.iter().chain(table_schema.indexes.iter().flat_map(|i| &i.columns)).collect()
+    } else {
+        table_schema.search_columns.iter().collect()
+    };
+    if !used.iter().any(|c| hides(table_schema, allowed, bare(c))) {
+        return None;
+    }
+    let mut visible: Vec<String> = used.into_iter().filter(|c| !hides(table_schema, allowed, bare(c))).cloned().collect();
+    if visible.is_empty() {
+        visible = table_schema.primary_key.columns.clone();
+    }
+    Some(TableSchema { search_columns: visible, ..table_schema.clone() })
+}
+
 /// Parse a `?filter=` JSON value into an AST filter, enforcing the allow-list,
 /// depth and leaf limits. Returns `(filter, touches_deleted_at)`.
 pub fn parse_filter_json(table_schema: &TableSchema, dialect: &str, raw: &Value) -> Result<(Option<QF>, bool), String> {
@@ -1281,6 +1348,28 @@ mod tests {
         for k in ["qty.gt", "code.like", "ghost.eq", "code.equals", "code", "meta->a.gt", "meta->*.eq", "metadata->a.eq"] {
             assert_eq!(keys(&[k]), vec![k.to_string()]);
         }
+    }
+
+    #[test]
+    fn unreadable_columns_cannot_be_used() {
+        let t: TableSchema = serde_json::from_value(json!({
+            "table": "orders", "primary_key": { "columns": ["id"] },
+            "columns": [{ "name": "id" }, { "name": "code", "type_data": "varchar(9)" }, { "name": "cost", "type_data": "varchar(9)" }],
+            "search_columns": ["code", "cost"]
+        }))
+        .unwrap();
+        let allowed = vec!["code".to_string()];
+        let used = |p: Value| hidden_columns_used(&t, p.as_object().unwrap(), Some(&allowed));
+        assert!(used(json!({ "id.eq": 1, "code.eq": "a", "sort": "-code", "other.cost.eq": 1, "limit": 5 })).is_empty());
+        for p in [
+            json!({ "cost.gt": 1 }), json!({ "orders.cost.gt": 1 }), json!({ "code.eq|cost.eq": 1 }), json!({ "sort": "code,-cost" }),
+            json!({ "cost->a.eq": 1 }), json!({ "filter": { "or": [{ "code.eq": 1 }, { "and": [{ "cost.eq": 1 }] }] } }), json!({ "filter": "{\"cost.eq\":1}" }),
+        ] {
+            assert_eq!(used(p.clone()), ["cost"], "{p}");
+        }
+        assert!(hidden_columns_used(&t, json!({ "cost.gt": 1 }).as_object().unwrap(), None).is_empty());
+        assert_eq!(searchable_for(&t, Some(&allowed)).unwrap().search_columns, ["code"]);
+        assert!(searchable_for(&t, None).is_none());
     }
 
     // --- filter JSON ---

@@ -50,7 +50,7 @@ pub struct LoadedConfig {
     /// Stable fingerprint of each entity file, used by the reloader to detect
     /// which entities actually changed.
     pub fingerprints: HashMap<String, u64>,
-    /// `rules.json` as loaded (empty object when missing/invalid).
+    /// `rules.json` as loaded (empty object when missing).
     pub rules: serde_json::Value,
     /// Merged declarative cron schedules from `routes.json`, optional
     /// `schedules.json`, and every `entity/<route>.json`.
@@ -184,7 +184,7 @@ pub fn load_config_from(dir: &str, db_type: &str) -> Result<LoadedConfig, String
 
     let rules_path = format!("{}/rules.json", dir);
     let rules = match fs::read_to_string(&rules_path) {
-        Ok(c) => serde_json::from_str(&c).unwrap_or_else(|_| serde_json::json!({})),
+        Ok(c) => serde_json::from_str(&c).map_err(|e| format!("rules.json is not valid JSON: {}", e))?,
         Err(_) => serde_json::json!({}),
     };
 

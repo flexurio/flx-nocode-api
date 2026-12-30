@@ -62,6 +62,8 @@ pub fn run_config_lint() -> anyhow::Result<()> {
     report.merge(crate::nocode::validate::lint_rules(&crate::config::boot_config().rules, &crate::config::boot_config().schemas));
     report.merge(crate::nocode::validate::lint_schedules(&crate::config::boot_config().schedules, &crate::config::boot_config().schemas));
 
+    report.merge(crate::nocode::validate::lint_email_templates(&crate::config::CONFIG_LOCATION, &SCHEMAS.0, &crate::config::boot_config().schedules));
+
     for w in &report.warnings {
         let (route, msg) = split_route(w);
         log_output("WARN", "CONFIG-LINT", route, msg.to_string(), true);
@@ -127,7 +129,7 @@ fn split_route(line: &str) -> (&str, &str) {
 pub async fn run_table_generation(app_state: &web::Data<AppState>) -> anyhow::Result<()> {
     let ds = SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
 
-    for route in CONFIG.routes.iter() {
+    for route in crate::nocode::generate::creation_order(&CONFIG.routes, &SCHEMAS.0) {
         let schema_arc = match SCHEMAS.0.get(route) {
             Some(s) => s.clone(),
             None => {

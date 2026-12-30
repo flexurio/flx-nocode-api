@@ -643,6 +643,91 @@ fn with_cursor(mut res: HttpResponse, next: Option<i64>) -> HttpResponse {
     res
 }
 
+// ── Admin: configuration ──────────────────────────────────────────────────────
+
+fn answer_config(result: Result<Value, crate::error::ApiError>) -> HttpResponse {
+    match result {
+        Ok(data) => envelope("Success", 1, data),
+        Err(e) => e.respond(),
+    }
+}
+
+fn admin_only(state: &AppState, req: &HttpRequest) -> Result<String, Box<HttpResponse>> {
+    if !is_admin(state, req) {
+        return Err(json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required").into());
+    }
+    Ok(caller_of(req).map(|c| c.id).unwrap_or_default())
+}
+
+async fn config_overview(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    answer_config(crate::nocode::config_admin::overview(&state).await)
+}
+
+async fn config_document(state: web::Data<AppState>, req: HttpRequest, path: Path<String>) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    answer_config(crate::nocode::config_admin::document(&path))
+}
+
+async fn config_history(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    let number = |name: &str| query.get(name).and_then(|v| v.parse::<i64>().ok());
+    match crate::nocode::config_admin::history(&state, number("after"), number("limit").unwrap_or(50)).await {
+        Ok((rows, next)) => with_cursor(envelope("Success", rows.len(), Value::Array(rows)), next),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn config_change(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    answer_config(crate::nocode::config_admin::change(&state, path.into_inner()).await)
+}
+
+fn audit_config(req: &HttpRequest, actor: String, result: &Result<Value, crate::error::ApiError>) {
+    if let Ok(done) = result && let Some(change) = done["change"].as_i64() {
+        crate::audit::write_audit(&crate::audit::AuditEntry {
+            at: chrono::Local::now().to_rfc3339(),
+            actor_id: actor,
+            action: "CONFIG",
+            route: &done["documents"].to_string(),
+            id: Some(&change.to_string()),
+            ip: Some(crate::helpers::get_client_ip(req).as_str()),
+        });
+    }
+}
+
+async fn config_apply(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::nocode::config_admin::ChangeSet>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    let result = crate::nocode::config_admin::apply(&state, body.into_inner(), &actor).await;
+    audit_config(&req, actor, &result);
+    answer_config(result)
+}
+
+async fn config_rollback(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::nocode::config_admin::Rollback>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    let result = crate::nocode::config_admin::rollback(&state, body.into_inner(), &actor).await;
+    audit_config(&req, actor, &result);
+    answer_config(result)
+}
+
+// ── Metadata ──────────────────────────────────────────────────────────────────
+
+async fn meta_list(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    let routes = crate::nocode::meta::list(&state, caller_of(&req).as_ref());
+    envelope("Success", routes.len(), Value::Array(routes))
+}
+
+async fn meta_get(state: web::Data<AppState>, req: HttpRequest, path: Path<String>) -> HttpResponse {
+    match crate::nocode::meta::describe(&state, caller_of(&req).as_ref(), &path) {
+        Some(meta) => envelope("Success", 1, meta),
+        None => json_err(actix_web::http::StatusCode::NOT_FOUND, format!("'{}' is not an entity you can use", path)),
+    }
+}
+
+async fn openapi_get(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    HttpResponse::Ok().json(crate::nocode::meta::openapi(&state, caller_of(&req).as_ref()))
+}
+
 // ── Approvals ─────────────────────────────────────────────────────────────────
 
 fn envelope(message: &str, total: usize, data: Value) -> HttpResponse {
@@ -861,6 +946,11 @@ pub fn configure_routes(
     cfg.service(web::resource("/admin/reload").route(web::post().to(admin_reload)));
     cfg.service(web::resource("/admin/migrate").route(web::post().to(admin_migrate)));
     cfg.service(web::resource("/admin/registry").route(web::get().to(admin_registry)));
+    cfg.service(web::resource("/admin/config").route(web::get().to(config_overview)).route(web::post().to(config_apply)));
+    cfg.service(web::resource("/admin/config/history").route(web::get().to(config_history)));
+    cfg.service(web::resource("/admin/config/history/{id}").route(web::get().to(config_change)));
+    cfg.service(web::resource("/admin/config/rollback").route(web::post().to(config_rollback)));
+    cfg.service(web::resource("/admin/config/doc/{document:.+}").route(web::get().to(config_document)));
     cfg.service(web::resource("/admin/outbox").route(web::get().to(admin_outbox_list)));
     cfg.service(web::resource("/admin/outbox/replay").route(web::post().to(admin_outbox_replay)));
     cfg.service(web::resource("/admin/outbox/{id}").route(web::get().to(admin_outbox_get)));
@@ -910,6 +1000,18 @@ pub fn configure_routes(
         );
     }
     log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "events");
+
+    // ── Descriptions of the entities. An entity named `meta` keeps its own endpoint. ──
+    cfg.service(web::resource("/openapi.json").route(web::get().to(openapi_get)));
+    for name in ["meta", "describe"] {
+        cfg.service(
+            web::scope(&format!("/{}", name))
+                .guard(actix_web::guard::fn_guard(move |_| registry::schema(name).is_none()))
+                .service(web::resource("").route(web::get().to(meta_list)))
+                .service(web::resource("/{route}").route(web::get().to(meta_get))),
+        );
+    }
+    log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "meta | meta/{route} | openapi.json");
 
     // ── Dynamic nocode routes (resolved per request from the registry) ────────
     // Specific prefixes first, then the two catch-alls.

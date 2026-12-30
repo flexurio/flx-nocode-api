@@ -39,11 +39,22 @@ static ME: Lazy<String> = Lazy::new(crate::auth::new_jti);
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 static MAX_OPEN: Lazy<usize> = Lazy::new(|| std::env::var("SSE_MAX_CONNECTIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000));
 
+/// `action` that tells the other replicas to read the configuration again.
+const CONFIG: &str = "config";
+
+/// The configuration directory changed; replicas that share it reload.
+pub fn announce_config(state: &AppState) {
+    send(state, "*", CONFIG, None);
+}
+
 /// Announce a committed change to the streams of every replica.
 pub fn publish(state: &AppState, entity: &str, action: &str, id: Option<&str>) {
-    if *MAX_OPEN == 0 {
-        return;
+    if *MAX_OPEN > 0 {
+        send(state, entity, action, id);
     }
+}
+
+fn send(state: &AppState, entity: &str, action: &str, id: Option<&str>) {
     let change = Change { entity: entity.into(), action: action.into(), id: id.map(str::to_string) };
     if state.is_cachedb {
         let message = serde_json::to_string(&Envelope { from: ME.clone(), change: change.clone() }).unwrap_or_default();
@@ -60,13 +71,11 @@ pub fn publish(state: &AppState, entity: &str, action: &str, id: Option<&str>) {
 }
 
 /// Receive the changes made on other replicas.
-pub fn start_relay() {
-    if *MAX_OPEN == 0 {
-        return;
-    }
-    tokio::spawn(async {
+pub fn start_relay(state: web::Data<AppState>) {
+    tokio::spawn(async move {
         loop {
-            let listen = async {
+            let state = &state;
+            let listen = async move {
                 let client = crate::database::redis::get_manager().await?;
                 let mut pubsub = client.get_async_pubsub().await?;
                 pubsub.subscribe(CHANNEL).await?;
@@ -76,6 +85,11 @@ pub fn start_relay() {
                     if let Ok(envelope) = serde_json::from_str::<Envelope>(&text)
                         && envelope.from != *ME
                     {
+                        if envelope.change.action == CONFIG
+                            && let Err(e) = crate::registry::reload(state).await
+                        {
+                            crate::log::log_output("ERROR", "CONFIG-RELOAD", "relay", e, true);
+                        }
                         let _ = BUS.send(Arc::new(envelope.change));
                     }
                 }

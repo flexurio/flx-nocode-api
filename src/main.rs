@@ -341,6 +341,13 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("ERROR: could not create flx_audit_trail ({}); entity audit_trail writes will fail", msg);
     }
 
+    // ── Changes made through /admin/config ───────────────────────────────────
+    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::config_admin::table_schema());
+    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_config_history".into(), &app_state, sql_t, sql_i).await;
+    if !ok {
+        eprintln!("ERROR: could not create flx_config_history ({}); /admin/config cannot save", msg);
+    }
+
     // ── CUSTOM_JWT_QUERY sanity check (after table generation) ───────────────
     if require_auth {
         flx_nocode_api::auth::check_custom_jwt_query(&app_state).await;
@@ -362,7 +369,7 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Change events of the other replicas (GET /events) ────────────────────
     if app_state.is_cachedb {
-        flx_nocode_api::nocode::events::start_relay();
+        flx_nocode_api::nocode::events::start_relay(app_state.clone());
     }
 
     // ── JWT revocation list (cross-replica via Redis when available) ─────────

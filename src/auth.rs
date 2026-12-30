@@ -1200,13 +1200,17 @@ pub fn has_rule(route: &str, method: &str) -> bool {
 
 /// May `claims` read `GET /<route>`? `Ok(Some(fields))` when only some fields are allowed.
 pub fn check_read_access(claims: &Claims, route: &str) -> Result<Option<Vec<String>>, String> {
+    check_path_access(claims, &format!("/{}", route), "GET")
+}
+
+/// May `claims` call `method` on `path`? `Ok(Some(fields))` when only some fields are allowed.
+pub fn check_path_access(claims: &Claims, path: &str, method: &str) -> Result<Option<Vec<String>>, String> {
     if claims.cs == "converter_token" {
         return Ok(None);
     }
     let rules = load_rules();
-    let path = format!("/{}", route);
-    evaluate_access(&rules, claims, &path, "GET")?;
-    Ok(allowed_fields_in(&rules, claims, &path, "GET"))
+    evaluate_access(&rules, claims, path, method)?;
+    Ok(allowed_fields_in(&rules, claims, path, method))
 }
 
 /// Access and `allowed_fields` check for an update of `route` made by a trigger

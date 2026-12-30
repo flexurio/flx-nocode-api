@@ -28,3 +28,5 @@ pub mod migrate;
 pub mod report;
 pub mod message;
 pub mod events;
+pub mod meta;
+pub mod config_admin;

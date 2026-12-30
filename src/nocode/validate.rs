@@ -254,13 +254,13 @@ pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "s
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "table", "primary_key", "foreign_keys", "columns", "indexes", "details",
     "action_triggers", "triggers", "redis", "get", "post", "put", "del", "patch", "trace",
-    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters", "row_scope", "validations", "report",
+    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters", "row_scope", "validations", "report", "label", "description", "ui",
 ];
 
 /// Keys a `columns[]` object may contain (mirrors `model::Column` + aliases).
 pub const KNOWN_COLUMN_KEYS: &[&str] = &[
     "name", "auto_increment", "nullable", "type_data", "function", "function_endpoint",
-    "function_endpoint_path", "encrypt", "decrypt_roles", "collate", "default", "default_value", "compute", "required_when",
+    "function_endpoint_path", "encrypt", "decrypt_roles", "collate", "default", "default_value", "compute", "required_when", "label", "ui",
     // flattened `model::FieldRules`
     "enum", "values", "enum_values", "pattern", "min", "max", "min_length", "max_length",
     "email", "url", "message",
@@ -840,6 +840,33 @@ pub fn lint_rules(raw: &Value, schemas: &HashMap<String, Arc<TableSchema>>) -> L
         if open.len() < methods.len() && !open.is_empty() {
             report.warn(&route, format!("rules.json limits rows on some endpoints but not on: {}", open.join(", ")));
         }
+    }
+    report
+}
+
+/// Every `template` of an `email` action has its file in `dir`.
+pub fn lint_email_templates(dir: &str, schemas: &HashMap<String, Arc<TableSchema>>, schedules: &[crate::model::ScheduleDef]) -> LintReport {
+    fn walk<'a>(actions: &'a [crate::model::TriggerAction], out: &mut Vec<&'a crate::nocode::message::EmailDef>) {
+        for action in actions {
+            out.push(&action.email);
+            walk(action.actions.as_deref().unwrap_or(&[]), out);
+        }
+    }
+    let mut report = LintReport::default();
+    let mut check = |label: &str, emails: Vec<&crate::nocode::message::EmailDef>| {
+        for name in emails.iter().map(|e| e.template.trim()).filter(|t| !t.is_empty()) {
+            if let Err(e) = crate::nocode::message::template_file(dir, name) {
+                report.error(label, e);
+            }
+        }
+    };
+    for (route, schema) in schemas {
+        let mut emails = Vec::new();
+        schema.action_triggers.iter().for_each(|t| walk(&t.actions, &mut emails));
+        check(route, emails);
+    }
+    for schedule in schedules {
+        check(&format!("schedule:{}", schedule.name), schedule.actions.iter().map(|a| &a.email).collect());
     }
     report
 }

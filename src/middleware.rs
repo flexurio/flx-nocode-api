@@ -240,7 +240,7 @@ fn route_label(path: &str) -> String {
         return "root".to_string();
     }
     if crate::registry::current().schemas.contains_key(seg)
-        || matches!(seg, "login" | "register" | "auth" | "roles" | "healthz" | "livez" | "readyz" | "metrics" | "static" | "email" | "import" | "export" | "validate" | "generate" | "seed" | "mcp" | "admin" | "audit_trail" | "tasks" | "events")
+        || matches!(seg, "login" | "register" | "auth" | "roles" | "healthz" | "livez" | "readyz" | "metrics" | "static" | "email" | "import" | "export" | "validate" | "generate" | "seed" | "mcp" | "admin" | "audit_trail" | "tasks" | "events" | "meta" | "openapi.json")
     {
         seg.to_string()
     } else {

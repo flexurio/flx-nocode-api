@@ -389,6 +389,43 @@ data: {"entity":"sales_order","action":"update","id":"42"}
 * With Redis, changes made on other replicas arrive too. `SSE_MAX_CONNECTIONS` (default 1000) limits the open streams per process; `0` turns them off.
 * If one of your entities is called `events`, use `/changes`.
 
+### Changing the configuration through the API (`/admin/config`)
+
+For a designer screen or a deployment script. The files in `LOC_CONFIG` stay the source; the API reads and writes them.
+
+| Endpoint (admin) | Purpose |
+|---|---|
+| `GET /admin/config` | Documents, the number of the last change, and whether writing is on. |
+| `GET /admin/config/doc/{document}` | One document: `routes`, `rules`, `schedules`, `entity/<route>` or `email/<name>`. |
+| `POST /admin/config` | Change one or more documents together. |
+| `GET /admin/config/history`, `…/history/{id}` | Who changed what and when; one change with the texts before and after. |
+| `POST /admin/config/rollback` | `{ "to": 12 }` returns to the state right after change 12, `0` to the state before the first one. This is a change of its own and can be rolled back too. |
+
+```json
+{ "changes": { "entity/expense": { "table": "expense", "columns": [] }, "rules": { "role": [], "rule": [] }, "email/expense": "<p>…</p>" },
+  "note": "expense claims", "base": 11, "dry_run": false }
+```
+
+* **Writing is off** until you set `CONFIG_API_WRITE=true`. The configuration can hold SQL, so whoever may write it has full access to the database. `dry_run: true` works without it.
+* The set is checked as a whole, exactly as at startup, before a file is written. If it is not valid you get a `422` with the reasons, and nothing changes. `null` removes a document.
+* A new entity is added to `routes.json` for you, and a removed one taken out. Its access rules are yours to add. Removing an entity keeps its table.
+* With `base`, the change is refused with `409` if somebody else changed something since that number.
+* A changed entity goes into service at once. New tables are created; columns of an existing table need [`migrate`](#257-schema-migration-migrate).
+* With several replicas, put `LOC_CONFIG` on a shared volume. With Redis, the others reload by themselves.
+
+### Descriptions for clients (`GET /meta`, `GET /openapi.json`)
+
+* `GET /meta` lists the routes the caller can use, with their label and operations: enough for a menu.
+* `GET /meta/<route>` describes one: columns (label, type, whether the caller may read, create or update them, required, default, rules, reference), filters, report parameters, details, state machine and validations. Fields and operations the caller has no right to are not listed.
+* `GET /openapi.json` is the same as an OpenAPI 3.1 document, for Swagger UI, Postman or client generators. `API_TITLE` sets its title.
+
+`label`, `description` and `ui` on an entity, and `label` and `ui` on a column, are passed on as they are. `ui` is a free-form object for your client; its `widget` is filled in when missing (`text`, `textarea`, `number`, `checkbox`, `date`, `datetime`, `time`, `select`, `lookup`, `email`, `url`, `json`). If one of your entities is called `meta`, use `/describe`.
+
+```json
+{ "table": "sales_order", "label": "Sales order", "ui": { "group": "Sales", "order": 1 },
+  "columns": [{ "name": "total", "type_data": "decimal(18,2)", "label": "Amount", "ui": { "help": "Without tax" } }] }
+```
+
 ### Access + refresh tokens, revocation
 
 `POST /login` returns the access token in `data` (unchanged) and a refresh token in the `X-Refresh-Token` header (`X-Token-Expires-In` gives the access TTL). `POST /token/refresh` with `Authorization: Bearer <refresh token>` returns a new access token (roles re-read from the database) and rotates the refresh token. `POST /logout` revokes the presented access token and, if sent in `X-Refresh-Token`, the refresh token. Revocations propagate to other replicas through Redis within `JWT_DENYLIST_SYNC_SECS`. Set `JWT_ACCESS_TTL_SECS=900` for short-lived access tokens.
@@ -2774,6 +2811,8 @@ Core / system endpoints:
 | `POST /admin/reload` / `GET /admin/registry` | Hot reload / inspect the live configuration (admin). See [§5b](#5b-operations-offline-init-hot-reload-queues-webhooks-tokens). |
 | `POST /admin/migrate` | Compare the tables with the entity files; `?dry_run=false` applies the difference (admin). See [§25.7](#257-schema-migration-migrate). |
 | `GET /admin/outbox`, `POST /admin/outbox/replay` | Webhook and e-mail deliveries, and sending them again (admin). See [§5b](#webhooks-and-e-mails-via-transactional-outbox). |
+| `GET /admin/config`, `POST /admin/config` | Read and change the configuration (admin). See [§5b](#changing-the-configuration-through-the-api-adminconfig). |
+| `GET /meta`, `GET /meta/<route>`, `GET /openapi.json` | Descriptions for clients. See [§5b](#descriptions-for-clients-get-meta-get-openapijson). |
 | `GET /events` | Stream of changes. See [§5b](#live-updates-get-events). |
 | `GET /admin/schedules` | List cron schedules with their next run (admin). See [§11b](#11b-scheduled-jobs--time-based-workflows-schedules). |
 | `POST /admin/schedules/<name>/run` | Run a schedule now (admin; `409` if it is already running). |
@@ -3129,7 +3168,7 @@ Related behaviour changes:
 
 ### 25.4 Field-level authorization (`allowed_fields`)
 
-`rules.json` → `allows[].allowed_fields` is now enforced. For `POST`/`PUT`/`PATCH` any body key outside the list (except `id`) returns `403`. For `GET` the response objects are trimmed to the list; such responses bypass the shared cache. An empty list means no restriction.
+`rules.json` → `allows[].allowed_fields` is now enforced. For `POST`/`PUT`/`PATCH` any body key outside the list (except `id`) returns `403`. For `GET` the response objects are trimmed to the list; such responses bypass the shared cache. Filtering or sorting by a column outside the list returns `403`, and `?search=` leaves it out, because the matching rows would reveal its value. An empty list means no restriction.
 
 ### 25.5 Optimistic locking
 

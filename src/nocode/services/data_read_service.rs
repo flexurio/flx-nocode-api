@@ -179,6 +179,12 @@ pub async fn process_get_request(
         return HttpResponse::BadRequest().json(super::web_err(message));
     }
 
+    if let Err(e) = super::refuse_hidden_columns(table_schema, &params_map, field_filter.as_deref()) {
+        return crate::error::ApiError::respond_message(&e);
+    }
+    let visible = data_read_repo::searchable_for(table_schema, field_filter.as_deref()).map(Arc::new);
+    let table_schema = visible.as_ref().unwrap_or(table_schema);
+
     // Totals have columns of their own: the columns they read are checked instead of trimmed.
     let mut trim = field_filter.clone();
     if crate::nocode::report::is_requested(&params_map) && id.is_none() {
