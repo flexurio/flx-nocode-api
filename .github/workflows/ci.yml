@@ -75,7 +75,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev cmake
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev cmake redis-server
       - name: Integration tests
         env:
           IT_DB_TYPE: ${{ matrix.db }}
@@ -101,7 +101,7 @@ jobs:
       - name: Start server (SQLite, auth off)
         run: |
           mkdir -p /tmp/flx && cd /tmp/flx
-          cp -r "$GITHUB_WORKSPACE/config" ./config
+          cp -r "$GITHUB_WORKSPACE/examples/config" ./config
           cat > .env <<EOT
           DB_TYPE=sqlite
           SQLITE_URL=sqlite:///tmp/flx/data.db
@@ -117,10 +117,10 @@ jobs:
       - uses: grafana/setup-k6-action@v1
       - name: Cached read path
         run: k6 run --quiet perf/k6/get-list-cached.js
-        env: { BASE_URL: http://127.0.0.1:8080, ROUTE: master_department, RPS: "200", DURATION: "20s" }
+        env: { BASE_URL: http://127.0.0.1:8080, ROUTE: supplier, RPS: "200", DURATION: "20s" }
       - name: Uncached read path
         run: k6 run --quiet perf/k6/get-list-uncached.js
-        env: { BASE_URL: http://127.0.0.1:8080, ROUTE: master_department, RPS: "100", DURATION: "20s" }
+        env: { BASE_URL: http://127.0.0.1:8080, ROUTE: supplier, RPS: "100", DURATION: "20s" }
       - name: Server metrics snapshot
         if: always()
         run: curl -s http://127.0.0.1:8080/metrics | grep -E "flx_(http_request_duration_seconds_(sum|count)|db_pool|cache_)" || true

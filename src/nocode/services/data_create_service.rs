@@ -567,6 +567,15 @@ pub(super) fn prepare_insert(
         }
     }
 
+    // The same for the time, unless the database fills it in.
+    if let Some(col) = table_schema.columns.iter().find(|c| c.name == "created_at")
+        && col.default.is_none()
+        && is_temporal_type(&col.type_data.to_ascii_lowercase())
+        && !insert_fields.iter().any(|(name, _)| name == "created_at")
+    {
+        insert_fields.push(("created_at".into(), InsertValue::Raw(state.query_converter.datetime_now.clone())));
+    }
+
     // 6. Detail lines, before the transaction starts.
     let prepared_details = prepare_details(state, table_schema, body, actor_id, &mut fk_checks)?;
 

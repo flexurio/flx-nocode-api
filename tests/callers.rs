@@ -17,7 +17,7 @@ fn admin() -> String {
 
 /// `caller_doc`: administrators everything; `sales` reads and writes the rows of its branch.
 fn spec() -> Spec {
-    let doc = entity("caller_doc", &[("code", "varchar(20)"), ("branch_id", "bigint")], json!({ "get": { "columns": ["id", "code", "branch_id", "created_by_id"] } }));
+    let doc = entity("caller_doc", &[("code", "varchar(20)"), ("branch_id", "bigint")], json!({ "get": { "columns": ["id", "code", "branch_id", "created_by_id", "created_at"] } }));
     let mut rules = admin_rules(&["caller_doc"]);
     for allow in rules["rule"].as_array_mut().unwrap().iter_mut().map(|r| r["allows"].as_array_mut().unwrap()) {
         for method in ["GET", "POST"] {
@@ -144,6 +144,7 @@ async fn tokens_of_a_provider() {
     let good = signed(0, &with(json!({})));
     let made = srv.ok("POST", "/caller_doc", &good, Some(json!({ "code": "a", "branch_id": 3 }))).await;
     let row = srv.ok("GET", &format!("/caller_doc/{}", made["id"]), &good, None).await[0].clone();
+    assert!(row["created_at"].is_string(), "{row}");
     assert_eq!(row["created_by_id"].to_string().trim_matches('"'), "501", "the account behind the e-mail address: {row}");
 
     let refused = |token: String| {

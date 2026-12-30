@@ -3222,6 +3222,7 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | Lines of a locked document are locked | Set `lock_with_parent: false` on a detail that must stay editable. |
 | Deleting a document deletes its `details[]` | `cascade_delete` was documented but did nothing. Set it to `false` where lines must stay. |
 | `details[].columns` also applies to `POST` | It limited `PUT` only. Add the columns that clients send when they create a document. |
+| `POST` fills `created_at` | Only `created_by_id` was filled. A column with a default, or a value you send, is left alone. |
 | Lines are returned with their own `details[]` | One more query per level. |
 | Embedded lines follow the child's `get.columns` and `GET` rules | Add columns, or `rules.json` entries, where a client needs more. |
 | A foreign key cannot point to a soft-deleted record | Restore the record or choose another. Unchanged references are not checked. |
