@@ -37,7 +37,6 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::audit::{write_audit_with, AuditEntry};
-use crate::database::redis::bump_route_version;
 use crate::database::state::{rehydrate_placeholders, AppState, DbParam};
 use crate::log::log_output;
 use crate::model::{DbType, ScheduleAction, ScheduleDef, TableSchema};
@@ -505,6 +504,15 @@ pub fn resolve_action_value(tmpl: &Value, row: &Map<String, Value>, schedule_nam
     Value::String(interpolate_string(s, row, schedule_name, tz))
 }
 
+/// `resolve` applied to every value inside `tmpl`.
+fn resolve_json(tmpl: &Value, resolve: &dyn Fn(&Value) -> Value) -> Value {
+    match tmpl {
+        Value::Array(list) => list.iter().map(|v| resolve_json(v, resolve)).collect(),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), resolve_json(v, resolve))).collect()),
+        single => resolve(single),
+    }
+}
+
 /// Interpolate `{row.<col>}`, `{schedule.name}`, and `{now…}` tokens.
 pub fn interpolate_string(template: &str, row: &Map<String, Value>, schedule_name: &str, tz: &ScheduleTz) -> String {
     let mut out = String::with_capacity(template.len());
@@ -813,7 +821,7 @@ pub async fn run_schedule(
 
     // Invalidate GET caches of every route modified by this run.
     for route in touched_routes {
-        bump_route_version(&route, state.is_cachedb).await;
+        crate::database::state::invalidate_route(state, &route).await;
     }
 
     report.elapsed_ms = started.elapsed().as_millis();
@@ -916,7 +924,18 @@ async fn execute_single_action(
     outcome: &mut RowOutcome,
 ) -> Result<bool, String> {
     let resolve = |tmpl: &Value| resolve_action_value(tmpl, row, &ctx.schedule.name, &ctx.tz);
+    let text = |tmpl: &str| interpolate_string(tmpl, row, &ctx.schedule.name, &ctx.tz);
     let dialect = ctx.state.db_type.as_str();
+    let run_reason = format!("schedule:{}", ctx.schedule.name);
+    let audit_as = |what: &'static str| crate::nocode::audit_trail::AuditContext {
+        action: what,
+        actor_id: ctx.actor_id,
+        actor_custom: None,
+        reason: Some(run_reason.as_str()),
+        request_id: None,
+    };
+    // A manual run has a person behind it; "system" is no value for `*_by_id`.
+    let person = Some(ctx.actor_id).filter(|id| !matches!(*id, "" | "0" | SYSTEM_ROLE));
 
     match action.action_type.trim().to_ascii_lowercase().as_str() {
         "update" => {
@@ -1229,20 +1248,22 @@ async fn execute_single_action(
                     .or(target_ref.clone())
                     .unwrap_or_else(|| ctx.schedule.name.clone());
                 let table_name = target_schema.map(|(_, s)| s.table.clone()).unwrap_or_else(|| route_name.clone());
-                outcome.webhooks_enqueued += outbox::enqueue_direct_in_tx(
-                    tx,
-                    &route_name,
-                    &table_name,
+                let url = crate::nocode::message::webhook_url(direct_url, &text)?;
+                let what = outbox::Event {
+                    route: &route_name,
+                    table: &table_name,
                     event,
-                    direct_url,
-                    &action.headers,
-                    &id_str,
-                    Some(ctx.actor_id),
-                    &outcome.last_new_record,
-                    outcome.last_old_record.as_ref(),
-                )
-                .await
-                .map_err(|e| format!("failed to enqueue webhook '{}': {}", event, e))?;
+                    id: &id_str,
+                    actor_id: Some(ctx.actor_id),
+                    record: &outcome.last_new_record,
+                    old_record: outcome.last_old_record.as_ref(),
+                };
+                let target = outbox::Target { url: &url, headers: &action.headers, secret_env: action.secret_env.as_deref() };
+                let body = action.body.as_ref().map(|b| resolve_json(&Value::Object(b.clone()), &resolve));
+                outbox::enqueue_direct_in_tx(tx, &what, &target, body)
+                    .await
+                    .map_err(|e| format!("failed to enqueue webhook '{}': {}", event, e))?;
+                outcome.webhooks_enqueued += 1;
                 return Ok(true);
             }
 
@@ -1317,6 +1338,103 @@ async fn execute_single_action(
             outcome
                 .touched_routes
                 .push(schema_hit.map(|(r, _)| r.to_string()).unwrap_or_else(|| name.to_string()));
+            Ok(true)
+        }
+
+        "delete" => {
+            let name = action.table.trim();
+            if !is_valid_identifier(name) {
+                return Err(format!("invalid or empty table '{}' in delete action", name));
+            }
+            let where_map =
+                action.r#where.as_ref().filter(|m| !m.is_empty()).ok_or_else(|| format!("delete action on '{}' requires non-empty 'where'", name))?;
+            let mut clauses = Vec::with_capacity(where_map.len() + 1);
+            let mut params = Vec::with_capacity(where_map.len());
+            for (col, tmpl) in where_map {
+                if !is_valid_identifier(col) {
+                    return Err(format!("invalid column '{}' in where clause", col));
+                }
+                clauses.push(format!("{} = ?", col));
+                params.push(value_to_db_param(&resolve(tmpl)));
+            }
+            let Some((route, schema)) = find_schema_for_table(ctx.reg, name) else {
+                let sql = rehydrate_placeholders(&format!("DELETE FROM {} WHERE {}", name, clauses.join(" AND ")), dialect);
+                let gone = tx.raw_execute(&sql, params).await.map_err(|e| format!("failed to delete from '{}': {}", name, e))?;
+                outcome.updated_rows += gone;
+                outcome.touched_routes.push(name.to_string());
+                return Ok(gone > 0);
+            };
+            if has_column(schema, "deleted_at") && !where_map.contains_key("deleted_at") {
+                clauses.push("deleted_at IS NULL".to_string());
+            }
+            let sql = rehydrate_placeholders(&format!("SELECT * FROM {} WHERE {}", schema.table, clauses.join(" AND ")), dialect);
+            let found = tx.raw_sql(&sql, params).await.map_err(|e| format!("failed to read '{}': {}", name, e))?;
+            for record in found.iter().filter_map(Value::as_object) {
+                let id = crate::nocode::computed::record_id(schema, record);
+                let delete = crate::nocode::services::data_delete_service::RouteDelete {
+                    route,
+                    id: &id,
+                    as_caller: false,
+                    actor_id: person,
+                    claims: None,
+                    auth_token: None,
+                    audit_ctx: audit_as("DELETE"),
+                    depth: 0,
+                };
+                let touched = crate::nocode::services::data_delete_service::delete_route_in_tx(ctx.state, tx, schema, delete)
+                    .await
+                    .map_err(|e| format!("failed to delete '{}' {}: {}", route, id, e))?;
+                outcome.touched_routes.extend(touched);
+                outcome.updated_rows += 1;
+                if outcome.primary_route.is_none() {
+                    outcome.primary_route = Some(route.to_string());
+                    outcome.primary_id = Some(id);
+                }
+            }
+            outcome.touched_routes.push(route.to_string());
+            Ok(!found.is_empty())
+        }
+
+        "create_via_route" => {
+            let route = action.route.as_deref().map(str::trim).filter(|r| !r.is_empty()).ok_or("create_via_route requires 'route'")?;
+            let schema = ctx.reg.schemas.get(route).ok_or_else(|| format!("create_via_route: route '{}' is not loaded", route))?;
+            let body = action.body.as_ref().ok_or_else(|| format!("create_via_route '{}' requires 'body'", route))?;
+            let create = crate::nocode::services::data_create_service::RouteCreate {
+                route,
+                as_caller: false,
+                actor_id: person,
+                request: crate::nocode::repositories::data_create_repo::InsertRequest {
+                    route,
+                    auth_token: None,
+                    claims: None,
+                    audit_ctx: audit_as("POST"),
+                    depth: 0,
+                    scope: Default::default(),
+                },
+            };
+            let body = resolve_json(&Value::Object(body.clone()), &resolve);
+            let created = crate::nocode::services::data_create_service::create_in_tx(ctx.state, tx, schema, body, &create)
+                .await
+                .map_err(|e| format!("create_via_route '{}': {}", route, e))?;
+            outcome.updated_rows += 1;
+            outcome.touched_routes.push(route.to_string());
+            outcome.touched_routes.extend(schema.details.iter().map(|d| d.target_table.clone()).filter(|t| !t.is_empty()));
+            outcome.touched_routes.extend(created.touched_routes);
+            if outcome.primary_route.is_none() {
+                outcome.primary_route = Some(route.to_string());
+                outcome.primary_id = created.data.get("id").map(json_val_to_str);
+            }
+            Ok(true)
+        }
+
+        "email" => {
+            let entity = outcome.last_route.clone().unwrap_or_else(|| ctx.schedule.name.clone());
+            match action.email.render(&text)? {
+                Some(job) => outbox::enqueue_email_in_tx(tx, &entity, &ctx.schedule.name, &job)
+                    .await
+                    .map_err(|e| format!("failed to queue e-mail: {}", e))?,
+                None => log_output("WARN", "SCHEDULER", &ctx.schedule.name, "e-mail has no recipient".to_string(), true),
+            }
             Ok(true)
         }
 

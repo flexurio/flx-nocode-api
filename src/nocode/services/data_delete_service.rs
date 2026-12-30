@@ -10,7 +10,7 @@ use crate::log::log_output;
 use crate::helpers::get_client_ip;
 use crate::audit::{write_audit, AuditEntry};
 use crate::nocode::pk_utils::validate_pk_path;
-use crate::nocode::repositories::data_delete_repo::perform_delete_sql;
+use crate::nocode::repositories::data_delete_repo::{DeleteRequest, delete_in_tx, perform_delete};
 
 pub async fn process_delete_request(
     state: web::Data<AppState>,
@@ -90,11 +90,9 @@ pub async fn process_delete_request(
     let type_delete = table_schema.del.type_delete.clone();
     let is_soft = type_delete == "soft";
 
-    let pk_values = if table_schema.primary_key.columns.is_empty() {
-        vec![id_raw.clone()]
-    } else {
-        validate_pk_path(&id_raw, table_schema.primary_key.columns.len())?
-    };
+    if !table_schema.primary_key.columns.is_empty() {
+        validate_pk_path(&id_raw, table_schema.primary_key.columns.len())?;
+    }
 
     // 4. Perform Delete
     let change_reason = crate::nocode::audit_trail::extract_change_reason(&req);
@@ -108,24 +106,29 @@ pub async fn process_delete_request(
         reason: change_reason.as_deref(),
         request_id: request_id.as_deref(),
     };
-    perform_delete_sql(
+    let who = auth_required.then_some(&claims);
+    let scope = crate::nocode::row_scope::Scope::of(&table_schema, who, &[(req.path(), "DELETE")]);
+    let touched = perform_delete(
         &state,
         &table_schema,
-        &route,
-        &id_raw,
-        &pk_values,
-        &ref_fks,
-        &claims.id,
-        is_soft,
-        if auth_required { Some(&claims) } else { None },
-        audit_ctx,
-        req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
-        expected_version.as_deref(),
-        crate::nocode::row_scope::Scope::of(&table_schema, auth_required.then_some(&claims), &[(req.path(), "DELETE")]).as_ref(),
-    ).await?;
+        DeleteRequest {
+            route: &route,
+            id_raw: &id_raw,
+            ref_fks: &ref_fks,
+            actor_id: &claims.id,
+            claims: who,
+            audit_ctx: &audit_ctx,
+            auth_token: req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
+            expected_version: expected_version.as_deref(),
+            scope: scope.as_ref(),
+            depth: 0,
+        },
+    )
+    .await?;
 
     // 5. Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
-    crate::database::state::invalidate_route(&state, &route).await;
+    crate::database::state::invalidate_routes(&state, &touched).await;
+    crate::database::state::invalidate_record(&state, &route, "delete", &id_raw).await;
 
     // 6. Audit
     let ip_opt = get_client_ip(&req);
@@ -144,4 +147,64 @@ pub async fn process_delete_request(
         total_data: 1,
         data: Value::Null,
     })
+}
+
+/// A delete made by a trigger (`delete_via_route`) or a schedule.
+pub struct RouteDelete<'a> {
+    pub route: &'a str,
+    pub id: &'a str,
+    /// Apply the caller's `rules.json` access and row scope for `DELETE /<route>/{id}`.
+    pub as_caller: bool,
+    pub actor_id: Option<&'a str>,
+    pub claims: Option<&'a Claims>,
+    pub auth_token: Option<&'a str>,
+    pub audit_ctx: crate::nocode::audit_trail::AuditContext<'a>,
+    pub depth: usize,
+}
+
+/// Same rules as `DELETE /<route>/{id}`, inside a transaction the caller owns (and rolls back on
+/// `Err`). Returns the other routes that changed.
+pub async fn delete_route_in_tx(
+    state: &AppState,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    table_schema: &TableSchema,
+    delete: RouteDelete<'_>,
+) -> Result<Vec<String>, String> {
+    let RouteDelete { route, id, .. } = delete;
+    if !table_schema.primary_key.columns.is_empty() {
+        validate_pk_path(id, table_schema.primary_key.columns.len())
+            .map_err(|e| format!("{}{}", crate::nocode::repositories::data_update_repo::BAD_REQUEST_PREFIX, e))?;
+    }
+    let mut scope = None;
+    if delete.as_caller {
+        if !table_schema.del.enable_method {
+            return Err(format!("Forbidden: DELETE is disabled for '{}'", route));
+        }
+        let mut who = None;
+        if !state.is_anonymous(route, "DELETE") {
+            let claims = delete.claims.ok_or_else(|| format!("Forbidden: '{}' requires an authenticated caller", route))?;
+            crate::auth::check_delete_access(claims, route, id).map_err(|e| format!("Forbidden: {}", e))?;
+            who = Some(claims);
+        }
+        scope = crate::nocode::row_scope::Scope::of(table_schema, who, &[(&format!("/{}/{}", route, id), "DELETE")]);
+    }
+    let ref_fks = crate::registry::current().ref_foreign_keys.clone();
+    delete_in_tx(
+        state,
+        tx,
+        table_schema,
+        DeleteRequest {
+            route,
+            id_raw: id,
+            ref_fks: &ref_fks,
+            actor_id: delete.actor_id.unwrap_or(""),
+            claims: delete.claims,
+            audit_ctx: &delete.audit_ctx,
+            auth_token: delete.auth_token,
+            expected_version: None,
+            scope: scope.as_ref(),
+            depth: delete.depth,
+        },
+    )
+    .await
 }

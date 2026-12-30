@@ -83,15 +83,16 @@ fn fingerprint(s: &str) -> u64 {
     h.finish()
 }
 
-/// Parse `routes.json` content (with the legacy `converter_token` back-fill).
-pub fn parse_routes_json(mut content: String) -> Result<crate::model::Config, String> {
-    if !content.contains("converter_token") {
-        content = content.replace(
-            "}",
-            r#", "converter_token": {"id":"id","nm":"nm","exp":"exp","at":"at","rl":"rl","cs":"cs"} }"#,
-        );
+/// Parse `routes.json` content; `converter_token` may be left out.
+pub fn parse_routes_json(content: String) -> Result<crate::model::Config, String> {
+    let wrong = |e: serde_json::Error| format!("routes.json is not valid JSON: {}", e);
+    let mut value: serde_json::Value = serde_json::from_str(&content).map_err(wrong)?;
+    if let Some(config) = value.as_object_mut() {
+        config
+            .entry("converter_token")
+            .or_insert_with(|| serde_json::json!({ "id": "id", "nm": "nm", "exp": "exp", "at": "at", "rl": "rl", "cs": "cs" }));
     }
-    serde_json::from_str(&content).map_err(|e| format!("routes.json is not valid JSON: {}", e))
+    serde_json::from_value(value).map_err(wrong)
 }
 
 /// Read `routes.json`, every `entity/<route>.json` and `rules.json` from `dir`.
@@ -343,7 +344,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("entity")).unwrap();
         // routes.json present, entity missing -> Err, not panic
-        std::fs::write(dir.join("routes.json"), r#"{"routes":["ghost"]}"#).unwrap();
+        std::fs::write(dir.join("routes.json"), r#"{"routes":["ghost"], "schedules": [{"name": "s", "cron": "@daily", "actions": [{"type": "sql", "statement": "SELECT 1"}]}]}"#).unwrap();
         let err = load_config_from(dir.to_str().unwrap(), "sqlite").unwrap_err();
         assert!(err.contains("ghost"));
         // valid minimal entity -> Ok with fingerprint

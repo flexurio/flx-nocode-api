@@ -260,7 +260,8 @@ pub async fn process_insert_request(
     {
         Ok(outcome) => {
             // Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
-            crate::database::state::invalidate_route(state, route).await;
+            let new_id = outcome.data.get("id").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
+            crate::database::state::invalidate_record(state, route, "create", &new_id).await;
             crate::database::state::invalidate_routes(state, &outcome.touched_routes).await;
 
             // Audit Log

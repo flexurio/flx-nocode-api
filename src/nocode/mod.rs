@@ -26,3 +26,5 @@ pub mod row_scope;
 pub mod computed;
 pub mod migrate;
 pub mod report;
+pub mod message;
+pub mod events;

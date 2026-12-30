@@ -348,7 +348,7 @@ The reload re-reads the directory, runs the configuration lint, creates tables/i
 
 `WRITE_QUEUE_ENABLED` and `EMAIL_CONSUMER_ENABLED` now use Redis Streams with consumer groups: every job is delivered to one consumer, acknowledged with `XACK` only after it is applied (or dead-lettered), and jobs of a crashed worker are re-delivered by `XAUTOCLAIM` after `WRITE_CLAIM_IDLE_MS`. Lag is exported as `flx_write_queue_len`, `flx_write_queue_pending`, `flx_email_queue_*`. Jobs still sitting in the pre-Streams lists are migrated at boot.
 
-### Webhooks via transactional outbox
+### Webhooks and e-mails via transactional outbox
 
 ```json
 "webhooks": [
@@ -357,6 +357,37 @@ The reload re-reads the directory, runs the configuration lint, creates tables/i
 ```
 
 `event` is `on_create`, `on_update`, `on_delete` or `*`. The event row is written to `flx_outbox` **in the same transaction** as the record, so it exists exactly when the write committed; a background worker POSTs `{event, entity, table, id, actor_id, at, record, old_record}` with exponential backoff (`OUTBOX_MAX_ATTEMPTS`, then `status = failed`). The user's request never waits for the receiver. Metrics: `flx_outbox_pending`, `flx_outbox_sent`, `flx_outbox_failed`.
+
+Actions of type `webhook` and `email` in `action_triggers` ([§10.3](#103-schema-configuration-reference-action_triggers)) and `schedules` ([§11b.7](#11b7-actions)) use the same outbox.
+
+* **Signature.** With `"secret_env": "ERP_HOOK_SECRET"` on a webhook, or `WEBHOOK_SECRET` for all others, each request carries `X-Flx-Signature: t=<unix time>,v1=<hex>`, where `v1` is the HMAC-SHA256 of `<t>.<raw body>`. The receiver computes the same value, compares it, and refuses an old `t`. The configuration names the variable, never the secret.
+* `X-Flx-Delivery` is the id of the delivery. A repeated delivery has the same id, so the receiver can ignore one it has already handled. `X-Flx-Event` is the event name.
+* Redirects are not followed; give the final URL.
+* **E-mail** needs `SMTP_HOST`, `EMAIL_FROM` and usually `SMTP_PORT` (587), `SMTP_USER`, `SMTP_PASS`, `SMTP_TLS` (`starttls`, `tls`, `none`). Redis is not needed for these e-mails.
+* `OUTBOX_ENABLED=false` stops only the delivery in this process. Writes still queue, for another replica to deliver.
+
+| Endpoint (admin) | Purpose |
+|---|---|
+| `GET /admin/outbox?status=failed&kind=&entity=&event=&after=&limit=` | Deliveries, newest first. `X-Next-Cursor` holds the `after` of the next page. |
+| `GET /admin/outbox/{id}` | One delivery with its payload. |
+| `POST /admin/outbox/{id}/replay` | Send one again, whether it failed or was sent. |
+| `POST /admin/outbox/replay?kind=&entity=&event=` | Send all failed ones again that match. |
+
+### Live updates (`GET /events`)
+
+A Server-Sent Events stream that says what changed:
+
+```
+event: change
+data: {"entity":"sales_order","action":"update","id":"42"}
+```
+
+* `?entity=a,b` limits the stream; without it you get every entity you may read. `action` is `create`, `update` or `delete`, or `change` when the record was touched by a trigger, a schedule, an import or an approval; then there is no `id`.
+* The stream never contains the record. Reload it with a normal `GET`, which applies your rights. If a row filter (`row_scope`) applies to you, `id` is left out.
+* `event: reset` means that changes were missed: reload what you show.
+* Send the usual `Authorization` header. The browser's `EventSource` cannot do that; use `fetch` with a stream reader. The stream ends when the token expires or is revoked.
+* With Redis, changes made on other replicas arrive too. `SSE_MAX_CONNECTIONS` (default 1000) limits the open streams per process; `0` turns them off.
+* If one of your entities is called `events`, use `/changes`.
 
 ### Access + refresh tokens, revocation
 
@@ -1055,6 +1086,10 @@ Add an `"action_triggers"` (or `"triggers"`) array to `LOC_CONFIG/entity/<route>
 | `insert_batch` | `target_table`, `rows[]`, `validate` | Bulk-inserts multiple rows within the transaction (e.g. balanced GL journal vouchers). Supports `validate.assert_balanced` for double-entry ledger verification. |
 | `create_via_route` | `route`, `body`, `as`, `then_set_parent`, `as_caller` | Creates a record through another route's `POST` rules in the same transaction. See [below](#create-a-document-in-another-route-create_via_route). |
 | `update_via_route` | `route`, `id`, `body`, `as`, `then_set_parent`, `as_caller`, `optional` | Updates a record through another route's `PUT` rules in the same transaction. See [below](#change-a-document-in-another-route-update_via_route). |
+| `delete` | `target_table`, `filter` | Deletes the matching rows, softly if the entity has `del.type_delete: "soft"`. Finding none is not an error. Skips `locked_when` and `del.allowed_when` of the target. |
+| `delete_via_route` | `route`, `id`, `as_caller`, `optional` | Deletes one record under the rules of `DELETE /<route>/{id}`: locks, `allowed_when`, foreign keys, its own triggers. `optional: true` accepts an empty `id` or a missing record. |
+| `email` | `to`, `cc`, `subject`, and `text`, `html` or `template` | Sends an e-mail after the commit. See [below](#send-an-e-mail-or-a-webhook-email-webhook). |
+| `webhook` | `url`, `event`, `headers`, `secret_env`, `body` | Calls a URL after the commit. |
 | `sql` | `statement`, `params[]` | Parameterized raw SQL escape hatch. Placeholders (`{:?}`, `?`, `$1`, `@p1`) are automatically rehydrated per database dialect. |
 
 #### Create a Document in Another Route (`create_via_route`)
@@ -1112,6 +1147,21 @@ Add an `"action_triggers"` (or `"triggers"`) array to `LOC_CONFIG/entity/<route>
 * `optional: true` skips the step when `id` is empty or the record does not exist; otherwise both are errors.
 * Without `as_caller`, transitions run with the role `system`, as in cron schedules: add it to `roles` of a transition that is restricted. With `as_caller: true` the caller's `PUT` access, `allowed_fields` and roles apply.
 * The change is audited as `TRIGGER_UPDATE`. Nested steps are limited to 5, as for creates.
+
+#### Send an E-mail or a Webhook (`email`, `webhook`)
+
+```json
+{ "type": "email", "to": "{customer.email}", "cc": ["sales@example.com"],
+  "subject": "Order {parent.order_no} has been shipped", "template": "order_shipped" },
+{ "type": "webhook", "url": "https://wms.example.com/orders/{parent.id}", "event": "order_shipped", "secret_env": "WMS_SECRET",
+  "body": { "order_no": "{parent.order_no}", "carrier": "{parent.carrier}" } }
+```
+
+* Both are queued in the transaction of the request: if it fails, nothing is sent; if the mail server is down, the request still succeeds and the message is retried ([§5b](#webhooks-and-e-mails-via-transactional-outbox)).
+* `to` and `cc` take one text or a list; one text may hold several addresses separated by `,` or `;`. An e-mail without a recipient is skipped with a warning in the log.
+* `template` is the file `email/<name>.html` in `LOC_CONFIG`, read when the message is made. In `html` and `template` the values are escaped, and braces of CSS stay as they are.
+* In a `url`, tokens may only follow the host, and are percent-encoded. Without `body` the payload is the standard one, with `record` and `old_record`. `event` defaults to the name of the trigger.
+* Inside `iterate_detail` one message is sent per line, with `{item.*}`.
 
 #### Concurrency & Atomic Row-Locking (`atomic: true`)
 High-volume ERP environments face race condition risks during inventory deductions and account balance updates (e.g. concurrent checkout requests attempting to fulfill orders against the same remaining stock).
@@ -2060,7 +2110,10 @@ Day matching follows Vixie cron. If **both** day-of-month and day-of-week are re
 | `type` | Keys | What it does |
 |---|---|---|
 | `update` | `table`, `where`, `set` | Updates the record(s) matching `where`, following the same rules as `PUT` (see below). `table` may be the **route name or the physical table name**, because both resolve to the entity. |
-| `webhook` | `event`, optional `table`, `url`, `headers` | Queues a webhook in `flx_outbox` inside the row's transaction, so it is delivered only if the row committed. Without `url`, it is delivered to the entity's `webhooks[]` entries whose `event` equals this `event` (or `*`). The target entity is `table` if set, otherwise the entity of the preceding `update`, otherwise the owning entity. With `url`, it is delivered directly to that URL. `event` defaults to the schedule name. |
+| `delete` | `table`, `where` | Deletes the matching records under the rules of `DELETE /<route>/{id}`. A table that is no entity is deleted from directly, for example old rows of `flx_outbox`. When nothing matches, the row is skipped like an `update` without a change. |
+| `create_via_route` | `route`, `body` | Creates a record, with its `details[]`, under the rules of `POST /<route>`: numbering, validation, triggers. Use it for recurring documents. |
+| `email` | `to`, `cc`, `subject`, and `text`, `html` or `template` | Sends an e-mail after the row committed. Works as in [§10.3](#send-an-e-mail-or-a-webhook-email-webhook), with `{row.*}` tokens. |
+| `webhook` | `event`, optional `table`, `url`, `headers`, `secret_env`, `body` | Queues a webhook in `flx_outbox` inside the row's transaction, so it is delivered only if the row committed. Without `url`, it is delivered to the entity's `webhooks[]` entries whose `event` equals this `event` (or `*`). The target entity is `table` if set, otherwise the entity of the preceding `update`, otherwise the owning entity. With `url`, it is delivered directly to that URL. `event` defaults to the schedule name. |
 | `insert` | `table`, `fields` (alias `values`) | Inserts one row. On an entity table, `created_at` and `created_by_id` are filled in automatically. |
 | `sql` | `statement`, `params[]`, optional `table` | Parameterized escape hatch (`?` placeholders, rehydrated per dialect). No entity rules are applied. Set `table` to invalidate that route's cache. |
 
@@ -2720,6 +2773,8 @@ Core / system endpoints:
 | `GET /metrics` | Prometheus‑format metrics. |
 | `POST /admin/reload` / `GET /admin/registry` | Hot reload / inspect the live configuration (admin). See [§5b](#5b-operations-offline-init-hot-reload-queues-webhooks-tokens). |
 | `POST /admin/migrate` | Compare the tables with the entity files; `?dry_run=false` applies the difference (admin). See [§25.7](#257-schema-migration-migrate). |
+| `GET /admin/outbox`, `POST /admin/outbox/replay` | Webhook and e-mail deliveries, and sending them again (admin). See [§5b](#webhooks-and-e-mails-via-transactional-outbox). |
+| `GET /events` | Stream of changes. See [§5b](#live-updates-get-events). |
 | `GET /admin/schedules` | List cron schedules with their next run (admin). See [§11b](#11b-scheduled-jobs--time-based-workflows-schedules). |
 | `POST /admin/schedules/<name>/run` | Run a schedule now (admin; `409` if it is already running). |
 | `POST /mcp` | MCP Streamable HTTP endpoint (see [§18](#18-mcp-server-model-context-protocol)). |

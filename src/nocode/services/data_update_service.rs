@@ -874,7 +874,7 @@ pub async fn process_update_request(
             crate::database::state::invalidate_routes(state, &outcome.touched_routes).await;
             let mut updated_data = outcome.data;
             // Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
-            crate::database::state::invalidate_route(state, route).await;
+            crate::database::state::invalidate_record(state, route, "update", &id_raw).await;
             for detail in &table_schema.details {
                 if !detail.target_table.is_empty() && detail.target_table != route {
                     crate::database::state::invalidate_route(state, &detail.target_table).await;

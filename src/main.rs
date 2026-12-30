@@ -346,16 +346,23 @@ async fn main() -> anyhow::Result<()> {
         flx_nocode_api::auth::check_custom_jwt_query(&app_state).await;
     }
 
-    // ── Transactional outbox (webhooks) ──────────────────────────────────────
-    if env::var("OUTBOX_ENABLED").map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")).unwrap_or(true) {
+    // ── Transactional outbox (webhooks, e-mails) ─────────────────────────────
+    // `OUTBOX_ENABLED=false` only stops this process from delivering: writes still queue rows.
+    {
+        let deliver = env::var("OUTBOX_ENABLED").map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")).unwrap_or(true);
         let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
         let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::outbox::table_schema());
         let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_outbox".into(), &app_state, sql_t, sql_i).await;
-        if ok {
+        if !ok {
+            eprintln!("ERROR: could not create flx_outbox ({}); webhooks and e-mails will fail", msg);
+        } else if deliver {
             flx_nocode_api::nocode::outbox::start_worker(app_state.clone().into_inner());
-        } else {
-            eprintln!("OUTBOX disabled: could not create flx_outbox: {}", msg);
         }
+    }
+
+    // ── Change events of the other replicas (GET /events) ────────────────────
+    if app_state.is_cachedb {
+        flx_nocode_api::nocode::events::start_relay();
     }
 
     // ── JWT revocation list (cross-replica via Redis when available) ─────────

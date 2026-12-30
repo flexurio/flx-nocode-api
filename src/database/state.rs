@@ -136,9 +136,20 @@ pub fn build_cache_key(route: &str, version: u64, params: &serde_json::Map<Strin
 /// L1 of other replicas through the shared version key). O(1), never scans.
 /// Documents that embed the route's table in `details[]` are invalidated with it.
 pub async fn invalidate_route(state: &AppState, route: &str) {
+    announce(state, route, "change", None).await;
+}
+
+/// [`invalidate_route`] for a write whose record is known; `GET /events` passes it on.
+pub async fn invalidate_record(state: &AppState, route: &str, action: &str, id: &str) {
+    announce(state, route, action, Some(id).filter(|i| !i.is_empty())).await;
+}
+
+async fn announce(state: &AppState, route: &str, action: &str, id: Option<&str>) {
     crate::database::redis::bump_route_version(route, state.is_cachedb).await;
+    crate::nocode::events::publish(state, route, action, id);
     for parent in crate::registry::routes_embedding(route) {
         crate::database::redis::bump_route_version(&parent, state.is_cachedb).await;
+        crate::nocode::events::publish(state, &parent, "change", None);
     }
 }
 

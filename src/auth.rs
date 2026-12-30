@@ -1224,6 +1224,14 @@ pub fn check_update_access(claims: &Claims, route: &str, id: &str, body: &Value)
     }
 }
 
+/// Access check for a delete of `route` made by a trigger (`delete_via_route` with `as_caller`).
+pub fn check_delete_access(claims: &Claims, route: &str, id: &str) -> Result<(), String> {
+    if claims.cs == "converter_token" {
+        return Ok(());
+    }
+    evaluate_access(&load_rules(), claims, &format!("/{}/{}", route, id), "DELETE")
+}
+
 /// Row filters of the entries that grant `method` on `path`; a row needs to match one of them.
 /// `None` = no restriction (one entry without a filter grants every row).
 pub fn row_scopes_at(claims: &Claims, path: &str, method: &str) -> Option<Vec<Value>> {

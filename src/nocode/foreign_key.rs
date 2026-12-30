@@ -1,5 +1,3 @@
-use actix_web::web::Data;
-
 use crate::{
     database::state::{AppState, DbParam},
     model::ReferenceForeignKey,
@@ -32,9 +30,9 @@ fn child_filter(table: &str, column: &str, id: &str) -> F {
 #[allow(clippy::too_many_arguments)]
 pub async fn process_foreign_keys_delete_update_txstore(
     type_process: &str, // "DELETE" or "UPDATE"
-    state: Data<AppState>,
+    state: &AppState,
     route: String,
-    tx: &mut Box<dyn crate::storage::traits::TxStore>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     reference_foreign_keys: &[ReferenceForeignKey],
     id_user: String,
     id_data: String,

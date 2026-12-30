@@ -72,16 +72,19 @@ impl<'a> RouteEnv<'a> {
     }
 }
 
-/// Prefix `err` with `context`, keeping a leading "Forbidden: " in front so it still maps to 403.
+/// Prefix `err` with `context`, keeping what kind of refusal it is in front, so it still maps to
+/// the same status. A record that a step needs and does not find is a bad request here: the record
+/// in the URL exists.
 pub fn wrap_error(context: &str, err: &str) -> String {
-    match err.strip_prefix(crate::nocode::repositories::data_update_repo::FORBIDDEN_PREFIX) {
-        Some(rest) => format!(
-            "{}{}: {}",
-            crate::nocode::repositories::data_update_repo::FORBIDDEN_PREFIX,
-            context,
-            rest
-        ),
-        None => format!("{}: {}", context, err),
+    use crate::nocode::repositories::data_update_repo::{BAD_REQUEST_PREFIX, CONFLICT_PREFIX, FORBIDDEN_PREFIX, NOT_FOUND_PREFIX};
+    for prefix in [FORBIDDEN_PREFIX, BAD_REQUEST_PREFIX, CONFLICT_PREFIX] {
+        if let Some(rest) = err.strip_prefix(prefix) {
+            return format!("{}{}: {}", prefix, context, rest);
+        }
+    }
+    match err.starts_with(NOT_FOUND_PREFIX) {
+        true => format!("{}{}: {}", BAD_REQUEST_PREFIX, context, err),
+        false => format!("{}: {}", context, err),
     }
 }
 
@@ -1998,7 +2001,157 @@ fn execute_action<'a>(
                 Ok(item_opt)
             }
 
-            // ── 9. Raw/Parameterized SQL ─────────────────────────────────────────
+            // ── 9. Delete rows of a table ────────────────────────────────────────
+            "delete" => {
+                let target_table = &action.target_table;
+                let filter = action
+                    .filter
+                    .as_ref()
+                    .filter(|f| !f.is_empty() && !target_table.is_empty())
+                    .ok_or_else(|| "Action 'delete' requires 'target_table' and a non-empty 'filter'".to_string())?;
+                let (where_sql, params) = action_filter(target_table, filter, ctx, runtime, item_opt.as_ref())?;
+                let schema = crate::registry::schema_of_table(target_table);
+                let audited = crate::nocode::audit_trail::audit_target_for_table(target_table);
+                let mut before = Vec::new();
+                if audited.is_some() {
+                    let select = crate::nocode::pk_utils::select_for_update_sql(target_table, &where_sql, db_type.as_str());
+                    before = tx
+                        .raw_sql(&select, params.clone())
+                        .await
+                        .map_err(|e| format!("Error querying record in '{}': {}", target_table, e))?;
+                }
+                let soft = schema.as_ref().is_some_and(|s| s.del.type_delete == "soft") && has_column(schema.as_ref(), "deleted_at");
+                let (sql, params) = if soft {
+                    let mut sets = vec!["deleted_at = CURRENT_TIMESTAMP".to_string()];
+                    let mut all = Vec::new();
+                    if has_column(schema.as_ref(), "deleted_by_id") {
+                        sets.push("deleted_by_id = ?".into());
+                        all.push(ctx.actor_id.filter(|s| !s.is_empty()).map_or(DbParam::Null, coerce_dbparam));
+                    }
+                    all.extend(params);
+                    (format!("UPDATE {} SET {} WHERE {}", target_table, sets.join(", "), where_sql), all)
+                } else {
+                    (format!("DELETE FROM {} WHERE {}", target_table, where_sql), params)
+                };
+                tx.raw_execute(&crate::database::state::rehydrate_placeholders(&sql, db_type.as_str()), params)
+                    .await
+                    .map_err(|e| format!("Failed to delete from '{}': {}", target_table, e))?;
+                if let Some(t) = audited {
+                    let after = if soft {
+                        crate::nocode::audit_trail::reselect_by_pks(tx, &t, &before)
+                            .await
+                            .map_err(|e| format!("Error recording audit trail: {}", e))?
+                    } else {
+                        Vec::new()
+                    };
+                    audit_trigger_snapshot(tx, &t, &before, &after, ctx, runtime).await?;
+                }
+                if let Some(env) = ctx.env {
+                    let route = crate::registry::route_of_table(target_table).map_or_else(|| target_table.clone(), |(route, _)| route);
+                    env.effects().touched_routes.push(route);
+                }
+                Ok(item_opt)
+            }
+
+            // ── 10. Delete through another route's DELETE pipeline ───────────────
+            "delete_via_route" => {
+                let env = ctx.env.ok_or_else(|| "Action 'delete_via_route' is not available here".to_string())?;
+                let (Some(route), Some(id_template)) = (action.route.as_deref().filter(|r| !r.is_empty()), action.id.as_deref()) else {
+                    return Err("Action 'delete_via_route' requires 'route' and 'id'".to_string());
+                };
+                if env.depth >= MAX_ROUTE_DEPTH {
+                    return Err(format!("delete_via_route '{}': more than {} nested deletes (trigger loop?)", route, MAX_ROUTE_DEPTH));
+                }
+                let schema = crate::registry::schema(route)
+                    .ok_or_else(|| format!("delete_via_route: route '{}' is not loaded", route))?;
+                let optional = action.optional == Some(true);
+                let id = match resolve_template_json(&Value::String(id_template.to_string()), ctx, runtime, item_opt.as_ref())? {
+                    Value::Null => String::new(),
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                if id.trim().is_empty() {
+                    return if optional {
+                        Ok(item_opt)
+                    } else {
+                        Err(format!("delete_via_route '{}': id '{}' is empty", route, id_template))
+                    };
+                }
+                let reason = trigger_audit_reason(runtime);
+                let delete = crate::nocode::services::data_delete_service::RouteDelete {
+                    route,
+                    id: &id,
+                    as_caller: action.as_caller == Some(true),
+                    actor_id: ctx.actor_id.filter(|s| !matches!(*s, "" | "0" | crate::nocode::scheduler::SYSTEM_ROLE)),
+                    claims: ctx.claims,
+                    auth_token: env.auth_token,
+                    audit_ctx: crate::nocode::audit_trail::AuditContext {
+                        action: crate::nocode::audit_trail::TRIGGER_ACTIONS.delete,
+                        actor_id: ctx.actor_id.filter(|s| !s.is_empty()).unwrap_or("0"),
+                        actor_custom: runtime.audit.actor_custom.as_deref(),
+                        reason: Some(reason.as_str()),
+                        request_id: runtime.audit.request_id.as_deref(),
+                    },
+                    depth: env.depth + 1,
+                };
+                match crate::nocode::services::data_delete_service::delete_route_in_tx(env.state, tx, &schema, delete).await {
+                    Ok(touched) => {
+                        let mut effects = env.effects();
+                        effects.touched_routes.push(route.to_string());
+                        effects.touched_routes.extend(touched);
+                    }
+                    Err(e) if optional && e.starts_with(crate::nocode::repositories::data_update_repo::NOT_FOUND_PREFIX) => {}
+                    Err(e) => return Err(wrap_error(&format!("delete_via_route '{}'", route), &e)),
+                }
+                Ok(item_opt)
+            }
+
+            // ── 11. Messages, sent by the outbox worker after the commit ─────────
+            "email" | "webhook" => {
+                let (def, url) = (&action.email, action.url.as_deref().unwrap_or(""));
+                for text in def.to.as_slice().iter().chain([&def.subject, &def.text, &def.html]) {
+                    ensure_sequences(tx, db_type.as_str(), runtime, text, ctx.parent_table, "").await?;
+                }
+                let route = crate::registry::route_of_table(ctx.parent_table).map_or_else(|| ctx.parent_table.to_string(), |(route, _)| route);
+                let event = action.event.as_deref().filter(|e| !e.trim().is_empty()).unwrap_or(&runtime.trigger_name).to_string();
+                let resolve = |token: &str| interpolate_string_full(token, ctx, Some(runtime), item_opt.as_ref());
+                if action_type == "email" {
+                    match def.render(&resolve)? {
+                        Some(job) => crate::nocode::outbox::enqueue_email_in_tx(tx, &route, &event, &job)
+                            .await
+                            .map_err(|e| format!("Error queueing e-mail: {}", e))?,
+                        None => log_output("WARN", "TRIGGER", &runtime.trigger_name, format!("e-mail of {} {} has no recipient", route, ctx.parent_pk), true),
+                    }
+                    return Ok(item_opt);
+                }
+                let url = crate::nocode::message::webhook_url(url, &resolve)?;
+                let body = match &action.body {
+                    Some(template) => {
+                        let mut body = Map::with_capacity(template.len());
+                        for (key, value) in template {
+                            body.insert(key.clone(), resolve_template_json(value, ctx, runtime, item_opt.as_ref())?);
+                        }
+                        Some(Value::Object(body))
+                    }
+                    None => None,
+                };
+                let what = crate::nocode::outbox::Event {
+                    route: &route,
+                    table: ctx.parent_table,
+                    event: &event,
+                    id: ctx.parent_pk,
+                    actor_id: ctx.actor_id,
+                    record: ctx.new_record,
+                    old_record: Some(ctx.old_record).filter(|r| !r.is_empty()),
+                };
+                let target = crate::nocode::outbox::Target { url: &url, headers: &action.headers, secret_env: action.secret_env.as_deref() };
+                crate::nocode::outbox::enqueue_direct_in_tx(tx, &what, &target, body)
+                    .await
+                    .map_err(|e| format!("Error queueing webhook: {}", e))?;
+                Ok(item_opt)
+            }
+
+            // ── 12. Raw/Parameterized SQL ────────────────────────────────────────
             "sql" => {
                 let stmt = action
                     .statement

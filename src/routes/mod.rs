@@ -585,6 +585,64 @@ async fn admin_run_schedule(
     }
 }
 
+// ── Admin: outbox ─────────────────────────────────────────────────────────────
+
+type QueryMap = web::Query<std::collections::HashMap<String, String>>;
+
+fn outbox_failed(e: anyhow::Error) -> HttpResponse {
+    crate::error::ApiError::respond_message(&format!("Error reading outbox: {}", e))
+}
+
+async fn admin_outbox_list(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    match crate::nocode::outbox::list(&state, &query).await {
+        Ok((rows, next)) => with_cursor(envelope("Success", rows.len(), Value::Array(rows)), next),
+        Err(e) => outbox_failed(e),
+    }
+}
+
+async fn admin_outbox_get(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>) -> HttpResponse {
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    match crate::nocode::outbox::get(&state, path.into_inner()).await {
+        Ok(Some(row)) => envelope("Success", 1, row),
+        Ok(None) => json_err(actix_web::http::StatusCode::NOT_FOUND, "Delivery not found"),
+        Err(e) => outbox_failed(e),
+    }
+}
+
+/// `POST /admin/outbox/replay` and `POST /admin/outbox/{id}/replay`.
+async fn admin_outbox_replay(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    let id = match req.match_info().get("id").map(str::parse::<i64>) {
+        None => None,
+        Some(Ok(id)) => Some(id),
+        Some(Err(_)) => return json_err(actix_web::http::StatusCode::NOT_FOUND, "Delivery not found"),
+    };
+    match crate::nocode::outbox::replay(&state, id, &query).await {
+        Ok(0) if id.is_some() => json_err(actix_web::http::StatusCode::NOT_FOUND, "No finished delivery with this id"),
+        Ok(n) => envelope(&format!("{} delivery(ies) queued again", n), n as usize, Value::Null),
+        Err(e) => outbox_failed(e),
+    }
+}
+
+async fn events_get(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    crate::nocode::events::open(state, caller_of(&req), query.get("entity").map_or("", String::as_str))
+}
+
+/// Add `X-Next-Cursor`, the `after` of the next page.
+fn with_cursor(mut res: HttpResponse, next: Option<i64>) -> HttpResponse {
+    if let Some(next) = next {
+        res.headers_mut().insert(actix_web::http::header::HeaderName::from_static("x-next-cursor"), next.into());
+    }
+    res
+}
+
 // ── Approvals ─────────────────────────────────────────────────────────────────
 
 fn envelope(message: &str, total: usize, data: Value) -> HttpResponse {
@@ -612,13 +670,7 @@ async fn tasks_get(state: web::Data<AppState>, req: HttpRequest, query: web::Que
     match crate::nocode::approval::inbox(&state, &claims, entity, number("after").unwrap_or(0), limit).await {
         Ok((tasks, next)) => {
             let total = tasks.len();
-            let mut res = envelope("Success", total, Value::Array(tasks));
-            if let Some(next) = next
-                && let Ok(v) = actix_web::http::header::HeaderValue::from_str(&next.to_string())
-            {
-                res.headers_mut().insert(actix_web::http::header::HeaderName::from_static("x-next-cursor"), v);
-            }
-            res
+            with_cursor(envelope("Success", total, Value::Array(tasks)), next)
         }
         Err(e) => e.respond(),
     }
@@ -809,6 +861,10 @@ pub fn configure_routes(
     cfg.service(web::resource("/admin/reload").route(web::post().to(admin_reload)));
     cfg.service(web::resource("/admin/migrate").route(web::post().to(admin_migrate)));
     cfg.service(web::resource("/admin/registry").route(web::get().to(admin_registry)));
+    cfg.service(web::resource("/admin/outbox").route(web::get().to(admin_outbox_list)));
+    cfg.service(web::resource("/admin/outbox/replay").route(web::post().to(admin_outbox_replay)));
+    cfg.service(web::resource("/admin/outbox/{id}").route(web::get().to(admin_outbox_get)));
+    cfg.service(web::resource("/admin/outbox/{id}/replay").route(web::post().to(admin_outbox_replay)));
     cfg.service(web::resource("/admin/schedules").route(web::get().to(admin_list_schedules)));
     cfg.service(web::resource("/admin/schedules/{name}/run").route(web::post().to(admin_run_schedule)));
     log_ep(do_log, "CORE ENDPOINT", "POST", host, &port_str, "admin/reload | admin/schedules/{name}/run");
@@ -844,6 +900,16 @@ pub fn configure_routes(
         );
     }
     log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "tasks | tasks/delegations");
+
+    // ── Change stream. An entity named `events` keeps its own endpoint. ───────
+    for name in ["events", "changes"] {
+        cfg.service(
+            web::resource(format!("/{}", name))
+                .guard(actix_web::guard::fn_guard(move |_| registry::schema(name).is_none()))
+                .route(web::get().to(events_get)),
+        );
+    }
+    log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "events");
 
     // ── Dynamic nocode routes (resolved per request from the registry) ────────
     // Specific prefixes first, then the two catch-alls.

@@ -462,6 +462,12 @@ fn default_looks_like_bare_literal(default: &str) -> bool {
     d.parse::<f64>().is_err()
 }
 
+const TRIGGER_ACTION_TYPES: &[&str] = &[
+    "lookup", "fetch", "accumulate", "sum", "iterate_detail", "loop_detail", "for_each_detail", "update", "decrement",
+    "insert", "create_record", "insert_batch", "create_records", "create_via_route", "update_via_route", "delete",
+    "delete_via_route", "email", "webhook", "sql",
+];
+
 fn lint_trigger_actions(
     ctx: &LintCtx<'_>,
     report: &mut LintReport,
@@ -525,7 +531,34 @@ fn lint_trigger_actions(
                 );
             }
         }
-        if action_type == "update_via_route" && action.id.as_deref().is_none_or(|i| i.trim().is_empty()) {
+        let what = format!("action_triggers '{}' action '{}'", trigger_name, label);
+        match action_type.as_str() {
+            "email" => action.email.lint().into_iter().for_each(|e| report.error(route, format!("{} {}", what, e))),
+            "webhook" => {
+                if let Err(e) = crate::nocode::message::webhook_url(action.url.as_deref().unwrap_or(""), &|_| String::new()) {
+                    report.error(route, format!("{} {}", what, e));
+                }
+            }
+            "delete" => {
+                if action.target_table.trim().is_empty() || action.filter.as_ref().is_none_or(|f| f.is_empty()) {
+                    report.error(route, format!("{} requires 'target_table' and a non-empty 'filter'", what));
+                }
+                if ctx.find_schema(&action.target_table).is_some_and(|t| !t.locked_when.is_empty() || !t.del.allowed_when.is_empty()) {
+                    report.warn(route, format!("{} deletes from '{}' directly and skips its locked_when / del.allowed_when; use delete_via_route to apply them", what, action.target_table));
+                }
+            }
+            "delete_via_route" => {
+                let target = action.route.as_deref().unwrap_or("");
+                if !ctx.schemas.contains_key(target) {
+                    report.error(route, format!("{} route '{}' is not a loaded route (routes.json)", what, target));
+                }
+            }
+            _ => {}
+        }
+        if !TRIGGER_ACTION_TYPES.contains(&action_type.as_str()) {
+            report.error(route, format!("action_triggers '{}' has unsupported action type '{}'", trigger_name, action.action_type));
+        }
+        if matches!(action_type.as_str(), "update_via_route" | "delete_via_route") && action.id.as_deref().is_none_or(|i| i.trim().is_empty()) {
             report.error(route, format!("action_triggers '{}' action '{}' requires 'id'", trigger_name, label));
         }
         if matches!(action_type.as_str(), "create_via_route" | "update_via_route") {
@@ -711,7 +744,7 @@ fn lint_webhooks(report: &mut LintReport, route: &str, schema: &TableSchema) {
             report.error(route, format!("webhooks[{}].url '{}' must start with http:// or https://", i, w.url));
         }
         if !matches!(w.event.as_str(), "on_create" | "on_update" | "on_delete" | "on_approval" | "*") {
-            report.error(route, format!("webhooks[{}].event '{}' must be on_create, on_update, on_delete, on_approval or *", i, w.event));
+            report.warn(route, format!("webhooks[{}].event '{}' is not on_create, on_update, on_delete, on_approval or *; only a schedule can send it", i, w.event));
         }
     }
 }
@@ -1454,6 +1487,9 @@ pub fn lint_schedules(
                     if !has_event && !has_url {
                         report.error(&label, format!("action[{}] webhook requires 'event' or 'url'", idx));
                     }
+                    if has_url && let Err(e) = crate::nocode::message::webhook_url(act.url.as_deref().unwrap_or(""), &|_| String::new()) {
+                        report.error(&label, format!("action[{}] webhook {}", idx, e));
+                    }
                     let has_table = !act.table.trim().is_empty();
                     if has_table && !has_url && !resolves(&act.table) {
                         report.error(&label, format!("action[{}] webhook table '{}' is not a configured entity", idx, act.table));
@@ -1465,6 +1501,24 @@ pub fn lint_schedules(
                         );
                     }
                 }
+                "delete" => {
+                    if !is_valid_identifier(act.table.trim()) {
+                        report.error(&label, format!("action[{}] delete has invalid table '{}'", idx, act.table));
+                    }
+                    if act.r#where.as_ref().is_none_or(|m| m.is_empty()) {
+                        report.error(&label, format!("action[{}] delete requires non-empty 'where'", idx));
+                    }
+                }
+                "create_via_route" => {
+                    let target = act.route.as_deref().unwrap_or("");
+                    if !schemas.contains_key(target) {
+                        report.error(&label, format!("action[{}] create_via_route route '{}' is not a loaded route", idx, target));
+                    }
+                    if act.body.is_none() {
+                        report.error(&label, format!("action[{}] create_via_route requires 'body'", idx));
+                    }
+                }
+                "email" => act.email.lint().into_iter().for_each(|e| report.error(&label, format!("action[{}] email {}", idx, e))),
                 "insert" => {
                     if act.table.trim().is_empty() || !is_valid_identifier(act.table.trim()) {
                         report.error(&label, format!("action[{}] insert has invalid table '{}'", idx, act.table));

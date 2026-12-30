@@ -152,9 +152,12 @@ pub struct Webhook {
     #[serde(default)]
     pub event: String,
     pub url: String,
-    /// Extra HTTP headers (e.g. a shared secret) sent with every delivery.
+    /// Extra HTTP headers sent with every delivery.
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// Environment variable with the signing secret (default: `WEBHOOK_SECRET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<String>,
 }
 
 fn default_schedule_timezone() -> String {
@@ -211,13 +214,13 @@ pub struct ScheduleDef {
 /// Single action inside a [`ScheduleDef`].
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ScheduleAction {
-    /// `"update"` | `"webhook"` | `"insert"` | `"sql"`
+    /// `"update"` | `"delete"` | `"insert"` | `"create_via_route"` | `"webhook"` | `"email"` | `"sql"`
     #[serde(default, rename = "type")]
     pub action_type: String,
     /// Target table (used by `update`, `insert`, and optional entity override for `webhook`).
     #[serde(default, alias = "target_table", alias = "entity")]
     pub table: String,
-    /// Equality filter map for `update` (e.g. `{ "id": "{row.id}" }`).
+    /// Equality filter map for `update` and `delete` (e.g. `{ "id": "{row.id}" }`).
     #[serde(default, rename = "where", alias = "filter")]
     pub r#where: Option<serde_json::Map<String, serde_json::Value>>,
     /// Column assignments for `update` (e.g. `{ "status": "OVERDUE" }`).
@@ -235,6 +238,18 @@ pub struct ScheduleAction {
     /// Optional extra HTTP headers when `url` is specified directly.
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// Environment variable with the signing secret of `url`.
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    /// Route whose POST pipeline creates the record (`create_via_route`).
+    #[serde(default)]
+    pub route: Option<String>,
+    /// Request body for `route`, or the payload of a `webhook` with `url`.
+    #[serde(default)]
+    pub body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `to`, `cc`, `subject` and `text`, `html` or `template` of an `email`.
+    #[serde(flatten)]
+    pub email: crate::nocode::message::EmailDef,
     /// Parameterized SQL statement for `type: "sql"`.
     #[serde(default)]
     pub statement: Option<String>,
@@ -282,7 +297,8 @@ pub struct TriggerCondition {
 pub struct TriggerAction {
     #[serde(default)]
     pub name: Option<String>,
-    /// Action type: "iterate_detail", "update", "insert", "insert_batch", "create_via_route", "update_via_route", "sql"
+    /// Action type: "iterate_detail", "update", "insert", "insert_batch", "create_via_route", "update_via_route",
+    /// "delete", "delete_via_route", "email", "webhook", "sql"
     #[serde(default, rename = "type")]
     pub action_type: String,
     /// Target table
@@ -333,13 +349,13 @@ pub struct TriggerAction {
     /// Whether lookup is optional (if false/omitted, failure returns error and aborts tx)
     #[serde(default)]
     pub optional: Option<bool>,
-    /// Route whose POST pipeline creates the record (for type "create_via_route")
+    /// Route whose pipeline is used (for the types "*_via_route")
     #[serde(default)]
     pub route: Option<String>,
-    /// Key of the record to update (for type "update_via_route"), e.g. "{parent.po_id}"
+    /// Key of the record (for types "update_via_route" and "delete_via_route"), e.g. "{parent.po_id}"
     #[serde(default)]
     pub id: Option<String>,
-    /// Request body template for `route`, may contain `details[]` arrays
+    /// Request body template for `route`, may contain `details[]` arrays; payload of a "webhook"
     #[serde(default)]
     pub body: Option<serde_json::Map<String, serde_json::Value>>,
     /// Also apply the caller's rules.json access / allowed_fields for `POST /<route>` (or `PUT`)
@@ -348,6 +364,20 @@ pub struct TriggerAction {
     /// Columns written back to the triggering record (e.g. { "capa_no": "{capa.id}" })
     #[serde(default)]
     pub then_set_parent: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Target of a "webhook"; tokens may follow the host
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Environment variable with the signing secret of `url`
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    /// Event name in the payload of a "webhook" (default: the trigger's name)
+    #[serde(default)]
+    pub event: Option<String>,
+    /// `to`, `cc`, `subject` and `text`, `html` or `template` of an "email"
+    #[serde(flatten)]
+    pub email: crate::nocode::message::EmailDef,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]

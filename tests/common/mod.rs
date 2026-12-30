@@ -92,6 +92,8 @@ pub struct Spec {
     pub rules: Value,
     /// Extra keys merged into `routes.json`.
     pub routes_extra: Value,
+    /// Further files below `LOC_CONFIG`.
+    pub files: Vec<(&'static str, String)>,
     /// Extra environment; overrides the defaults.
     pub env: Vec<(&'static str, String)>,
 }
@@ -181,6 +183,12 @@ impl TestServer {
         std::fs::write(cfg.join("rules.json"), rules.to_string()).unwrap();
         for (route, schema) in &spec.entities {
             std::fs::write(cfg.join("entity").join(format!("{route}.json")), schema.to_string()).unwrap();
+        }
+
+        for (path, text) in &spec.files {
+            let path = cfg.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
 
         let db = fresh_db(&dir).await;
