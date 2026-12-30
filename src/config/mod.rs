@@ -62,7 +62,7 @@ impl Default for LoadedConfig {
         LoadedConfig {
             config: crate::model::Config {
                 routes: vec![],
-                route_publics: std::collections::HashSet::new(),
+                route_publics: vec![],
                 converter_token: crate::auth::ClaimsConverter::default(),
                 schedules: vec![],
             },

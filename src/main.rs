@@ -104,8 +104,12 @@ async fn main() -> anyhow::Result<()> {
         return Err(anyhow::anyhow!("missing .env (run `flx-nocode-api init`)"));
     }
 
-    let secret_key = env::var("SECRET_KEY").expect("SECRET_KEY must be set");
-    let encrypt_key = env::var("ENCRYPT_KEY").expect("ENCRYPT_KEY must be set");
+    let key = |name: &str| {
+        let value = env::var(name).unwrap_or_default();
+        flx_nocode_api::startup::check_key(name, &value).map(|()| value).map_err(anyhow::Error::msg)
+    };
+    let secret_key = key("SECRET_KEY")?;
+    let encrypt_key = key("ENCRYPT_KEY")?;
 
     // ── Ensure config directory + core entities (embedded, no network) ───────
     let config_location = CONFIG_LOCATION.as_str();

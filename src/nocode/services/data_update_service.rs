@@ -7,7 +7,7 @@ use super::web_err;
 use crate::AppState;
 use crate::audit::{AuditEntry, write_audit};
 use crate::auth::{Claims, check_access, get_user_info_from_token};
-use crate::crypt::{encrypt, is_encrypted_string};
+use crate::crypt::protect_column;
 use crate::database::state::DbParam;
 use crate::helpers::get_client_ip;
 use crate::model::{ReferenceForeignKey, TableSchema, WebResponse};
@@ -48,7 +48,7 @@ pub async fn process_update_request(
     // Auth Check — single mutable `claims` so the id propagates out of the if-block.
     let mut claims = Claims::default();
     let actor_id_opt: Option<String>;
-    let auth_required = state.require_auth && !state.is_public_route(route);
+    let auth_required = !state.is_anonymous(route, req.method().as_str());
 
     if auth_required {
         claims = match get_user_info_from_token(req, state.clone()) {
@@ -150,7 +150,6 @@ pub async fn process_update_request(
     let mut update_fields: Vec<(String, InsertValue)> = Vec::new();
     let mut patch_fields = serde_json::Map::new();
     let mut fk_checks: Vec<(String, String, String, String, String)> = Vec::new();
-    let mut password_override: Option<String> = None;
 
     if let Some(body_obj) = body.as_object() {
         for column in table_schema.put.columns.iter() {
@@ -249,16 +248,12 @@ pub async fn process_update_request(
             }
 
             // Encrypt
-            let value_for_db = if col.encrypt && !is_encrypted_string(&str_value) {
-                let enc = encrypt(state.encrypt_key.clone(), str_value.clone());
-                if route == "flx_users" && clean_column == "password" {
-                    password_override = Some(enc.clone());
+            let value_for_db = if col.encrypt {
+                match protect_column(&state.encrypt_key, &table_schema.table, clean_column, &str_value) {
+                    Ok(v) => v,
+                    Err(e) => return server_error(e),
                 }
-                enc
             } else {
-                if col.encrypt && route == "flx_users" && clean_column == "password" {
-                    password_override = Some(str_value.clone());
-                }
                 str_value.clone()
             };
 
@@ -476,8 +471,8 @@ pub async fn process_update_request(
                             }
 
                             let encrypt_col = col_def_opt.map(|c| c.encrypt).unwrap_or(false);
-                            let value_for_db = if encrypt_col && !str_val.is_empty() && !is_encrypted_string(&str_val) {
-                                encrypt(state.encrypt_key.clone(), str_val.clone())
+                            let value_for_db = if encrypt_col {
+                                protect_column(&state.encrypt_key, &detail_schema.table, col_name, &str_val)?
                             } else {
                                 str_val.clone()
                             };
@@ -590,8 +585,11 @@ pub async fn process_update_request(
                                 continue;
                             }
 
-                            let value_for_db = if col_def.encrypt && !str_val.is_empty() && !is_encrypted_string(&str_val) {
-                                encrypt(state.encrypt_key.clone(), str_val.clone())
+                            let value_for_db = if col_def.encrypt {
+                                match protect_column(&state.encrypt_key, &detail_schema.table, col_name, &str_val) {
+                                    Ok(v) => v,
+                                    Err(e) => return server_error(e),
+                                }
                             } else {
                                 str_val.clone()
                             };
@@ -745,7 +743,6 @@ pub async fn process_update_request(
         update_fields,
         patch_fields,
         fk_checks,
-        password_override,
         prepared_details,
         &body,
         auth_token,

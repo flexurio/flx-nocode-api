@@ -6,7 +6,7 @@ use crate::storage::ast::{Filter as QF, Val as QV};
 use crate::storage::sql_store::{SqlStore, InsertValue, UniqueCheck};
 use crate::database::state::DbParam;
 use crate::log::{log_output, log_output_lazy};
-use crate::nocode::pk_utils::{build_pk_filter, parse_pk_values};
+use crate::nocode::pk_utils::{parse_pk_values, pk_filter};
 
 pub fn dbparam_from_value_and_type(val: &Value, meta: Option<&Column>) -> DbParam {
     if let Some(m) = meta {
@@ -396,10 +396,8 @@ pub async fn validate_unique_constraints_batch_put(
     indexes: &[Index],
     columns_meta: &[Column],
     effective_values: &serde_json::Map<String, Value>,
-    pk_info: (&str, DbParam),
+    own_key: &[(String, DbParam)],
 ) -> Result<(), String> {
-    let (pk_name, ref pk_param) = pk_info;
-    
     let mut unique_checks: Vec<UniqueCheck> = Vec::new();
      for ix in indexes.iter().filter(|ix| ix.unique) {
         if !ix.columns.iter().any(|c| effective_values.contains_key(c)) {
@@ -429,7 +427,7 @@ pub async fn validate_unique_constraints_batch_put(
     let (union_sql, params) = ds.preview_validate_unique_batch(
         table,
         &unique_checks,
-        Some((pk_name, pk_param.clone()))
+        own_key,
     ).map_err(|e| format!("Error building unique check query: {}", e))?;
 
     if *crate::ISDEBUG { log_output("QUERY", "UNIQUE BATCH", "PUT", union_sql.clone(), true); }
@@ -921,7 +919,6 @@ pub async fn perform_update(
     update_fields: Vec<(String, InsertValue)>,
     mut patch_fields: serde_json::Map<String, Value>,
     fk_checks: Vec<(String, String, String, String, String)>,
-    password_override: Option<String>,
     mut prepared_details: Vec<PreparedDetailUpdateBatch>,
     body: &Value,
     auth_token: Option<String>,
@@ -930,21 +927,15 @@ pub async fn perform_update(
     transition_caller: TransitionCaller<'_>,
     audit_ctx: crate::nocode::audit_trail::AuditContext<'_>,
 ) -> Result<(String, i32, Value), String> {
-    // Handling password-only update for flx_users
-    if route == "flx_users" && password_override.is_some() && table_schema.put.columns.len() == 1 {
-        // [Logic for password override specific update]
-    }
-
     // Compile AST update (Pre-check)
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-    let pk_values = parse_pk_values(id_raw);
-    let mut filter = build_pk_filter(&table_schema.primary_key.columns, &pk_values)?;
-    
+    let mut filter = pk_filter(table_schema, id_raw)?;
+
     // Ensure not deleted
     if table_schema.columns.iter().any(|c| c.name == "deleted_at") {
         filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
     }
-    
+
     match ds.preview_update_with(&table_schema.table, Some(&filter), &update_fields) {
         Ok((s_sql, params_compiled)) => {
             if *crate::ISDEBUG {
@@ -958,11 +949,6 @@ pub async fn perform_update(
     // Transaction
     let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
     
-    let pk_cols = &table_schema.primary_key.columns;
-    let pk_col_first = pk_cols.first().cloned().unwrap_or_else(|| "id".to_string());
-    let pk_meta = table_schema.columns.iter().find(|c| c.name == pk_col_first);
-    let pk_param = if let Some(m) = pk_meta { dbparam_from_value_and_type(&serde_json::json!(id_raw), Some(m)) } else { DbParam::Str(id_raw.to_string()) };
-
     // Fetch pre-update record state for triggers, state machine, and conditional evaluation
     let mut old_record: serde_json::Map<String, Value> = serde_json::Map::new();
     // Lock the row for the rest of the transaction so two concurrent updates
@@ -972,6 +958,7 @@ pub async fn perform_update(
     let built_select_current = crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str());
     // A failed fetch must not be ignored: an empty `old_record` makes the
     // state-machine and `locked_when` guards below pass vacuously.
+    let own_key_params = pk_params.clone();
     match tx.raw_sql(&built_select_current, pk_params).await {
         Ok(rows) => {
             if let Some(Value::Object(map)) = rows.into_iter().next() {
@@ -982,6 +969,12 @@ pub async fn perform_update(
             let _ = tx.rollback().await;
             return Err(format!("Error reading current record: {}", e));
         }
+    }
+
+    // A missing or soft-deleted row is a 404 whatever the guards below would say.
+    if old_record.is_empty() || old_record.get("deleted_at").is_some_and(|v| !v.is_null()) {
+        let _ = tx.rollback().await;
+        return Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw));
     }
 
     // 0. Optimistic locking on a `version` column (if the entity has one).
@@ -1113,36 +1106,19 @@ pub async fn perform_update(
         let affected: Vec<&Index> = table_schema.indexes.iter().filter(|ix| ix.unique && ix.columns.iter().any(|c| patch_fields.contains_key(c))).collect();
         
         if !affected.is_empty() {
-            // Fetch missing values
-            use std::collections::HashSet;
-            let mut needed: HashSet<String> = HashSet::new();
-            for ix in &affected {
-                 for c in &ix.columns {
-                     if !patch_fields.contains_key(c) { needed.insert(c.clone()); }
-                 }
-            }
-
+            // Index columns the request leaves alone keep their (locked) current value.
             let mut effective_values = patch_fields.clone();
-            if !needed.is_empty() {
-                let cols: Vec<String> = needed.iter().cloned().collect();
-                let select_sql = format!("SELECT {} FROM {} WHERE {} = ?", cols.join(","), table_schema.table, pk_col_first);
-                
-                match tx.raw_sql(&select_sql, vec![pk_param.clone()]).await {
-                     Ok(rows) => {
-                         if let Some(row) = rows.first() {
-                             for c in cols {
-                                 if let Some(v) = row.get(&c) { effective_values.insert(c.clone(), v.clone()); }
-                             }
-                         }
-                     }
-                     Err(e) => {
-                         let _ = tx.rollback().await;
-                         return Err(format!("Error preloading values for unique check: {}", e));
-                     }
+            for c in affected.iter().flat_map(|ix| &ix.columns) {
+                if !effective_values.contains_key(c)
+                    && let Some(v) = old_record.get(c)
+                {
+                    effective_values.insert(c.clone(), v.clone());
                 }
             }
-            
-            if let Err(msg) = validate_unique_constraints_batch_put(state, &mut *tx, &table_schema.table, &table_schema.indexes, &table_schema.columns, &effective_values, (&pk_col_first, pk_param)).await {
+            let own_key: Vec<(String, DbParam)> =
+                table_schema.primary_key.columns.iter().cloned().zip(own_key_params.clone()).collect();
+
+            if let Err(msg) = validate_unique_constraints_batch_put(state, &mut *tx, &table_schema.table, &table_schema.indexes, &table_schema.columns, &effective_values, &own_key).await {
                  let _ = tx.rollback().await;
                  return Err(msg);
             }
@@ -1152,7 +1128,7 @@ pub async fn perform_update(
     // Ensure path PK columns (and `id`) are available to `{request.*}` placeholders
     // even when the PUT/PATCH JSON body omits them.
     let formula_body: std::borrow::Cow<'_, Value> = {
-        let pk_vals = parse_pk_values(id_raw);
+        let pk_vals = parse_pk_values(id_raw, table_schema.primary_key.columns.len());
         let needs_pk = body.as_object().is_some_and(|m| {
             !m.contains_key("id")
                 || table_schema
@@ -1214,8 +1190,7 @@ pub async fn perform_update(
     }
 
     // Execute Update
-    let pk_values = parse_pk_values(id_raw);
-    let mut filter = build_pk_filter(&table_schema.primary_key.columns, &pk_values)?;
+    let mut filter = pk_filter(table_schema, id_raw)?;
 
     // Ensure not deleted
     if table_schema.columns.iter().any(|c| c.name == "deleted_at") {
@@ -1245,8 +1220,7 @@ pub async fn perform_update(
              // with `CURRENT_TIMESTAMP` inside the same transaction.
              if let Some((ref at_col, ref iso)) = pg_timestamp_at_col {
                  let ds_pg = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-                 let pk_vals_pg = parse_pk_values(id_raw);
-                 if let Ok(pk_f) = build_pk_filter(&table_schema.primary_key.columns, &pk_vals_pg)
+                 if let Ok(pk_f) = pk_filter(table_schema, id_raw)
                      && let Ok((pg_sql, pg_params)) = ds_pg.preview_update_with(
                          &table_schema.table,
                          Some(&pk_f),
@@ -1568,8 +1542,6 @@ mod transition_role_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::ast::Val as QV;
-    use crate::nocode::pk_utils::{build_pk_filter, parse_pk_values};
 
     #[test]
     fn test_detail_update_strategy_parse() {
@@ -1581,76 +1553,6 @@ mod tests {
         assert_eq!(DetailUpdateStrategy::from_opt(Some("append")), DetailUpdateStrategy::Append);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("Append")), DetailUpdateStrategy::Append);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("unknown")), DetailUpdateStrategy::Replace);
-    }
-
-    #[test]
-    fn test_parse_pk_values_repo_uses_shared_util() {
-        assert_eq!(parse_pk_values("123"), vec!["123"]);
-        assert_eq!(parse_pk_values("123~456"), vec!["123", "456"]);
-        assert_eq!(parse_pk_values("abc~def~ghi"), vec!["abc", "def", "ghi"]);
-    }
-
-    #[test]
-    fn test_build_pk_filter_single() {
-        let pk_cols = vec!["id".to_string()];
-        let pk_vals = vec!["1".to_string()];
-        let filter = build_pk_filter(&pk_cols, &pk_vals).unwrap();
-        
-        match filter {
-            QF::Eq(col, val) => {
-                assert_eq!(col, "id");
-                if let QV::Str(v) = val {
-                    assert_eq!(v, "1");
-                } else {
-                    panic!("Expected QV::Str");
-                }
-            },
-            _ => panic!("Expected QF::Eq"),
-        }
-    }
-
-    #[test]
-    fn test_build_pk_filter_composite() {
-        let pk_cols = vec!["id1".to_string(), "id2".to_string()];
-        let pk_vals = vec!["1".to_string(), "2".to_string()];
-        let filter = build_pk_filter(&pk_cols, &pk_vals).unwrap();
-
-        match filter {
-            QF::And(filters) => {
-                assert_eq!(filters.len(), 2);
-                match &filters[0] {
-                    QF::Eq(col, val) => {
-                        assert_eq!(col, "id1");
-                        if let QV::Str(v) = val {
-                            assert_eq!(v, "1");
-                        } else {
-                            panic!("Expected QV::Str");
-                        }
-                    },
-                    _ => panic!("Expected QF::Eq"),
-                }
-                match &filters[1] {
-                    QF::Eq(col, val) => {
-                        assert_eq!(col, "id2");
-                        if let QV::Str(v) = val {
-                            assert_eq!(v, "2");
-                        } else {
-                            panic!("Expected QV::Str");
-                        }
-                    },
-                    _ => panic!("Expected QF::Eq"),
-                }
-            },
-            _ => panic!("Expected QF::And"),
-        }
-    }
-
-    #[test]
-    fn test_build_pk_filter_mismatch() {
-        let pk_cols = vec!["id1".to_string()];
-        let pk_vals = vec!["1".to_string(), "2".to_string()];
-        let result = build_pk_filter(&pk_cols, &pk_vals);
-        assert!(result.is_err());
     }
 
     #[test]

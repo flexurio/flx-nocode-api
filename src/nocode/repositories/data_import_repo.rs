@@ -1,32 +1,6 @@
 use crate::model::TableSchema;
 use crate::storage::sql_store::{SqlStore, InsertValue};
-use crate::storage::ast::{Query as Q, Filter as F};
 use crate::AppState;
-
-// Max ID calculation
-pub async fn calculate_max_id(
-    state: &AppState,
-    table_schema: &TableSchema,
-    prefix: &str,
-) -> String {
-    // SQL path: allow COALESCE(MAX(id), 0) projection
-    let id_find = prefix;
-    // Construct query to find max ID with specific prefix
-    let q = Q::from(table_schema.table.clone())
-        .select(["COALESCE(MAX(id), 0) as max_id"])
-        .r#where(F::Like("id".into(), format!("%{}%", id_find)));
-        
-    match state.store.query(&q).await {
-        Ok(rows) if !rows.is_empty() => {
-            let v = rows[0].get("max_id");
-            if let Some(s) = v.and_then(|x| x.as_str()) { s.to_string() }
-            else if let Some(n) = v.and_then(|x| x.as_i64()) { n.to_string() }
-            else if let Some(f) = v.and_then(|x| x.as_f64()) { f.to_string() }
-            else { "0".to_string() }
-        }
-        _ => "0".to_string(),
-    }
-}
 
 /// Insert rows one by one and return each row's generated primary key
 /// (`RETURNING` / `OUTPUT INSERTED` / MySQL `LAST_INSERT_ID()`). Used instead of

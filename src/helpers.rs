@@ -36,15 +36,97 @@ static UPLOAD_EXT_ALLOW: Lazy<Option<HashSet<String>>> = Lazy::new(|| {
             .collect()
     })
 });
-// Trust X-Forwarded-For / X-Real-IP for client IP resolution (rate limiting,
-// IP allowlists). Defaults to true to preserve existing behavior; set to
-// "0"/"false" when the app is NOT behind a trusted reverse proxy, since an
-// untrusted client can otherwise spoof these headers to bypass IP-based limits.
+// Trust X-Forwarded-For / X-Real-IP for client IP resolution (rate limiting, IP
+// allowlists, audit). Off by default: without a reverse proxy in front, any
+// client can put any address in these headers.
 static TRUST_PROXY_HEADERS: Lazy<bool> = Lazy::new(|| {
     std::env::var("TRUST_PROXY_HEADERS")
-        .map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true)
+        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 });
+/// Addresses / CIDR ranges of the reverse proxies (`TRUSTED_PROXIES`). Empty = the
+/// directly connected peer is the only proxy.
+static TRUSTED_PROXIES: Lazy<Vec<String>> = Lazy::new(|| {
+    std::env::var("TRUSTED_PROXIES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+});
+
+/// Does `ip` equal `rule` or fall inside it when `rule` is a CIDR range?
+/// IPv4-mapped IPv6 addresses are compared as IPv4.
+pub fn ip_matches(ip: &str, rule: &str) -> bool {
+    use std::net::IpAddr;
+    let parse = |s: &str| s.trim().parse::<IpAddr>().ok().map(|a| a.to_canonical());
+    let (net, bits) = match rule.split_once('/') {
+        Some((net, bits)) => match bits.trim().parse::<u32>() {
+            Ok(b) => (net, Some(b)),
+            Err(_) => return false,
+        },
+        None => (rule, None),
+    };
+    let same_prefix = |a: u128, b: u128, width: u32| {
+        let bits = bits.unwrap_or(width);
+        bits <= width && (bits == 0 || (a ^ b) >> (width - bits) == 0)
+    };
+    match (parse(ip), parse(net)) {
+        (Some(IpAddr::V4(a)), Some(IpAddr::V4(b))) => same_prefix(a.to_bits().into(), b.to_bits().into(), 32),
+        (Some(IpAddr::V6(a)), Some(IpAddr::V6(b))) => same_prefix(a.to_bits(), b.to_bits(), 128),
+        _ => false,
+    }
+}
+
+/// Client address behind trusted proxies. Each proxy appends the address it saw,
+/// so the chain is read from the right: the first hop that is not one of our
+/// proxies is the client. Everything left of it was written by the client.
+fn resolve_client_ip(peer: &str, forwarded_for: &str, real_ip: Option<&str>, proxies: &[String]) -> String {
+    let is_proxy = |ip: &str| proxies.iter().any(|p| ip_matches(ip, p));
+    if !proxies.is_empty() && !is_proxy(peer) {
+        return peer.to_string();
+    }
+    let mut hops = forwarded_for.split(',').map(str::trim).filter(|s| !s.is_empty()).rev().peekable();
+    if hops.peek().is_none() {
+        return real_ip.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(peer).to_string();
+    }
+    let mut last = peer;
+    for hop in hops {
+        last = hop;
+        if !is_proxy(hop) {
+            break;
+        }
+    }
+    last.to_string()
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::{ip_matches, resolve_client_ip};
+
+    #[test]
+    fn cidr() {
+        assert!(ip_matches("10.1.2.3", "10.0.0.0/8"));
+        assert!(!ip_matches("11.1.2.3", "10.0.0.0/8"));
+        assert!(ip_matches("10.1.2.3", "10.1.2.3"));
+        assert!(ip_matches("::ffff:10.1.2.3", "10.1.2.3"));
+        assert!(ip_matches("2001:db8::1", "2001:db8::/32"));
+        assert!(ip_matches("1.2.3.4", "0.0.0.0/0"));
+        assert!(!ip_matches("1.2.3.4", "1.2.3.4/33"));
+        assert!(!ip_matches("unknown", "0.0.0.0/0"));
+    }
+
+    #[test]
+    fn spoofed_hops_are_ignored() {
+        let none: Vec<String> = vec![];
+        assert_eq!(resolve_client_ip("10.0.0.1", "1.1.1.1, 9.9.9.9", None, &none), "9.9.9.9");
+        let proxies = vec!["10.0.0.0/8".to_string()];
+        assert_eq!(resolve_client_ip("10.0.0.1", "1.1.1.1, 9.9.9.9, 10.0.0.2", None, &proxies), "9.9.9.9");
+        assert_eq!(resolve_client_ip("8.8.8.8", "1.1.1.1", Some("1.1.1.1"), &proxies), "8.8.8.8");
+        assert_eq!(resolve_client_ip("10.0.0.1", "", Some("7.7.7.7"), &proxies), "7.7.7.7");
+        assert_eq!(resolve_client_ip("10.0.0.1", "", None, &proxies), "10.0.0.1");
+    }
+}
 
 pub fn cetak_label(host: String, port: u16) {
     // print version from cargo.toml
@@ -113,37 +195,31 @@ pub fn split_column_operator(key: &str, s_table: &str, value: &str) -> (String, 
     (column, operator, value)
 }
 
-// Extract client IP reliably (supports proxies) with safe fallbacks
+/// Client IP of a request: the socket peer, or the address reported by a trusted
+/// reverse proxy when `TRUST_PROXY_HEADERS=true` (see [`resolve_client_ip`]).
 pub fn get_client_ip(req: &actix_web::HttpRequest) -> String {
-    // Proxy headers are client-controlled unless a trusted reverse proxy overwrites
-    // them, so honoring them without TRUST_PROXY_HEADERS lets a client spoof its
-    // apparent IP and bypass IP-based rate limits / whitelists.
-    if *TRUST_PROXY_HEADERS {
-        // Check common proxy headers first (take the first IP when multiple)
-        if let Some(ip) = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|v| v.split(',').map(|s| s.trim()).find(|s| !s.is_empty()))
-        {
-            return ip.to_string();
-        }
-        if let Some(real) = req
-            .headers()
-            .get("x-real-ip")
-            .and_then(|h| h.to_str().ok())
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-        {
-            return real.to_string();
-        }
+    let peer = req.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".to_string());
+    if !*TRUST_PROXY_HEADERS {
+        return peer;
     }
-
-    // Fallback to peer_addr
-    req.peer_addr()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+    // A client may send its own X-Forwarded-For line; the proxy's line comes last.
+    let forwarded: Vec<&str> =
+        req.headers().get_all("x-forwarded-for").filter_map(|h| h.to_str().ok()).collect();
+    let real_ip = req.headers().get("x-real-ip").and_then(|h| h.to_str().ok());
+    resolve_client_ip(&peer, &forwarded.join(","), real_ip, &TRUSTED_PROXIES)
 }
+
+/// HTTP client for calls configured in entity files (`API:` formulas, id endpoints):
+/// bounded in time (`OUTBOUND_HTTP_TIMEOUT_SECS`, default 10) and never redirected,
+/// so a target cannot bounce the caller's token to another host.
+pub static OUTBOUND_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
+    let secs = std::env::var("OUTBOUND_HTTP_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10u64).max(1);
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("HTTP client")
+});
 
 pub fn operator_query(symbol: &str) -> String {
     let operator = match symbol {
@@ -198,8 +274,79 @@ pub fn escape_like(value: &str) -> String {
     out
 }
 
-// create function convert MultiPart to Json with security and memory optimizations
-pub async fn multipart_to_json(mut multipart: Multipart) -> Result<Value, actix_web::Error> {
+/// Sortable, unguessable file name: UTC timestamp and 80 random bits.
+fn new_file_id() -> String {
+    let random: [u8; 10] = rand::random();
+    let hex: String = random.iter().map(|b| format!("{:02x}", b)).collect();
+    format!("{}{}", chrono::Utc::now().format("%Y%m%d%H%M%S"), hex)
+}
+
+/// Reject content whose signature is a type outside the allow-lists. Text formats
+/// have no signature and pass (their declared type was checked already).
+fn check_sniffed_type(head: &[u8], allowed_ext: Option<&HashSet<String>>) -> Result<(), actix_web::Error> {
+    let Some(kind) = infer::get(head) else { return Ok(()) };
+    if !is_safe_mime_type(kind.mime_type()) {
+        return Err(actix_web::error::ErrorBadRequest("Detected MIME not allowed"));
+    }
+    if allowed_ext.is_some_and(|allow| !allow.contains(&kind.extension().to_lowercase())) {
+        return Err(actix_web::error::ErrorBadRequest("Detected extension not allowed"));
+    }
+    Ok(())
+}
+
+/// Store an upload under `path`, which must not exist yet.
+async fn save_upload(
+    field: &mut actix_multipart::Field,
+    path: &std::path::Path,
+    max_size: usize,
+    allowed_ext: Option<&HashSet<String>>,
+) -> Result<(), actix_web::Error> {
+    const SNIFF: usize = 8192;
+    let io_err = |what: &str, e: std::io::Error| {
+        log_output("ERROR", "UPLOAD", what, e.to_string(), true);
+        actix_web::error::ErrorInternalServerError("Could not store the file")
+    };
+    let mut head: Vec<u8> = Vec::with_capacity(SNIFF);
+    let mut file: Option<tokio::fs::File> = None;
+    let mut total = 0usize;
+    loop {
+        let chunk = field.next().await.transpose()?;
+        let done = chunk.is_none();
+        let data = chunk.unwrap_or_default();
+        total += data.len();
+        if total > max_size {
+            return Err(actix_web::error::ErrorPayloadTooLarge("File too large"));
+        }
+        if let Some(f) = &mut file {
+            f.write_all(&data).await.map_err(|e| io_err("write", e))?;
+        } else {
+            // Nothing reaches the disk before the content type is known.
+            head.extend_from_slice(&data);
+            if done || head.len() >= SNIFF {
+                check_sniffed_type(&head, allowed_ext)?;
+                let mut f = tokio::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(path)
+                    .await
+                    .map_err(|e| io_err("open", e))?;
+                f.write_all(&head).await.map_err(|e| io_err("write", e))?;
+                file = Some(f);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if let Some(mut f) = file {
+        f.flush().await.map_err(|e| io_err("flush", e))?;
+    }
+    Ok(())
+}
+
+/// Multipart form as a JSON object. Files are stored as described by `LOC_IMAGE`;
+/// with `allow_files = false` a file part is an error.
+pub async fn multipart_to_json(mut multipart: Multipart, allow_files: bool) -> Result<Value, actix_web::Error> {
     let mut json_data = json!({});
     // Limits (configurable via env; cached at process start — see statics above)
     let max_file_size: usize = *UPLOAD_MAX_FILE_SIZE;
@@ -232,6 +379,9 @@ pub async fn multipart_to_json(mut multipart: Multipart) -> Result<Value, actix_
             .as_ref()
             .and_then(|cd| cd.get_filename())
         {
+            if !allow_files {
+                return Err(actix_web::error::ErrorBadRequest("Files are not accepted here"));
+            }
             file_count += 1;
             if file_count > max_files {
                 return Err(actix_web::error::ErrorPayloadTooLarge("Too many files"));
@@ -280,23 +430,7 @@ pub async fn multipart_to_json(mut multipart: Multipart) -> Result<Value, actix_
                     }
                     buffer.extend_from_slice(&data);
                 }
-                if let Some(kind) = infer::get(&sniff_buf) {
-                    let detected = kind.mime_type();
-                    if !is_safe_mime_type(detected) {
-                        return Err(actix_web::error::ErrorBadRequest(
-                            "Detected MIME not allowed",
-                        ));
-                    }
-                    // if allowed_ext is set, ensure detected extension is allowed
-                    if let Some(ref allow) = allowed_ext {
-                        let ext = kind.extension();
-                        if !allow.contains(&ext.to_lowercase()) {
-                            return Err(actix_web::error::ErrorBadRequest(
-                                "Detected extension not allowed",
-                            ));
-                        }
-                    }
-                }
+                check_sniffed_type(&sniff_buf, allowed_ext.as_ref())?;
                 let base64_data = base64::engine::general_purpose::STANDARD.encode(&buffer);
                 let data_uri = format!("data:{};base64,{}", client_mime, base64_data);
                 json_data[field_name] = json!(data_uri);
@@ -304,7 +438,15 @@ pub async fn multipart_to_json(mut multipart: Multipart) -> Result<Value, actix_
                 // Stream to disk under LOC_STATIC/<LOC_IMAGE>
                 let static_root =
                     std::env::var("LOC_STATIC").unwrap_or_else(|_| "static".to_string());
-                let file_rel = format!("{}/{}", image_storage.trim_matches('/'), safe_name);
+                // The client's name only contributes its extension: two uploads of
+                // `photo.jpg` must not overwrite each other.
+                let ext = std::path::Path::new(&safe_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .filter(|e| e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                let file_rel = format!("{}/{}{}", image_storage.trim_matches('/'), new_file_id(), ext);
                 let file_path = std::path::Path::new(&static_root).join(&file_rel);
 
                 // Ensure directory
@@ -317,66 +459,9 @@ pub async fn multipart_to_json(mut multipart: Multipart) -> Result<Value, actix_
                     return Err(actix_web::error::ErrorBadRequest("Invalid file path"));
                 }
 
-                let mut f = match tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&file_path)
-                    .await
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        return Err(actix_web::error::ErrorInternalServerError(format!(
-                            "Write open failed: {}",
-                            e
-                        )))
-                    }
-                };
-                let mut total_size = 0usize;
-                let mut sniff_buf: Vec<u8> = Vec::with_capacity(8192);
-                let mut detected_checked = false;
-                while let Some(chunk) = field.next().await {
-                    let data = chunk?;
-                    total_size += data.len();
-                    if total_size > max_file_size {
-                        return Err(actix_web::error::ErrorPayloadTooLarge("File too large"));
-                    }
-
-                    // collect first bytes for sniffing
-                    if !detected_checked {
-                        if sniff_buf.len() < 8192 {
-                            let take = 8192 - sniff_buf.len();
-                            sniff_buf.extend_from_slice(&data[..data.len().min(take)]);
-                        }
-                        if sniff_buf.len() >= 32 || data.is_empty() {
-                            // have enough to detect
-                            if let Some(kind) = infer::get(&sniff_buf) {
-                                let detected = kind.mime_type();
-                                if !is_safe_mime_type(detected) {
-                                    let _ = tokio::fs::remove_file(&file_path).await;
-                                    return Err(actix_web::error::ErrorBadRequest(
-                                        "Detected MIME not allowed",
-                                    ));
-                                }
-                                if let Some(ref allow) = allowed_ext {
-                                    let ext = kind.extension();
-                                    if !allow.contains(&ext.to_lowercase()) {
-                                        let _ = tokio::fs::remove_file(&file_path).await;
-                                        return Err(actix_web::error::ErrorBadRequest(
-                                            "Detected extension not allowed",
-                                        ));
-                                    }
-                                }
-                            }
-                            detected_checked = true;
-                        }
-                    }
-                    if let Err(e) = f.write_all(&data).await {
-                        return Err(actix_web::error::ErrorInternalServerError(format!(
-                            "Write failed: {}",
-                            e
-                        )));
-                    }
+                if let Err(e) = save_upload(&mut field, &file_path, max_file_size, allowed_ext.as_ref()).await {
+                    let _ = tokio::fs::remove_file(&file_path).await;
+                    return Err(e);
                 }
                 let base_url = std::env::var("BASE_URL")
                     .unwrap_or_else(|_| "http://localhost:8080".to_string());
@@ -432,7 +517,7 @@ pub async fn extract_request_payload(
 
     if content_type.starts_with("multipart/form-data") {
         let multipart = Multipart::new(req.headers(), payload);
-        multipart_to_json(multipart).await
+        multipart_to_json(multipart, true).await
     } else {
         let mut buffer = Vec::new();
         let max_size: usize = *UPLOAD_MAX_FIELD_SIZE;
@@ -476,19 +561,9 @@ static EXPR_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\{([^{}]+)\}").expect("Failed to compile expression regex")
 });
 
-pub fn extract_expressions(input: &str) -> HashSet<String> {
-    let mut results = HashSet::with_capacity(8); // Pre-allocate for common case
-
-    for cap in EXPR_REGEX.captures_iter(input) {
-        let expr = cap[1].to_string();
-        results.insert(expr.clone());
-
-        // Cek apakah di dalam ekspresi ada ekspresi lain, seperti [{...}]
-        let nested_expr = extract_expressions(&expr);
-        results.extend(nested_expr);
-    }
-
-    results
+/// Contents of every `{...}` in `input`, in order of appearance (repeats included).
+pub fn extract_expressions(input: &str) -> Vec<String> {
+    EXPR_REGEX.captures_iter(input).map(|cap| cap[1].to_string()).collect()
 }
 
 pub fn find_column_match<'a>(columns: &'a [&str], target: &str) -> (bool, Option<&'a str>) {

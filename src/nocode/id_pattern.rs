@@ -120,14 +120,6 @@ impl IdPattern {
         Ok(counter.map(|(width, after)| Self { before, after, width }))
     }
 
-    /// Top-level body fields read by `{request.…}` tokens.
-    pub fn request_fields(&self) -> impl Iterator<Item = &str> {
-        self.before.iter().chain(&self.after).filter_map(|p| match p {
-            Part::Request(path) => path.split('.').next(),
-            _ => None,
-        })
-    }
-
     /// Fill in the date (UTC, like `%Y`) and request tokens. A missing or empty request value
     /// is an error: it would silently produce a malformed document number.
     pub fn resolve(&self, body: &Value, now: DateTime<Utc>) -> Result<ResolvedId, String> {

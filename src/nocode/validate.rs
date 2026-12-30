@@ -18,7 +18,7 @@ pub async fn check_table_design(
     table_schema_in: Arc<TableSchema>,
     req: actix_web::HttpRequest,
 ) -> impl Responder {
-    if state.require_auth && !state.is_public_route(&route){
+    if state.require_auth {
         let claims = match get_user_info_from_token(&req, state.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -254,7 +254,7 @@ pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
 /// Keys a `columns[]` object may contain (mirrors `model::Column` + aliases).
 pub const KNOWN_COLUMN_KEYS: &[&str] = &[
     "name", "auto_increment", "nullable", "type_data", "function", "function_endpoint",
-    "function_endpoint_path", "encrypt", "collate", "default", "default_value",
+    "function_endpoint_path", "encrypt", "decrypt_roles", "collate", "default", "default_value",
     // flattened `model::FieldRules`
     "enum", "values", "enum_values", "pattern", "min", "max", "min_length", "max_length",
     "email", "url", "message",
@@ -495,9 +495,23 @@ fn lint_trigger_actions(
         if action.action_type.eq_ignore_ascii_case("create_via_route") {
             lint_create_via_route(ctx, report, route, &format!("action_triggers '{}' action '{}'", trigger_name, label), action);
         }
+        lint_condition_expression(
+            report,
+            route,
+            &format!("action_triggers '{}' action '{}'", trigger_name, label),
+            action.condition.as_ref(),
+        );
         if let Some(nested) = &action.actions {
             lint_trigger_actions(ctx, report, route, trigger_name, nested);
         }
+    }
+}
+
+/// `condition.expression` is parsed but never evaluated: accepting it would run the trigger
+/// unconditionally.
+fn lint_condition_expression(report: &mut LintReport, route: &str, what: &str, condition: Option<&crate::model::TriggerCondition>) {
+    if condition.and_then(|c| c.expression.as_deref()).is_some_and(|e| !e.trim().is_empty()) {
+        report.error(route, format!("{} condition.expression is not evaluated; use condition.field/from/to", what));
     }
 }
 
@@ -656,6 +670,14 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
     }
 
     // ── Generated id pattern ─────────────────────────────────────────────
+    if schema.primary_key.columns.len() > 1
+        && let Some(col) = schema.columns.iter().find(|c| c.function.contains('~') && schema.primary_key.columns.contains(&c.name))
+    {
+        report.error(
+            route,
+            format!("column '{}' function '{}' contains '~', which separates the parts of a composite key in URLs", col.name, col.function),
+        );
+    }
     if let Some(col) = schema.columns.iter().find(|c| c.name == "id" && !c.function.is_empty()) {
         match IdPattern::parse(&col.function) {
             Err(e) => report.error(route, format!("column 'id': {}", e)),
@@ -783,6 +805,7 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
                 ),
             );
         }
+        lint_condition_expression(report, route, &format!("action_triggers '{}'", trig.name), trig.condition.as_ref());
         lint_trigger_actions(ctx, report, route, &trig.name, &trig.actions);
     }
 
@@ -1360,7 +1383,7 @@ pub async fn validate_api_formula(
         Ok(url) => {
             // log_output untuk debug
             log_output("DEBUG", "API VALIDATION","URL", url.to_string(), true);
-            let client = reqwest::Client::new();
+            let client = &*crate::helpers::OUTBOUND_HTTP;
             let mut builder = match method.as_str() {
                 "GET" => client.get(&url),
                 "POST" => client.post(&url).json(body),

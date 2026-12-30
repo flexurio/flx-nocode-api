@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 use crate::auth::ClaimsConverter;
 
@@ -31,12 +30,38 @@ impl std::fmt::Display for DbType {
 }
 
 
+/// `route_publics` entry: `"news"` (read only) or
+/// `{ "route": "contact", "methods": ["GET", "POST"] }`.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum PublicRoute {
+    ReadOnly(String),
+    Methods { route: String, methods: Vec<String> },
+}
+
+impl PublicRoute {
+    pub fn route(&self) -> &str {
+        match self {
+            PublicRoute::ReadOnly(route) | PublicRoute::Methods { route, .. } => route,
+        }
+    }
+
+    pub fn allows(&self, method: &str) -> bool {
+        // HEAD is a GET without the body.
+        let method = if method.eq_ignore_ascii_case("HEAD") { "GET" } else { method };
+        match self {
+            PublicRoute::ReadOnly(_) => method.eq_ignore_ascii_case("GET"),
+            PublicRoute::Methods { methods, .. } => methods.iter().any(|m| m.trim().eq_ignore_ascii_case(method)),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     #[serde(default)]
     pub routes: Vec<String>,
     #[serde(default)]
-    pub route_publics: HashSet<String>,
+    pub route_publics: Vec<PublicRoute>,
     #[serde(default)]
     pub converter_token: ClaimsConverter,
     #[serde(default)]
@@ -720,8 +745,13 @@ pub struct Column {
     /// Empty (the default) is treated as "data". Ignored when `function_endpoint` is empty.
     #[serde(default)]
     pub function_endpoint_path: String,
+    /// Store the value encrypted (AES-256-GCM, `ENCRYPT_KEY`). Reads return the
+    /// ciphertext except to callers holding one of `decrypt_roles`.
     #[serde(default)]
     pub encrypt: bool,
+    /// Roles that read the plaintext of an encrypted column (`*` = any authenticated caller).
+    #[serde(default)]
+    pub decrypt_roles: Vec<String>,
     #[serde(default)]
     pub collate: String,
     /// Column default for DDL. Entity files may spell this `default` or `default_value`.

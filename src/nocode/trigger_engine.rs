@@ -158,6 +158,10 @@ pub fn value_matches(expected: &Value, actual_opt: Option<&Value>) -> bool {
         (Value::String(s), Value::Number(n)) => s.trim() == n.to_string(),
         (Value::Number(n), Value::String(s)) => s.trim() == n.to_string(),
         (Value::Bool(b1), Value::Bool(b2)) => b1 == b2,
+        // SQLite, MySQL and MSSQL return boolean columns as 0/1.
+        (Value::Bool(b), Value::Number(n)) | (Value::Number(n), Value::Bool(b)) => {
+            n.as_f64() == Some(f64::from(u8::from(*b)))
+        }
         (Value::Null, Value::Null) => true,
         _ => expected == actual,
     }
@@ -1244,14 +1248,14 @@ async fn set_parent_columns(
             };
         }
         let stored = match &value {
-            Value::String(s) if col.encrypt && !s.is_empty() && !crate::crypt::is_encrypted_string(s) => {
-                Value::String(crate::crypt::encrypt(env.state.encrypt_key.clone(), s.clone()))
+            Value::String(s) if col.encrypt => {
+                Value::String(crate::crypt::protect_column(&env.state.encrypt_key, table, name, s)?)
             }
             _ => value.clone(),
         };
         assignments.push(format!("{} = ?", name));
         params.push(dbparam_from_value_and_type(&stored, &col.type_data));
-        patch.insert(name.clone(), value);
+        patch.insert(name.clone(), stored);
     }
     if patch.is_empty() {
         return Ok(());
@@ -1307,16 +1311,61 @@ async fn set_parent_columns(
     Ok(())
 }
 
+/// Schema of a database table. Actions name tables, the registry is keyed by route.
+fn schema_of_table(table: &str) -> Option<std::sync::Arc<TableSchema>> {
+    let registry = crate::registry::current();
+    registry.schema(table).filter(|s| s.table == table).or_else(|| {
+        registry.schemas.values().find(|s| s.table.eq_ignore_ascii_case(table)).cloned()
+    })
+}
+
+fn has_column(schema: Option<&std::sync::Arc<TableSchema>>, name: &str) -> bool {
+    schema.is_some_and(|s| s.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)))
+}
+
+/// `WHERE` text and parameters of an action's `filter`. Values compared with a text
+/// column stay text, so `0012` does not become the number 12; soft-deleted rows of a
+/// registered table never match.
+fn action_filter(
+    table: &str,
+    filter: &Map<String, Value>,
+    ctx: &TriggerContext<'_>,
+    runtime: &TriggerRuntime,
+    item_opt: Option<&Map<String, Value>>,
+) -> Result<(String, Vec<DbParam>), String> {
+    let schema = schema_of_table(table);
+    let mut clauses = Vec::with_capacity(filter.len() + 1);
+    let mut params = Vec::with_capacity(filter.len());
+    for (col, tmpl) in filter {
+        let (text, param) = match tmpl {
+            Value::String(s) => resolve_template_dbparam(s, ctx, Some(runtime), item_opt)?,
+            other => {
+                let text = json_val_to_str(other);
+                let param = coerce_dbparam(&text);
+                (text, param)
+            }
+        };
+        let is_text = schema
+            .as_ref()
+            .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
+            .is_some_and(|c| c.type_data.to_ascii_lowercase().contains("char"));
+        clauses.push(format!("{} = ?", col));
+        params.push(if is_text && !matches!(param, DbParam::Null) { DbParam::Str(text) } else { param });
+    }
+    if has_column(schema.as_ref(), "deleted_at") && !filter.keys().any(|k| k.eq_ignore_ascii_case("deleted_at")) {
+        clauses.push("deleted_at IS NULL".to_string());
+    }
+    Ok((clauses.join(" AND "), params))
+}
+
 /// An empty value (e.g. `{parent.x}` where x is NULL) written to a nullable date/time, numeric
 /// or boolean column becomes NULL. Tables without a registered schema keep `param` as is.
 fn null_if_empty(table: &str, col: &str, param: DbParam) -> DbParam {
     if !matches!(&param, DbParam::Str(s) if s.trim().is_empty()) {
         return param;
     }
-    let registry = crate::registry::current();
-    let binds_null = registry
-        .schemas
-        .get(table)
+    let binds_null = schema_of_table(table)
+        .as_ref()
         .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
         .is_some_and(crate::nocode::pk_utils::empty_binds_null);
     if binds_null { DbParam::Null } else { param }
@@ -1440,79 +1489,51 @@ pub fn parse_sequence_pattern(pattern: &str) -> (String, usize, String) {
 /// Served by the atomic `flx_sequences` counter (row-locked UPDATE, no scan, no
 /// duplicates under concurrency). The first use of a scope is seeded from the
 /// legacy `MAX(col) LIKE 'prefix%'` lookup so existing numbering continues.
-async fn query_next_sequence<'a>(
-    tx: &'a mut (dyn TxStore + 'a),
+async fn query_next_sequence(
+    tx: &mut (dyn TxStore + '_),
+    dialect: &str,
     table: &str,
     col: &str,
     prefix: &str,
-) -> i64 {
+) -> Result<i64, String> {
     if table.is_empty() || col.is_empty() {
-        return 1;
+        return Ok(1);
     }
     let scope = crate::nocode::sequences::seq_scope(table, col, prefix);
-    match crate::nocode::sequences::try_increment(tx, &scope).await {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            let legacy_next = legacy_next_sequence(tx, table, col, prefix).await;
-            // The savepoint syntax is dialect-specific; the generic SAVEPOINT form
-            // covers PostgreSQL/MySQL/SQLite, and on MSSQL a failed seed simply
-            // falls back to the legacy value for this one call.
-            match crate::nocode::sequences::seed_and_take(tx, "generic", &scope, legacy_next - 1).await {
-                Ok(v) => v,
-                Err(_) => legacy_next,
-            }
-        }
-        // Counter table unavailable (e.g. legacy mock stores): fall back.
-        Err(_) => legacy_next_sequence(tx, table, col, prefix).await,
+    // No fallback on errors: numbering from MAX() without the counter's row lock hands
+    // the same number to two concurrent transactions.
+    let failed = |e: anyhow::Error| format!("Sequence error for '{}.{}': {}", table, col, e);
+    if let Some(v) = crate::nocode::sequences::try_increment(tx, &scope).await.map_err(failed)? {
+        return Ok(v);
     }
+    let first = legacy_next_sequence(tx, table, col, prefix).await?;
+    crate::nocode::sequences::seed_and_take(tx, dialect, &scope, first - 1).await.map_err(failed)
 }
 
-async fn legacy_next_sequence<'a>(
-    tx: &'a mut (dyn TxStore + 'a),
+/// Number following the highest one already stored under `prefix`.
+async fn legacy_next_sequence(
+    tx: &mut (dyn TxStore + '_),
     table: &str,
     col: &str,
     prefix: &str,
-) -> i64 {
-
-    let like_pat = format!("{}%", prefix);
-    let q_max = crate::storage::ast::Query::from(table.to_string())
-        .select([col])
-        .r#where(crate::storage::ast::Filter::Like(col.into(), like_pat))
-        .order_by(col, false)
-        .limit(1);
-
-    let max_val: String = match tx.query(&q_max).await {
-        Ok(rows) if !rows.is_empty() => rows[0]
-            .get(col)
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_default(),
-        _ => String::new(),
+) -> Result<i64, String> {
+    use crate::storage::ast::{Filter, Query};
+    let q = Query::from(table.to_string()).select([col]).r#where(Filter::Like(col.into(), format!("{}%", prefix)));
+    let rows = tx.query(&q).await.map_err(|e| format!("Error reading the last '{}.{}': {}", table, col, e))?;
+    // Numerically, not alphabetically: 10000 comes after 9999.
+    let number = |v: &Value| -> Option<i64> {
+        let text = json_val_to_str(v);
+        let digits: String = text.strip_prefix(prefix)?.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
     };
-
-    if max_val.is_empty() {
-        return 1;
-    }
-
-    let num_part: String = max_val
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-
-    if let Ok(n) = num_part.parse::<i64>() {
-        n + 1
-    } else {
-        1
-    }
+    Ok(rows.iter().filter_map(|r| r.get(col)).filter_map(number).max().unwrap_or(0) + 1)
 }
 
 /// Scans text for `{seq:KEY:PATTERN}` or `{seq:KEY}` and resolves it atomically into `runtime.sequences`.
-async fn ensure_sequences<'a>(
-    tx: &'a mut (dyn TxStore + 'a),
-    runtime: &'a mut TriggerRuntime,
+async fn ensure_sequences(
+    tx: &mut (dyn TxStore + '_),
+    dialect: &str,
+    runtime: &mut TriggerRuntime,
     text: &str,
     target_table: &str,
     target_col: &str,
@@ -1549,7 +1570,7 @@ async fn ensure_sequences<'a>(
                             let pattern = pattern_opt.unwrap_or("{0000ID}");
                             let (prefix, width, suffix) = parse_sequence_pattern(pattern);
 
-                            let next_num = query_next_sequence(tx, target_table, target_col, &prefix).await;
+                            let next_num = query_next_sequence(tx, dialect, target_table, target_col, &prefix).await?;
                             let formatted = format!("{}{:0width$}{}", prefix, next_num, suffix, width = width);
                             runtime.sequences.insert(key.to_string(), formatted);
                         }
@@ -1662,6 +1683,112 @@ pub async fn execute_triggers_audited<'a>(
     Ok(executed_triggers)
 }
 
+/// `SET` fragments and parameters of an `update` action for one row (numeric maths,
+/// strings, booleans, dates, nulls), enforcing `validate.min`.
+fn resolve_update_set(
+    target_table: &str,
+    set_map: &Map<String, Value>,
+    action: &TriggerAction,
+    existing_row: &Map<String, Value>,
+    ctx: &TriggerContext<'_>,
+    runtime: &TriggerRuntime,
+    item_opt: Option<&Map<String, Value>>,
+) -> Result<(Vec<String>, Vec<DbParam>), String> {
+    let mut update_assignments = Vec::new();
+    let mut update_params = Vec::new();
+
+    for (col, set_expr_val) in set_map {
+        update_assignments.push(format!("{} = ?", col));
+
+        match set_expr_val {
+            Value::Bool(b) => {
+                update_params.push(DbParam::Bool(*b));
+            }
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    update_params.push(DbParam::I64(i));
+                } else if let Some(f) = n.as_f64() {
+                    update_params.push(DbParam::F64(f));
+                } else {
+                    update_params.push(coerce_dbparam(&n.to_string()));
+                }
+            }
+            Value::Null => {
+                update_params.push(DbParam::Null);
+            }
+            Value::String(expr_str) => {
+                if let Some(res) = resolve_exact_user_param(expr_str, ctx.claims) {
+                    update_params.push(res?);
+                    continue;
+                }
+                let resolved_str = interpolate_string_full(expr_str, ctx, Some(runtime), item_opt);
+                let trimmed = resolved_str.trim();
+
+                if is_date_format(trimmed) {
+                    update_params.push(DbParam::Str(rfc3339_utc_to_sql(trimmed).unwrap_or_else(|| trimmed.to_string())));
+                    continue;
+                }
+
+                let current_col_val = match existing_row.get(col) {
+                    Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+                    Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+                    _ => 0.0,
+                };
+
+                let is_explicit_math = expr_str.contains("calc:") || expr_str.contains("math:") || expr_str.contains("eval:");
+                let contains_arithmetic = trimmed.contains('+') || trimmed.contains('-') || trimmed.contains('*') || trimmed.contains('/');
+                let is_existing_numeric = existing_row.get(col).is_some_and(|v| v.is_number());
+
+                if is_explicit_math || contains_arithmetic || is_existing_numeric {
+                    if let Ok(new_calculated) = compute_set_value_full(col, current_col_val, expr_str, ctx, Some(runtime), item_opt) {
+                        // Enforce minimum validation constraint (e.g. preventing negative inventory)
+                        if let Some(validate) = &action.validate
+                            && let Some(min_map) = &validate.min
+                                && let Some(min_val_json) = min_map.get(col) {
+                                    let min_threshold = min_val_json.as_f64().unwrap_or(0.0);
+                                    if new_calculated < min_threshold {
+                                        let default_msg = format!(
+                                            "Validation failed on '{}': resulting {} ({}) is below minimum allowed ({})",
+                                            target_table, col, new_calculated, min_threshold
+                                        );
+                                        let err_msg = validate
+                                            .error_message
+                                            .as_ref()
+                                            .map(|m| interpolate_string_full(m, ctx, Some(runtime), item_opt))
+                                            .unwrap_or(default_msg);
+                                        return Err(err_msg);
+                                    }
+                                }
+
+                        if new_calculated.fract() == 0.0 {
+                            update_params.push(DbParam::I64(new_calculated as i64));
+                        } else {
+                            update_params.push(DbParam::F64(new_calculated));
+                        }
+                        continue;
+                    } else if is_explicit_math {
+                        return Err(format!("Failed evaluating math expression for '{}': {}", col, expr_str));
+                    }
+                }
+
+                // An empty value (e.g. `{record.x}` where x is NULL) into a column whose current
+                // value is a number or NULL binds NULL: '' into DOUBLE/INT/DATETIME fails on MySQL
+                // strict mode (1265 / 1292) and is meaningless there anyway.
+                if trimmed.is_empty()
+                    && existing_row.get(col).is_none_or(|v| v.is_null() || v.is_number())
+                {
+                    update_params.push(DbParam::Null);
+                    continue;
+                }
+                // Otherwise, treat as dynamic string / boolean / null / scalar
+                update_params.push(null_if_empty(target_table, col, coerce_dbparam(trimmed)));
+            }
+            _ => return Err(format!("Set expression for '{}' must be a string, number, or boolean", col)),
+        }
+    }
+    Ok((update_assignments, update_params))
+}
+
 type ActionFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Map<String, Value>>, String>> + Send + 'a>>;
 
 /// Execute a single trigger action (and recurse if `iterate_detail`).
@@ -1694,17 +1821,7 @@ fn execute_action<'a>(
                     format!("Action 'lookup' on '{}' requires 'filter'", target_table)
                 })?;
 
-                let mut where_clauses = Vec::new();
-                let mut filter_params = Vec::new();
-                for (col, tmpl_val) in filter_map {
-                    let param = match tmpl_val {
-                        Value::String(s) => resolve_template_dbparam(s, ctx, Some(runtime), item_opt.as_ref())?.1,
-                        other => coerce_dbparam(&json_val_to_str(other)),
-                    };
-                    where_clauses.push(format!("{} = ?", col));
-                    filter_params.push(param);
-                }
-                let where_sql = where_clauses.join(" AND ");
+                let (where_sql, filter_params) = action_filter(target_table, filter_map, ctx, runtime, item_opt.as_ref())?;
 
                 let select_sql = format!("SELECT * FROM {} WHERE {}", target_table, where_sql);
                 let built_select = crate::database::state::rehydrate_placeholders(
@@ -1787,11 +1904,7 @@ fn execute_action<'a>(
                     .unwrap_or("sales_order_id");
 
                 // Query active child items belonging to this parent header (exclude soft-deleted rows)
-                let has_deleted_at = crate::registry::current()
-                    .schemas
-                    .get(detail_table)
-                    .map(|s| s.columns.iter().any(|c| c.name == "deleted_at"))
-                    .unwrap_or(false);
+                let has_deleted_at = has_column(schema_of_table(detail_table).as_ref(), "deleted_at");
                 let select_sql = if has_deleted_at {
                     format!(
                         "SELECT * FROM {} WHERE {} = ? AND deleted_at IS NULL",
@@ -1876,22 +1989,12 @@ fn execute_action<'a>(
                 // Pre-generate sequences if referenced in set values
                 for (col, val) in set_map {
                     if let Value::String(s) = val {
-                        ensure_sequences(tx, runtime, s, target_table, col).await?;
+                        ensure_sequences(tx, db_type.as_str(), runtime, s, target_table, col).await?;
                     }
                 }
 
                 // 1. Build filter WHERE clause with type-coerced parameters
-                let mut where_clauses = Vec::new();
-                let mut filter_params = Vec::new();
-                for (col, tmpl_val) in filter_map {
-                    let param = match tmpl_val {
-                        Value::String(s) => resolve_template_dbparam(s, ctx, Some(runtime), item_opt.as_ref())?.1,
-                        other => coerce_dbparam(&json_val_to_str(other)),
-                    };
-                    where_clauses.push(format!("{} = ?", col));
-                    filter_params.push(param);
-                }
-                let where_sql = where_clauses.join(" AND ");
+                let (where_sql, filter_params) = action_filter(target_table, filter_map, ctx, runtime, item_opt.as_ref())?;
 
                 // 2. Fetch current record to perform atomic validation & calculation
                 let is_atomic = action.atomic.unwrap_or(true);
@@ -1918,122 +2021,61 @@ fn execute_action<'a>(
                     ));
                 }
 
-                let existing_row = rows[0].as_object().ok_or_else(|| {
-                    format!("Invalid row format returned from '{}'", target_table)
-                })?;
-
-                // 3. Compute new values (supporting numeric math, strings, booleans, dates, nulls)
-                let mut update_assignments = Vec::new();
-                let mut update_params = Vec::new();
-
-                for (col, set_expr_val) in set_map {
-                    update_assignments.push(format!("{} = ?", col));
-
-                    match set_expr_val {
-                        Value::Bool(b) => {
-                            update_params.push(DbParam::Bool(*b));
-                        }
-                        Value::Number(n) => {
-                            if let Some(i) = n.as_i64() {
-                                update_params.push(DbParam::I64(i));
-                            } else if let Some(f) = n.as_f64() {
-                                update_params.push(DbParam::F64(f));
-                            } else {
-                                update_params.push(coerce_dbparam(&n.to_string()));
-                            }
-                        }
-                        Value::Null => {
-                            update_params.push(DbParam::Null);
-                        }
-                        Value::String(expr_str) => {
-                            if let Some(res) = resolve_exact_user_param(expr_str, ctx.claims) {
-                                update_params.push(res?);
-                                continue;
-                            }
-                            let resolved_str = interpolate_string_full(expr_str, ctx, Some(runtime), item_opt.as_ref());
-                            let trimmed = resolved_str.trim();
-
-                            if is_date_format(trimmed) {
-                                update_params.push(DbParam::Str(rfc3339_utc_to_sql(trimmed).unwrap_or_else(|| trimmed.to_string())));
-                                continue;
-                            }
-
-                            let current_col_val = match existing_row.get(col) {
-                                Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-                                Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
-                                _ => 0.0,
-                            };
-
-                            let is_explicit_math = expr_str.contains("calc:") || expr_str.contains("math:") || expr_str.contains("eval:");
-                            let contains_arithmetic = trimmed.contains('+') || trimmed.contains('-') || trimmed.contains('*') || trimmed.contains('/');
-                            let is_existing_numeric = existing_row.get(col).is_some_and(|v| v.is_number());
-
-                            if is_explicit_math || contains_arithmetic || is_existing_numeric {
-                                if let Ok(new_calculated) = compute_set_value_full(col, current_col_val, expr_str, ctx, Some(runtime), item_opt.as_ref()) {
-                                    // Enforce minimum validation constraint (e.g. preventing negative inventory)
-                                    if let Some(validate) = &action.validate
-                                        && let Some(min_map) = &validate.min
-                                            && let Some(min_val_json) = min_map.get(col) {
-                                                let min_threshold = min_val_json.as_f64().unwrap_or(0.0);
-                                                if new_calculated < min_threshold {
-                                                    let default_msg = format!(
-                                                        "Validation failed on '{}': resulting {} ({}) is below minimum allowed ({})",
-                                                        target_table, col, new_calculated, min_threshold
-                                                    );
-                                                    let err_msg = validate
-                                                        .error_message
-                                                        .as_ref()
-                                                        .map(|m| interpolate_string_full(m, ctx, Some(runtime), item_opt.as_ref()))
-                                                        .unwrap_or(default_msg);
-                                                    return Err(err_msg);
-                                                }
-                                            }
-
-                                    if new_calculated.fract() == 0.0 {
-                                        update_params.push(DbParam::I64(new_calculated as i64));
-                                    } else {
-                                        update_params.push(DbParam::F64(new_calculated));
-                                    }
-                                    continue;
-                                } else if is_explicit_math {
-                                    return Err(format!("Failed evaluating math expression for '{}': {}", col, expr_str));
-                                }
-                            }
-
-                            // An empty value (e.g. `{record.x}` where x is NULL) into a column whose current
-                            // value is a number or NULL binds NULL: '' into DOUBLE/INT/DATETIME fails on MySQL
-                            // strict mode (1265 / 1292) and is meaningless there anyway.
-                            if trimmed.is_empty()
-                                && existing_row.get(col).is_none_or(|v| v.is_null() || v.is_number())
-                            {
-                                update_params.push(DbParam::Null);
-                                continue;
-                            }
-                            // Otherwise, treat as dynamic string / boolean / null / scalar
-                            update_params.push(null_if_empty(target_table, col, coerce_dbparam(trimmed)));
-                        }
-                        _ => return Err(format!("Set expression for '{}' must be a string, number, or boolean", col)),
+                // 3. Compute and write every matched row on its own: `{current} - 1` or a
+                //    `validate.min` must see that row's value, not the first one's.
+                let schema = schema_of_table(target_table);
+                let bump_version = has_column(schema.as_ref(), "version")
+                    && !set_map.keys().any(|k| k.eq_ignore_ascii_case("version"));
+                let key_columns = schema
+                    .as_ref()
+                    .map(|s| s.primary_key.columns.clone())
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| vec!["id".to_string()]);
+                for row in &rows {
+                    let existing_row =
+                        row.as_object().ok_or_else(|| format!("Invalid row format returned from '{}'", target_table))?;
+                    let (mut assignments, mut params) = resolve_update_set(
+                        target_table, set_map, action, existing_row, ctx, runtime, item_opt.as_ref(),
+                    )?;
+                    if bump_version {
+                        assignments.push("version = COALESCE(version, 0) + 1".to_string());
                     }
+                    let key: Option<Vec<DbParam>> = key_columns
+                        .iter()
+                        .map(|c| {
+                            let type_data = schema
+                                .as_ref()
+                                .and_then(|s| s.columns.iter().find(|m| m.name == *c))
+                                .map_or("", |m| m.type_data.as_str());
+                            let value = existing_row.get(c).filter(|v| !v.is_null())?;
+                            Some(crate::nocode::pk_utils::dbparam_from_value_and_type(value, type_data))
+                        })
+                        .collect();
+                    let row_where = match key {
+                        Some(key) => {
+                            params.extend(key);
+                            key_columns.iter().map(|c| format!("{} = ?", c)).collect::<Vec<_>>().join(" AND ")
+                        }
+                        None if rows.len() == 1 => {
+                            params.extend(filter_params.clone());
+                            where_sql.clone()
+                        }
+                        None => {
+                            return Err(format!(
+                                "Action 'update' on '{}' matched {} rows but the table has no known primary key",
+                                target_table,
+                                rows.len()
+                            ));
+                        }
+                    };
+                    let sql = crate::database::state::rehydrate_placeholders(
+                        &format!("UPDATE {} SET {} WHERE {}", target_table, assignments.join(", "), row_where),
+                        db_type.as_str(),
+                    );
+                    tx.raw_sql(&sql, params)
+                        .await
+                        .map_err(|e| format!("Failed to update '{}': {}", target_table, e))?;
                 }
-
-                // 4. Execute the update query
-                let mut all_params = update_params;
-                all_params.extend(filter_params);
-
-                let update_sql = format!(
-                    "UPDATE {} SET {} WHERE {}",
-                    target_table,
-                    update_assignments.join(", "),
-                    where_sql
-                );
-                let built_update = crate::database::state::rehydrate_placeholders(
-                    &update_sql,
-                    db_type.as_str(),
-                );
-
-                tx.raw_sql(&built_update, all_params)
-                    .await
-                    .map_err(|e| format!("Failed to update '{}': {}", target_table, e))?;
 
                 // CPOB audit trail: diff locked pre-image rows against their post-image.
                 if let Some(t) = crate::nocode::audit_trail::audit_target_for_table(target_table) {
@@ -2060,7 +2102,7 @@ fn execute_action<'a>(
                 // Pre-generate sequences if referenced in insert fields
                 for (col, val) in fields_map {
                     if let Value::String(s) = val {
-                        ensure_sequences(tx, runtime, s, target_table, col).await?;
+                        ensure_sequences(tx, db_type.as_str(), runtime, s, target_table, col).await?;
                     }
                 }
 
@@ -2102,7 +2144,7 @@ fn execute_action<'a>(
                 for row_map in rows {
                     for (col, val) in row_map {
                         if let Value::String(s) = val {
-                            ensure_sequences(tx, runtime, s, target_table, col).await?;
+                            ensure_sequences(tx, db_type.as_str(), runtime, s, target_table, col).await?;
                         }
                     }
                 }
@@ -2210,7 +2252,7 @@ fn execute_action<'a>(
                     collect_strings(col, val, &mut strings);
                 }
                 for (col, text) in strings {
-                    ensure_sequences(tx, runtime, text, &schema.table, col).await?;
+                    ensure_sequences(tx, db_type.as_str(), runtime, text, &schema.table, col).await?;
                 }
                 let mut body = Map::with_capacity(template.len());
                 for (col, val) in template {
@@ -2399,7 +2441,7 @@ mod tests {
         async fn query(&mut self, q: &crate::storage::ast::Query) -> anyhow::Result<Vec<Value>> {
             if q.collection == "transaction_account_receivable" {
                 return Ok(vec![serde_json::json!({
-                    "faktur_no": "INV/2026/09/0042"
+                    "faktur_no": format!("INV/{}/0042", Local::now().format("%Y/%m"))
                 })]);
             }
             Ok(vec![])
@@ -2411,6 +2453,11 @@ mod tests {
             Ok(1)
         }
         async fn delete(&mut self, _collection: &str, _filter: Option<crate::storage::ast::Filter>) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+        /// No sequence row exists yet: every counter starts from the target table.
+        async fn raw_execute(&mut self, sql: &str, params: Vec<DbParam>) -> anyhow::Result<u64> {
+            self.executed_sqls.push((sql.to_string(), params));
             Ok(0)
         }
         async fn raw_sql(&mut self, sql: &str, params: Vec<DbParam>) -> anyhow::Result<Vec<Value>> {
@@ -3303,7 +3350,7 @@ mod tests {
         let updates: Vec<&(String, Vec<DbParam>)> = mock_tx.executed_sqls.iter()
             .filter(|(s, _)| s.contains("UPDATE transaction_sales_order_item"))
             .collect();
-        assert_eq!(updates.len(), 1, "Should execute 1 update query");
+        assert_eq!(updates.len(), 2, "Should update each of the 2 matching rows");
 
         let params = &updates[0].1;
         let has_fulfilled = params.iter().any(|p| match p { DbParam::Str(s) => s == "FULFILLED", _ => false });
@@ -3391,7 +3438,7 @@ mod tests {
         let res = execute_triggers(DbType::Postgres, &mut mock_tx, &schema, &ctx, "on_update").await;
         assert!(res.is_ok(), "Trigger with sequence generation should succeed: {:?}", res.err());
 
-        // Expected sequence derived from mock latest "INV/2026/09/0042" + 1 -> "INV/2026/09/0043"
+        // Expected sequence derived from the latest number of this month in the mock (0042) + 1
         let now = Local::now();
         let expected_seq = format!("INV/{}/{}/0043", now.format("%Y"), now.format("%m"));
 

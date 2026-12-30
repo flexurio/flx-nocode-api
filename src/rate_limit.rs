@@ -37,6 +37,12 @@ impl RateLimiter {
         (self.hasher.hash_one(key) as usize) & (NUM_SHARDS - 1)
     }
 
+    /// Has `key` used up `limit` in the current window? Does not count anything.
+    pub fn is_exhausted(&self, key: &str, limit: u32) -> bool {
+        let map = self.shards[self.shard_index(key)].lock();
+        map.get(key).is_some_and(|e| e.window_start.elapsed() < self.window && e.count >= limit)
+    }
+
     /// Returns true if allowed, false if rate-limited.
     pub fn check_and_increment(&self, key: &str, limit: u32) -> bool {
         let now = Instant::now();

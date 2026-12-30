@@ -34,10 +34,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Is `route` public (no JWT required)? Read from the live registry so a
-    /// `routes.json` edit takes effect on reload.
-    pub fn is_public_route(&self, route: &str) -> bool {
-        crate::registry::is_public(route)
+    /// May `method` be called on `route` without a JWT? Always true with
+    /// `REQUIRE_AUTH=false`. Read from the live registry so a `routes.json` edit
+    /// takes effect on reload.
+    pub fn is_anonymous(&self, route: &str, method: &str) -> bool {
+        !self.require_auth || crate::registry::is_public(route, method)
     }
 
     /// `rules.json` of the configuration currently in service.
@@ -286,55 +287,47 @@ pub fn convert_to_sql(input: &str) -> String {
 /// - mssql: @P1, @P2, ...
 /// - others: unchanged
 pub fn rehydrate_placeholders(sql: &str, dialect: &str) -> String {
-    match dialect {
-        "postgres" | "mssql" => {
-            let bytes = sql.as_bytes();
-            let mut out = String::with_capacity(sql.len());
-            let mut i = 0;
-            let mut in_str = false;
-            let mut idx = 1usize;
-            while i < bytes.len() {
-                let c = bytes[i] as char;
-                if c == '\'' { // handle single-quoted strings and escaped ''
-                    out.push(c);
-                    if in_str {
-                        if i + 1 < bytes.len() && bytes[i + 1] as char == '\'' {
-                            out.push('\'');
-                            i += 2;
-                            continue;
-                        } else {
-                            in_str = false;
-                            i += 1;
-                            continue;
-                        }
-                    } else {
-                        in_str = true;
-                        i += 1;
-                        continue;
-                    }
-                }
-                if !in_str && c == '?' {
-                    match dialect {
-                        "postgres" => {
-                            out.push('$');
-                            out.push_str(&idx.to_string());
-                        }
-                        "mssql" => {
-                            out.push_str("@P");
-                            out.push_str(&idx.to_string());
-                        }
-                        _ => out.push('?'),
-                    }
-                    idx += 1;
-                    i += 1;
-                    continue;
-                }
+    let marker = match dialect {
+        "postgres" => "$",
+        "mssql" => "@P",
+        _ => return sql.to_string(),
+    };
+    let mut out = String::with_capacity(sql.len() + 16);
+    // An escaped quote ('') closes and reopens the literal, which toggles twice.
+    let mut in_str = false;
+    let mut idx = 0usize;
+    for c in sql.chars() {
+        match c {
+            '\'' => {
+                in_str = !in_str;
                 out.push(c);
-                i += 1;
             }
-            out
+            '?' if !in_str => {
+                idx += 1;
+                out.push_str(marker);
+                out.push_str(&idx.to_string());
+            }
+            _ => out.push(c),
         }
-        _ => sql.to_string(),
+    }
+    out
+}
+
+#[cfg(test)]
+mod rehydrate_tests {
+    use super::rehydrate_placeholders;
+
+    #[test]
+    fn numbers_placeholders_outside_literals() {
+        let sql = "a = ? AND b = 'it''s ?' AND c = ?";
+        assert_eq!(rehydrate_placeholders(sql, "postgres"), "a = $1 AND b = 'it''s ?' AND c = $2");
+        assert_eq!(rehydrate_placeholders(sql, "mssql"), "a = @P1 AND b = 'it''s ?' AND c = @P2");
+        assert_eq!(rehydrate_placeholders(sql, "sqlite"), sql);
+    }
+
+    #[test]
+    fn keeps_non_ascii_text() {
+        assert_eq!(rehydrate_placeholders("n = 'Kafé – 倉庫' AND x = ?", "postgres"), "n = 'Kafé – 倉庫' AND x = $1");
     }
 }
 

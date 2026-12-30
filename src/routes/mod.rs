@@ -405,31 +405,9 @@ async fn entity_seed(state: web::Data<AppState>, req: HttpRequest, path: Path<St
 
 // ── Admin: hot reload ─────────────────────────────────────────────────────────
 
-/// Roles allowed to call `/admin/*`. Matched against the part before `/` of
-/// each JWT role entry (`flx_roles/127` → `flx_roles`). Env `ADMIN_ROLES`.
-fn admin_roles() -> Vec<String> {
-    std::env::var("ADMIN_ROLES")
-        .unwrap_or_else(|_| "admin,Super Admin,Administrator,flx_roles".to_string())
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 fn is_admin(state: &AppState, req: &HttpRequest) -> bool {
-    if !state.require_auth {
-        return true;
-    }
     use actix_web::HttpMessage;
-    let Some(claims) = req.extensions().get::<crate::auth::Claims>().cloned() else { return false };
-    if claims.id == "1" {
-        return true;
-    }
-    let allowed = admin_roles();
-    claims
-        .get_roles()
-        .iter()
-        .any(|r| allowed.iter().any(|a| r.split('/').next().unwrap_or("") == a))
+    !state.require_auth || req.extensions().get::<crate::auth::Claims>().is_some_and(crate::auth::is_admin)
 }
 
 async fn admin_reload(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {

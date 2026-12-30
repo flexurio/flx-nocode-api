@@ -70,7 +70,7 @@ pub async fn process_export_request(
     // Auth matches GET (read)
     let mut actor_id_opt: Option<String> = None;
 
-    if state.require_auth && !state.is_public_route(route) {
+    if !state.is_anonymous(route, "GET") {
         let claims = match get_user_info_from_token(req, state.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -113,7 +113,7 @@ pub async fn process_export_request(
 
     // 2. From multipart body if provided
     if let Some(mp) = multipart {
-        if let Ok(body_val) = multipart_to_json(mp).await {
+        if let Ok(body_val) = multipart_to_json(mp, false).await {
             if let Some(obj) = body_val.as_object() {
                 for (k, v) in obj {
                     merged_map.insert(k.clone(), v.clone());
@@ -327,7 +327,7 @@ pub async fn process_export_request(
     // Execute
     let rows = match data_export_repo::execute_export_query(state, &q, route).await {
          Ok(r) => r,
-         Err(e) => return HttpResponse::InternalServerError().json(WebResponse { success: false, message: e, total_data: 0, data: Value::Null })
+         Err(e) => return crate::error::ApiError::respond_message(&e),
     };
 
     // Transform rows: flatten nested JSON and stringified JSON into tabular columns
@@ -510,20 +510,7 @@ fn apply_order_by(q: &mut QQ, order_col_ast: &str, order_type_ast: &str, table_s
     let global_asc = order_type_ast.eq_ignore_ascii_case("ASC");
     let mut any_order = false;
     for token in order_col_ast.split(',') {
-        let raw = token.trim();
-        if raw.is_empty() { continue; }
-        let mut col_str = raw;
-        let mut asc_opt: Option<bool> = None;
-        if let Some(stripped) = raw.strip_prefix('-') {
-             col_str = stripped.trim();
-             asc_opt = Some(false);
-        } else if let Some((name, dir)) = raw.rsplit_once(' ') {
-             let d = dir.trim().to_ascii_lowercase();
-             if d == "asc" || d == "desc" {
-                 col_str = name.trim();
-                 asc_opt = Some(d == "asc");
-             }
-        }
+        let Some((col_str, asc_opt)) = crate::nocode::repositories::data_read_repo::parse_sort_token(token) else { continue };
         let unqualified = col_str.rsplit('.').next().unwrap_or(col_str).trim();
         if !allowed_unqualified.contains(unqualified) { continue; }
         let asc = asc_opt.unwrap_or(global_asc);

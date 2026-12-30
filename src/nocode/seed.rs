@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::{
     AppState,
-    auth::{get_user_info_from_token, Claims},
+    auth::get_user_info_from_token,
     config::SEED_LOCATION,
     log::log_output,
     model::{Column, TableSchema, WebResponse},
@@ -85,23 +85,6 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
     }
 
     statements
-}
-
-/// Validate if the claims have Admin role.
-/// Allowed roles: "admin" or "administrator" (case-insensitive, e.g. "admin", "Admin", "Administrator", "admin/1"),
-/// or bitmask "127" / "*/127".
-pub fn is_admin_role(claims: &Claims) -> bool {
-    claims.get_roles().iter().any(|r| {
-        let r_trimmed = r.trim();
-        let role_name = r_trimmed.split('/').next().unwrap_or(r_trimmed).trim();
-        role_name.eq_ignore_ascii_case("admin")
-            || role_name.eq_ignore_ascii_case("administrator")
-            || r_trimmed == "127"
-            || r_trimmed == "*/127"
-            // `rl` entries are `name/bitmask` since roles carry names (FR-07); the
-            // admin bitmask keeps its meaning whatever the role name is.
-            || (r_trimmed.contains('/') && r_trimmed.rsplit('/').next().map(str::trim) == Some("127"))
-    })
 }
 
 fn is_string_type(type_lower: &str) -> bool {
@@ -292,7 +275,7 @@ pub async fn seed_table(
             }
         };
 
-        if !is_admin_role(&claims) {
+        if !crate::auth::is_admin(&claims) {
             return HttpResponse::Forbidden().json(WebResponse {
                 success: false,
                 message: "Forbidden: Only Admin role is allowed to seed tables".to_string(),
@@ -636,89 +619,6 @@ mod tests {
         assert_eq!(statements.len(), 2);
         assert_eq!(statements[0], "INSERT INTO users (name) VALUES ('Alice')");
         assert_eq!(statements[1], "INSERT INTO users (name) VALUES ('Bob')");
-    }
-
-    #[test]
-    fn test_is_admin_role() {
-        let admin_claims1 = Claims {
-            jti: None,
-            typ: None,
-            rl: "admin/1".to_string(),
-            ..Claims::default()
-        };
-        assert!(is_admin_role(&admin_claims1));
-
-        let admin_claims2 = Claims {
-            jti: None,
-            typ: None,
-            rl: "Admin".to_string(),
-            ..Claims::default()
-        };
-        assert!(is_admin_role(&admin_claims2));
-
-        let admin_claims3 = Claims {
-            jti: None,
-            typ: None,
-            rl: "ADMIN/99".to_string(),
-            ..Claims::default()
-        };
-        assert!(is_admin_role(&admin_claims3));
-
-        let admin_claims4 = Claims {
-            jti: None,
-            typ: None,
-            rl: "127".to_string(),
-            ..Claims::default()
-        };
-        assert!(is_admin_role(&admin_claims4));
-
-        let admin_claims5 = Claims {
-            jti: None,
-            typ: None,
-            rl: "*/127".to_string(),
-            ..Claims::default()
-        };
-        assert!(is_admin_role(&admin_claims5));
-
-        let admin_claims6 = Claims {
-            jti: None,
-            typ: None,
-            rl: "user/2,admin/1".to_string(),
-            ..Claims::default()
-        };
-        assert!(is_admin_role(&admin_claims6));
-
-        let admin_claims7 = Claims {
-            jti: None,
-            typ: None,
-            rl: "Administrator".to_string(),
-            ..Claims::default()
-        };
-        assert!(is_admin_role(&admin_claims7));
-
-        let admin_claims8 = Claims {
-            jti: None,
-            typ: None,
-            rl: "user/2,administrator/1".to_string(),
-            ..Claims::default()
-        };
-        assert!(is_admin_role(&admin_claims8));
-
-        let non_admin = Claims {
-            jti: None,
-            typ: None,
-            rl: "user/1,viewer/2".to_string(),
-            ..Claims::default()
-        };
-        assert!(!is_admin_role(&non_admin));
-
-        let empty_claims = Claims {
-            jti: None,
-            typ: None,
-            rl: "".to_string(),
-            ..Claims::default()
-        };
-        assert!(!is_admin_role(&empty_claims));
     }
 
     #[test]

@@ -6,7 +6,8 @@ use crate::log::log_output;
 use crate::nocode::foreign_key::process_foreign_keys_delete_update_txstore;
 use crate::nocode::repositories::data_update_repo::{BAD_REQUEST_PREFIX, NOT_FOUND_PREFIX};
 use crate::database::state::DbParam;
-use crate::nocode::pk_utils::{build_pk_filter, dbparam_from_str_and_type};
+use crate::nocode::pk_utils::{dbparam_from_str_and_type, pk_filter};
+use crate::storage::ast::Filter as QF;
 use serde_json::Value;
 
 /// Reject the delete of a record locked by any `locked_when` rule, or outside
@@ -14,7 +15,6 @@ use serde_json::Value;
 fn check_delete_allowed(
     table_schema: &TableSchema,
     record: &serde_json::Map<String, Value>,
-    id_raw: &str,
 ) -> Result<(), String> {
     if let Some((field, actual)) = table_schema.locked_when.iter().find_map(|r| r.matched_condition(record)) {
         return Err(format!(
@@ -25,9 +25,6 @@ fn check_delete_allowed(
         ));
     }
     let allowed = &table_schema.del.allowed_when;
-    if !allowed.is_empty() && record.is_empty() {
-        return Err(format!("{}{} not found", NOT_FOUND_PREFIX, id_raw));
-    }
     for (field, expected) in allowed {
         let actual = record.get(field);
         if !crate::model::condition_matches(expected, actual) {
@@ -46,6 +43,15 @@ fn check_delete_allowed(
         }
     }
     Ok(())
+}
+
+/// The addressed row unless it is soft-deleted already.
+fn active_row_filter(table_schema: &TableSchema, id_raw: &str, is_soft: bool) -> Result<QF, String> {
+    let filter = pk_filter(table_schema, id_raw)?;
+    if is_soft || table_schema.columns.iter().any(|c| c.name == "deleted_at") {
+        return Ok(QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]));
+    }
+    Ok(filter)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -87,8 +93,7 @@ pub async fn perform_delete_sql(
             }),
         ));
 
-        let filter = build_pk_filter(&table_schema.primary_key.columns, pk_values)
-            .map_err(|e| format!("Error building PK filter: {}", e))?;
+        let filter = active_row_filter(table_schema, id_raw, is_soft)?;
             
         let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
         match ds.preview_update_with(&table_schema.table, Some(&filter), &fields) {
@@ -103,8 +108,7 @@ pub async fn perform_delete_sql(
         }
     } else {
         // Hard delete
-        let filter = build_pk_filter(&table_schema.primary_key.columns, pk_values)
-            .map_err(|e| format!("Error building PK filter: {}", e))?;
+        let filter = active_row_filter(table_schema, id_raw, is_soft)?;
             
         let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
         match ds.preview_delete(&table_schema.table, Some(&filter)) {
@@ -135,36 +139,26 @@ pub async fn perform_delete_sql(
     // Transaction
     let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
 
-    // Fetch pre-delete record state for the delete guards and on_delete triggers.
-    // Guarded entities lock the row, so a concurrent status change cannot slip in
-    // between the check and the delete.
-    let guarded = !table_schema.locked_when.is_empty() || !table_schema.del.allowed_when.is_empty();
-    let mut old_record: serde_json::Map<String, Value> = serde_json::Map::new();
+    // Read and lock the row: the guards and triggers see its last state, and a repeated
+    // or concurrent DELETE finds it gone instead of running the triggers again.
     let (pk_where, pk_params) = crate::nocode::pk_utils::pk_where_clause(table_schema, id_raw);
-    let built_select_current = if guarded {
-        crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str())
-    } else {
-        crate::database::state::rehydrate_placeholders(
-            &format!("SELECT * FROM {} WHERE {}", table_schema.table, pk_where),
-            state.db_type.as_str(),
-        )
-    };
-    match tx.raw_sql(&built_select_current, pk_params).await {
-        Ok(rows) => {
-            if let Some(Value::Object(map)) = rows.into_iter().next() {
-                old_record = map;
+    let select = crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str());
+    let old_record = match tx.raw_sql(&select, pk_params).await {
+        Ok(rows) => match rows.into_iter().next() {
+            Some(Value::Object(row)) if row.get("deleted_at").is_none_or(Value::is_null) => row,
+            _ => {
+                let _ = tx.rollback().await;
+                return Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw));
             }
-        }
-        // Without the row the guards below would pass vacuously.
-        Err(e) if guarded => {
+        },
+        Err(e) => {
             let _ = tx.rollback().await;
             return Err(format!("Error reading current record: {}", e));
         }
-        Err(_) => {}
-    }
+    };
 
     // 1. Document immutability (`locked_when`) and `del.allowed_when`
-    if let Err(e) = check_delete_allowed(table_schema, &old_record, id_raw) {
+    if let Err(e) = check_delete_allowed(table_schema, &old_record) {
         let _ = tx.rollback().await;
         return Err(e);
     }

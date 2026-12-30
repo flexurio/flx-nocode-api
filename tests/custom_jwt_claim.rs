@@ -117,6 +117,7 @@ async fn start_server(query: &str) -> Server {
         .env("PORT", port.to_string())
         .env("REQUIRE_AUTH", "true")
         .env("ADMIN_ROLES", "admin")
+        .env("ALLOW_REGISTER", "true")
         .env("RATE_LIMIT_ALL_PER_SEC", "0")
         .env("OUTBOX_ENABLED", "false")
         .env("SCHEDULER_ENABLED", "false")

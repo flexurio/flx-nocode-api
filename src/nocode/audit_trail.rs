@@ -904,7 +904,7 @@ pub async fn precheck_reason_for_queue(
     } else {
         schema.primary_key.columns.clone()
     };
-    let parts = crate::nocode::pk_utils::parse_pk_values(id_raw);
+    let parts = crate::nocode::pk_utils::parse_pk_values(id_raw, pk_cols.len());
     if parts.len() != pk_cols.len() {
         return Ok(());
     }

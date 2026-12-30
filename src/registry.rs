@@ -27,7 +27,7 @@ pub struct Registry {
     pub loaded_at: chrono::DateTime<chrono::Utc>,
     /// `routes.json` order.
     pub routes: Vec<String>,
-    pub route_publics: HashSet<String>,
+    pub route_publics: Vec<crate::model::PublicRoute>,
     pub schemas: Arc<HashMap<String, Arc<TableSchema>>>,
     pub ref_foreign_keys: Arc<Vec<ReferenceForeignKey>>,
     /// `rules.json` as JSON (served by `/roles` and the MCP resource).
@@ -60,8 +60,8 @@ impl Registry {
         self.schemas.get(route).cloned()
     }
 
-    pub fn is_public(&self, route: &str) -> bool {
-        self.route_publics.contains(route)
+    pub fn is_public(&self, route: &str, method: &str) -> bool {
+        self.route_publics.iter().any(|p| p.route() == route && p.allows(method))
     }
 
     pub fn schedule(&self, name: &str) -> Option<ScheduleDef> {
@@ -89,9 +89,9 @@ pub fn schema(route: &str) -> Option<Arc<TableSchema>> {
     REGISTRY.load().schema(route)
 }
 
-/// Is `route` listed in `route_publics` of the live registry?
-pub fn is_public(route: &str) -> bool {
-    REGISTRY.load().is_public(route)
+/// Does `route_publics` of the live registry open `method` on `route`?
+pub fn is_public(route: &str, method: &str) -> bool {
+    REGISTRY.load().is_public(route, method)
 }
 
 /// Result of a reload, returned to the caller (`POST /admin/reload`) and logged.

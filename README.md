@@ -104,8 +104,8 @@ cat > .env <<'EOF'
 DB_TYPE=sqlite
 SQLITE_URL=sqlite://data.db
 LOC_CONFIG=config
-SECRET_KEY=replace_with_a_long_random_secret
-ENCRYPT_KEY=replace_with_another_random_secret
+SECRET_KEY=<output of: openssl rand -hex 32>
+ENCRYPT_KEY=<output of: openssl rand -hex 32>
 PORT=8080
 REQUIRE_AUTH=True
 DEBUG=True
@@ -216,7 +216,7 @@ cp .env.example .env
 | `PORT` | Yes | HTTP listen port (e.g. `8080`). |
 | `DB_TYPE` | Yes | One of `mysql`, `postgres`, `sqlite`, `mssql`. MongoDB support was removed in 0.7.0. |
 | `MYSQL_URL` / `POSTGRES_URL` / `SQLITE_URL` / `MSSQL_URL` | Cond. | Connection string for the selected backend. SQLite quick start: `sqlite://data.db`. |
-| `SECRET_KEY` | Yes | HMAC secret used to sign Flexurio‑issued JWTs. |
+| `SECRET_KEY` | Yes | HMAC secret used to sign Flexurio‑issued JWTs. The server refuses to start when it is empty, shorter than 16 characters or still an example value; the same goes for `ENCRYPT_KEY`. |
 | `ENCRYPT_KEY` | Yes | Symmetric key for encrypted columns (`encrypt: true`). |
 | `LOC_CONFIG` | Yes | Path to the active config profile (contains `routes.json` + `entity/`). |
 | `REQUIRE_AUTH` | No | `True` (default) to enforce JWT auth; `False` exposes routes without auth. |
@@ -237,7 +237,12 @@ cp .env.example .env
 | Variable | Description |
 |----------|-------------|
 | `CUSTOME_JWT_QUERY` | SQL run at login to enrich the JWT `cs` claim. Use `{:?}` as the user‑id placeholder, e.g. `SELECT email FROM flx_users WHERE id = {:?}`. (`CUSTOM_JWT_QUERY` is also accepted.) The first row is used: its `cs` column if present, otherwise the first column; keep the column textual to preserve leading zeros. The query runs once at boot for the `admin` user and logs a warning if it fails or returns nothing. |
-| `WHITE_LIST_IP` | Comma‑separated IPs / CIDR ranges that bypass JWT validation. |
+| `WHITE_LIST_IP` | Comma‑separated IPs / CIDR ranges that bypass JWT validation. They never count as admin (`/admin/*`, `/seed`). Do not list your reverse proxy's address. |
+| `TRUST_PROXY_HEADERS` | `true` to take the client address from `X-Forwarded-For` / `X-Real-IP`. Default `false`: the address of the TCP connection is used. Set it only when every request passes through your proxy. |
+| `TRUSTED_PROXIES` | IPs / CIDR ranges of your proxies. The client address is the last `X-Forwarded-For` hop that is not one of them. |
+| `ADMIN_ROLES` | Roles that may call `/admin/*` and `/seed`. Default `admin,Super Admin,Administrator`. |
+| `ALLOW_REGISTER` | `true` to open `POST /register`. Default `false` (`403`). |
+| `OUTBOUND_HTTP_TIMEOUT_SECS` | Timeout of calls to `function_endpoint` and external validations. Redirects are not followed. |
 | `CONVERTER_JWT_SECRET` | HMAC secret to verify externally‑issued JWTs (converter‑token mode). |
 | `CONVERTER_JWT_PUBLIC_KEY` | PEM public key (RS*/ES*/EdDSA) to verify external JWTs. Use literal `\n` for newlines. |
 | `CONVERTER_JWT_ALG` | Algorithm for external JWT verification (e.g. `HS256`, `RS256`). |
@@ -335,7 +340,7 @@ curl -X POST -H "Authorization: Bearer <admin jwt>" http://localhost:8080/admin/
 kill -HUP $(pidof flx-nocode-api)
 ```
 
-The reload re-reads the directory, runs the configuration lint, creates tables/indexes for **new or changed** entities (`CREATE … IF NOT EXISTS`; existing columns are never altered), swaps the in-memory registry atomically and drops every cached page. A rejected reload (`422`) leaves the running configuration untouched. `GET /admin/registry` shows the live generation. Admins are users whose JWT roles match `ADMIN_ROLES` (default `admin,Super Admin,Administrator,flx_roles`) or user id `1`.
+The reload re-reads the directory, runs the configuration lint, creates tables/indexes for **new or changed** entities (`CREATE … IF NOT EXISTS`; existing columns are never altered), swaps the in-memory registry atomically and drops every cached page. A rejected reload (`422`) leaves the running configuration untouched. `GET /admin/registry` shows the live generation. Admins are users whose JWT roles match `ADMIN_ROLES` (default `admin,Super Admin,Administrator`).
 
 ### Queues on Redis Streams
 
@@ -398,12 +403,12 @@ A complete purchasing example (supplier, product, purchase order with approval, 
 ```json
 {
   "routes": ["flx_users", "flx_roles", "banks", "bank_types"],
-  "route_publics": ["login", "register"]
+  "route_publics": ["banks", { "route": "bank_types", "methods": ["GET", "POST"] }]
 }
 ```
 
 * `routes` — entities to expose. Each must have a matching `entity/<name>.json`.
-* `route_publics` — routes reachable without a JWT.
+* `route_publics` — routes reachable without a JWT. A plain name opens `GET` only; list `methods` to open others. `/login` is always public.
 
 ### Adding a new route
 
@@ -468,6 +473,7 @@ Each HTTP method answers `405` unless its section sets `"enable_method": true`.
 | `function_endpoint` | *(optional)* When `function` contains a numeric `…ID` token, fetch the running number from this HTTP endpoint instead of computing `MAX(id)+1`. Empty string = use the built‑in `MAX(id)+1`. Supports `{request.field}` in the URL. Detail in [§8](#8-custom-id-generation-function). |
 | `function_endpoint_path` | *(optional)* Dotted JSON path to the number inside the `function_endpoint` response. Defaults to `data`, i.e. a response of `{ "data": 1 }`. Ignored when `function_endpoint` is empty. |
 | `encrypt` | If `true`, the value is stored encrypted with `ENCRYPT_KEY` — see [§19](#19-column-encryption). |
+| `decrypt_roles` | Roles that receive the plaintext of an `encrypt` column on `GET`; `["*"]` means every authenticated caller. Others get the ciphertext. |
 | `default` | Default value used by `generate/table`. |
 
 #### ID generation fields at a glance
@@ -2215,7 +2221,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 ```
 
 - **Authorization**:
-  - Roles in `ADMIN_ROLES` (or user `id = "1"`) may read audit rows across all entities.
+  - Roles in `ADMIN_ROLES` may read audit rows across all entities.
   - Roles listed in an entity's `audit_trail.readers` may read only the entities they are authorized for (requesting another entity returns `403 Forbidden`).
   - All other authenticated callers receive `403 Forbidden`; unauthenticated callers receive `401 Unauthorized`.
 - **Immutability**: `POST`, `PUT`, `PATCH`, `DELETE`, and `TRACE` on `/audit_trail`, `/audit_trail/{id}`, or any route targeting `flx_audit_trail` always return **`405 Method Not Allowed`**. Audit rows can never be modified or deleted via the API.
@@ -2508,7 +2514,7 @@ Core / system endpoints:
 | Method & path | Description |
 |---------------|-------------|
 | `POST /login` | Authenticate, returns a JWT (see [§16](#16-authentication--authorization)). |
-| `POST /register` | Register a user (multipart). |
+| `POST /register` | Register a user (multipart text fields `email`, `password`, `name`, `phone`). Needs `ALLOW_REGISTER=true`. |
 | `GET /roles` | List roles. |
 | `POST /token/refresh` | Exchange a refresh token for a new access + refresh pair. |
 | `POST /logout` | Revoke the current token. |
@@ -2544,7 +2550,7 @@ The default admin (email `admin`) is seeded on first start; its generated passwo
 
 ### Authorization
 
-* Routes in `route_publics` (plus `/login`, `/register`) are public.
+* Routes in `route_publics` are public for `GET`, or for the `methods` listed there. `/login` is public; `/register` only with `ALLOW_REGISTER=true`.
 * All other routes require a valid `Bearer` token.
 * IPs/CIDRs in `WHITE_LIST_IP` bypass token checks.
 * Fine‑grained, role‑/endpoint‑based rules can be defined in `LOC_CONFIG/rules.json` (per‑method `permission_id`, `allowed_fields`, and `if` conditions such as `$user.role` / `$user.id`).
@@ -2663,7 +2669,7 @@ Metrics: `flx_mcp_requests`, `flx_mcp_tool_calls`, `flx_mcp_tool_errors` on `/me
 
 ## 19. Column encryption
 
-Set `"encrypt": true` on a column to store its value encrypted at rest using `ENCRYPT_KEY` (AES‑GCM). The engine encrypts on write and decrypts on read transparently. Keep `ENCRYPT_KEY` secret and stable — rotating it requires re‑encrypting existing data.
+Set `"encrypt": true` on a column to store its value encrypted at rest using `ENCRYPT_KEY` (AES‑GCM). The engine encrypts on write. `GET` returns the ciphertext, except to the roles in the column's `decrypt_roles`. Sending that ciphertext back in a `PUT` leaves the value unchanged. The audit trail, webhooks and triggers only ever see the ciphertext. Keep `ENCRYPT_KEY` secret and stable — rotating it requires re‑encrypting existing data.
 
 ---
 
@@ -2765,6 +2771,25 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 
 ## 24. Security checklist
 
+### Upgrading to 0.7.0
+
+0.7.0 changes defaults that were unsafe. Check these before deploying:
+
+| Change | What to do |
+|--------|------------|
+| MongoDB backend removed | Move to one of the SQL backends first. |
+| `TRUST_PROXY_HEADERS` is off by default | Set it, with `TRUSTED_PROXIES`, if the API runs behind a proxy. |
+| `route_publics` names open `GET` only | List `methods` for routes that accept anonymous writes. |
+| `POST /register` is off by default | Set `ALLOW_REGISTER=true` if you use it. |
+| User id `1` and role `flx_roles` are no longer admin | The seeded `admin` user receives the role `admin`; give it to your other administrators. |
+| Weak or missing `SECRET_KEY` / `ENCRYPT_KEY` stop the boot | Set real keys. A new `SECRET_KEY` ends all sessions; a new `ENCRYPT_KEY` makes existing encrypted values unreadable. |
+| `DELETE` / `PUT` of a missing or soft-deleted record answers `404` | Clients that relied on `200` must accept `404`. |
+| Encrypted columns are no longer returned in plaintext by `POST` | Add `decrypt_roles` for the roles that need to read them. |
+| Trigger `condition.expression` is a configuration error | It was never evaluated; use `field` / `from` / `to`. |
+
+### Checklist
+
+* Behind a reverse proxy, set `TRUST_PROXY_HEADERS=true` together with `TRUSTED_PROXIES`; otherwise rate limits and the IP whitelist see the proxy's address.
 * Use long, random `SECRET_KEY` and `ENCRYPT_KEY`; keep them out of version control.
 * Rotate keys periodically (reissue tokens; re‑encrypt data if `ENCRYPT_KEY` changes).
 * Grant the database user least privilege.

@@ -241,6 +241,25 @@ fn wrap_like(raw: &str) -> String {
 // Schema helpers
 // ---------------------------------------------------------------------------
 
+/// One entry of `?sort=`: `[-]column` or `column asc|desc`, the column optionally qualified by
+/// its table. `None` when it is anything else, since the name ends up in ORDER BY.
+pub(crate) fn parse_sort_token(token: &str) -> Option<(&str, Option<bool>)> {
+    let token = token.trim();
+    let (column, asc) = match token.strip_prefix('-') {
+        Some(rest) => (rest.trim(), Some(false)),
+        None => match token.split_once(char::is_whitespace) {
+            Some((name, dir)) if dir.trim().eq_ignore_ascii_case("asc") => (name, Some(true)),
+            Some((name, dir)) if dir.trim().eq_ignore_ascii_case("desc") => (name, Some(false)),
+            Some(_) => return None,
+            None => (token, None),
+        },
+    };
+    let identifier = |s: &str| {
+        !s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    (column.split('.').count() <= 2 && column.split('.').all(identifier)).then_some((column, asc))
+}
+
 fn bare(name: &str) -> &str { name.rsplit('.').next().unwrap_or(name).trim() }
 
 /// `(bare column name, alias)` for a configured select column such as
@@ -602,12 +621,7 @@ pub fn build_read_query(
     }
     if let Some(v) = params_map.get("sort") {
         let value_str = param_str(v);
-        if !value_str.is_empty() {
-            order_col_ast = value_str
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '.' || *c == ',' || *c == ' ' || *c == '_' || *c == '-')
-                .collect();
-        }
+        if !value_str.is_empty() { order_col_ast = value_str; }
     }
     if let Some(v) = params_map.get("ascending") {
         order_type_ast = if param_str(v).eq_ignore_ascii_case("true") { "ASC".into() } else { "DESC".into() };
@@ -715,20 +729,7 @@ pub fn build_read_query(
     let global_asc = order_type_ast.eq_ignore_ascii_case("ASC");
     let mut any_order = false;
     for token in order_col_ast.split(',') {
-        let raw = token.trim();
-        if raw.is_empty() { continue; }
-        let mut col_str = raw;
-        let mut asc_opt: Option<bool> = None;
-        if let Some(stripped) = raw.strip_prefix('-') {
-            col_str = stripped.trim();
-            asc_opt = Some(false);
-        } else if let Some((name, dir)) = raw.rsplit_once(' ') {
-            let d = dir.trim().to_ascii_lowercase();
-            if d == "asc" || d == "desc" {
-                col_str = name.trim();
-                asc_opt = Some(d == "asc");
-            }
-        }
+        let Some((col_str, asc_opt)) = parse_sort_token(token) else { continue };
         if !allowed_unqualified.contains(bare(col_str)) { continue; }
         q = q.order_by(col_str.to_string(), asc_opt.unwrap_or(global_asc));
         any_order = true;
@@ -888,7 +889,10 @@ pub async fn fetch_dynamic_data(
 
     let rows = match state.store.query(&q).await {
         Ok(rs) => rs,
-        Err(e) => return Err(format!("Error NCO-GET(AST) route {}: {}. Query : {:?}", route, e, q)),
+        Err(e) => {
+            log_output("ERROR", "DATA READ", route, format!("{}. Query: {:?}", e, q), true);
+            return Err(format!("Error executing database query on {}: {}", route, e));
+        }
     };
 
     let next_cursor = if !by_id && rows.len() as u32 >= plan.limit {

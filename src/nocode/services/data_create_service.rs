@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::sync::Arc;
 // use crate::log::log_output;
 use super::web_err as err;
-use crate::crypt::{encrypt, is_encrypted_string};
+use crate::crypt::protect_column;
 use crate::database::state::DbParam;
 use crate::nocode::field_rules;
 use crate::nocode::pk_utils::{bool_kind, parse_bool_value, BoolKind};
@@ -119,7 +119,7 @@ pub async fn process_insert_request(
     let mut actor_id_opt: Option<String> = None;
     let mut claims_opt: Option<crate::auth::Claims> = None;
 
-    if state.require_auth && !state.is_public_route(route) {
+    if !state.is_anonymous(route, "POST") {
         let claims =
             get_user_info_from_token(req, state.clone()).map_err(|_| err("Invalid token"))?;
         check_access(&claims, req).map_err(|e| err(format!("Unauthorized: {}", e)))?;
@@ -285,9 +285,10 @@ fn prepare_insert(
         .post
         .columns
         .iter()
-        .map(|s| s.trim_end_matches('*'))
+        .map(|s| s.split_once('=').map_or(s.trim_end_matches('*'), |(name, _)| name))
         .collect();
-    let post_columns_vec: Vec<&str> = post_column_names.iter().copied().collect();
+    // `column=<sql formula>` entries keep their formula here.
+    let post_columns_vec: Vec<&str> = table_schema.post.columns.iter().map(String::as_str).collect();
 
     // 4. Validate Required Fields
     for post_col in &table_schema.post.columns {
@@ -395,8 +396,8 @@ fn prepare_insert(
             let string_formula = matched_string.unwrap_or("").to_string();
             if string_formula.contains('=') {
                 isformula = true;
-                let rhs = string_formula.replace(&format!("{}=", col.name), "");
-                let (frag, params) = build_formula_value_service(&rhs, body);
+                let rhs = string_formula.split_once('=').map_or("", |(_, rhs)| rhs);
+                let (frag, params) = build_formula_value_service(rhs, body);
                 insert_fields.push((
                     col.name.clone(),
                     InsertValue::RawWithParams { sql: frag, params },
@@ -479,8 +480,8 @@ fn prepare_insert(
 
         // Encrypt (after FK check uses plaintext).
         let value_for_db =
-            if col.encrypt && !str_value.is_empty() && !is_encrypted_string(&str_value) {
-                encrypt(state.encrypt_key.clone(), str_value.clone())
+            if col.encrypt {
+                protect_column(&state.encrypt_key, &table_schema.table, &col.name, &str_value).map_err(err)?
             } else {
                 str_value.clone()
             };
@@ -720,11 +721,8 @@ fn prepare_insert(
                         }
 
                         let encrypt_col = col_def_opt.map(|c| c.encrypt).unwrap_or(false);
-                        let value_for_db = if encrypt_col
-                            && !str_val.is_empty()
-                            && !is_encrypted_string(&str_val)
-                        {
-                            encrypt(state.encrypt_key.clone(), str_val.clone())
+                        let value_for_db = if encrypt_col {
+                            protect_column(&state.encrypt_key, &detail_schema.table, col_name, &str_val).map_err(err)?
                         } else {
                             str_val.clone()
                         };
@@ -844,7 +842,7 @@ pub async fn create_in_tx(
         if !table_schema.post.enable_method {
             return Err(format!("Forbidden: POST is disabled for '{}'", route));
         }
-        if state.require_auth && !state.is_public_route(route) {
+        if !state.is_anonymous(route, "POST") {
             let claims = create
                 .request
                 .claims
@@ -880,28 +878,29 @@ pub async fn create_in_tx(
 fn build_formula_value_service(raw: &str, body: &Value) -> (String, Vec<DbParam>) {
     let mut sql = raw.to_string();
     let mut params: Vec<DbParam> = Vec::new();
-    let exprs = crate::helpers::extract_expressions(&sql);
-    for expr in exprs.into_iter() {
+    // In order of appearance, one occurrence at a time: the n-th `?` is the n-th parameter.
+    for expr in crate::helpers::extract_expressions(raw) {
         let needle = format!("{{{}}}", expr);
-        if expr.contains('[') {
-            let sub = crate::database::state::convert_to_sql(&expr);
-            sql = sql.replace(&needle, &sub);
-        } else if let Some(stripped) = expr.strip_prefix("request.") {
-            let val = body
-                .get(stripped)
-                .map(|v| v.to_string().replace('"', "").replace("null", ""))
-                .unwrap_or_default();
-            if let Ok(n) = val.parse::<i64>() {
-                params.push(DbParam::I64(n));
+        let replacement = if expr.contains('[') {
+            crate::database::state::convert_to_sql(&expr)
+        } else if let Some(field) = expr.strip_prefix("request.") {
+            let val = match body.get(field) {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+            };
+            params.push(if let Ok(n) = val.parse::<i64>() {
+                DbParam::I64(n)
             } else if let Ok(f) = val.parse::<f64>() {
-                params.push(DbParam::F64(f));
+                DbParam::F64(f)
             } else {
-                params.push(DbParam::Str(val));
-            }
-            sql = sql.replace(&needle, "?");
+                DbParam::Str(val)
+            });
+            "?".to_string()
         } else {
-            sql = sql.replace(&needle, "");
-        }
+            String::new()
+        };
+        sql = sql.replacen(&needle, &replacement, 1);
     }
     (sql, params)
 }
@@ -927,6 +926,23 @@ fn is_generated_id_collision(e: &str, table: &str) -> bool {
 fn is_retryable_tx_failure(e: &str) -> bool {
     let m = e.to_ascii_lowercase();
     m.contains("1213") || m.contains("deadlock") || m.contains("could not be initialised")
+}
+
+#[cfg(test)]
+mod formula_value_tests {
+    use super::{build_formula_value_service, DbParam};
+
+    #[test]
+    fn parameters_follow_the_placeholders() {
+        let body = serde_json::json!({ "qty": 3, "price": 2.5, "note": "a \"b\"" });
+        let (sql, params) =
+            build_formula_value_service("{request.qty} * {request.price} + {request.qty} || {request.note}", &body);
+        assert_eq!(sql, "? * ? + ? || ?");
+        assert!(matches!(
+            params.as_slice(),
+            [DbParam::I64(3), DbParam::F64(p), DbParam::I64(3), DbParam::Str(n)] if *p == 2.5 && n == "a \"b\""
+        ));
+    }
 }
 
 #[cfg(test)]

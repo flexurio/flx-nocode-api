@@ -154,7 +154,7 @@ pub async fn create_table(
     table_schema: Arc<TableSchema>,
     req: actix_web::HttpRequest,
 ) -> impl Responder {
-    if state.require_auth && !state.is_public_route(&route){
+    if state.require_auth {
         let claims = match get_user_info_from_token(&req, state.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -600,6 +600,7 @@ mod tests {
             ..Default::default()
         };
         schema.columns.push(Column {
+            decrypt_roles: Vec::new(),
             name: "col_default".to_string(),
             type_data: "tinyint".to_string(),
             nullable: false,

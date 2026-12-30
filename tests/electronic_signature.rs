@@ -212,6 +212,7 @@ async fn start_server() -> Server {
         .env("PORT", port.to_string())
         .env("HOST", "127.0.0.1")
         .env("REQUIRE_AUTH", "true")
+        .env("ALLOW_REGISTER", "true")
         .env("ADMIN_ROLES", "admin")
         .env("RATE_LIMIT_ALL_PER_SEC", "0")
         .env("RATE_LIMIT_LOGIN_PER_MIN", "3")

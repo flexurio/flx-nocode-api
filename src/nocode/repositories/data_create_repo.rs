@@ -208,7 +208,7 @@ async fn validate_unique_constraints_batch(
 
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
     let (union_sql, params) = ds
-        .preview_validate_unique_batch(table, &unique_checks, None)
+        .preview_validate_unique_batch(table, &unique_checks, &[])
         .map_err(|e| format!("Error building unique check query: {}", e))?;
 
     log_output("QUERY", "UNIQUE BATCH", "POST", union_sql.clone(), true);
@@ -278,7 +278,7 @@ async fn fetch_next_number_from_endpoint(
 
     log_output("DEBUG", "ID ENDPOINT", "GET", url.clone(), true);
 
-    let client = reqwest::Client::new();
+    let client = &*crate::helpers::OUTBOUND_HTTP;
     let mut builder = client.get(&url);
     if let Some(token) = auth_token {
         builder = builder.header("Authorization", token);
@@ -475,7 +475,7 @@ pub async fn generate_brace_id(
 
 /// Build the custom id described by the `id` column's `function` tokens, taking the running
 /// number from `function_endpoint`, `flx_sequences` (SQL), seeded from MAX(id).
-async fn generate_custom_id(
+pub async fn generate_custom_id(
     state: &AppState,
     tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table_schema: &TableSchema,
@@ -683,6 +683,17 @@ pub async fn insert_in_tx(
         .map_err(|e| format!("Error in pre-process: {}", e))?;
     }
 
+    // Ciphertext of the encrypted columns: triggers, audit rows and webhooks get what was
+    // stored, only the response keeps the caller's own plaintext.
+    let ciphertext: Vec<(String, Value)> = insert_fields
+        .iter()
+        .filter(|(name, _)| table_schema.columns.iter().any(|c| c.encrypt && c.name == *name))
+        .filter_map(|(name, v)| match v {
+            InsertValue::Param(DbParam::Str(s)) => Some((name.clone(), Value::String(s.clone()))),
+            _ => None,
+        })
+        .collect();
+
     // INSERT, with RETURNING id when supported
     let (sql, params) = ds
         .preview_insert_with_returning(&table_schema.table, &insert_fields, &["id"])
@@ -744,6 +755,8 @@ pub async fn insert_in_tx(
     }
 
     let id_str = record_id_string(&doc_map);
+    let mut stored = doc_map.clone();
+    stored.extend(ciphertext);
     let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
 
     // Action triggers for on_create
@@ -754,7 +767,7 @@ pub async fn insert_in_tx(
             parent_table: &table_schema.table,
             parent_pk: &id_str,
             old_record: &empty_old,
-            new_record: &doc_map,
+            new_record: &stored,
             request_body: body,
             actor_id: claims.map(|c| c.id.as_str()).filter(|s| !s.is_empty()),
             claims,
@@ -785,17 +798,21 @@ pub async fn insert_in_tx(
 
     // CPOB structured audit trail (POST). Trigger write-backs already have their own rows.
     if crate::nocode::audit_trail::is_enabled(table_schema) {
-        crate::nocode::audit_trail::record_create_in_tx(&mut *tx, table_schema, route, &id_str, &doc_map, audit_ctx)
+        crate::nocode::audit_trail::record_create_in_tx(&mut *tx, table_schema, route, &id_str, &stored, audit_ctx)
             .await
             .map_err(|e| format!("Error recording audit trail: {}", e))?;
     }
 
+    stored.extend(effects.parent_patch.clone());
     doc_map.extend(effects.parent_patch);
+    if table_schema.table == "flx_users" {
+        doc_map.remove("password");
+    }
 
     // Transactional outbox: webhook rows commit together with the record.
     if !table_schema.webhooks.is_empty() {
         let actor = body.get("__actor_id__").and_then(|v| v.as_str());
-        crate::nocode::outbox::enqueue_in_tx(&mut *tx, table_schema, route, "on_create", &id_str, actor, &doc_map, None)
+        crate::nocode::outbox::enqueue_in_tx(&mut *tx, table_schema, route, "on_create", &id_str, actor, &stored, None)
             .await
             .map_err(|e| format!("Error queueing webhook: {}", e))?;
     }

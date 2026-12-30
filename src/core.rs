@@ -6,7 +6,6 @@ use actix_web::{
     web::{self, Data},
 };
 use base64::{self, Engine};
-use rand::RngExt;
 use serde_json::{Value, json};
 
 use crate::rate_limit::{RL_WINDOW_LOGIN, RL_WINDOW_LOGIN_FAIL, RL_WINDOW_VERIFY_PASSWORD};
@@ -200,6 +199,26 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         ("".to_string(), String::new(), "".to_string())
     };
 
+    // Failure limits within a 5-minute window, per user and per IP. Checked before the
+    // password: once exhausted, even the right one is refused, otherwise guessing
+    // could simply continue. A value <= 0 disables that limiter.
+    let as_limit = |v: i64| u32::try_from(v.min(u32::MAX as i64)).ok().filter(|l| *l > 0);
+    let fail_limits: Vec<(String, u32)> = [
+        as_limit(*RATE_LIMIT_LOGIN_FAIL_USER).map(|l| (format!("loginfail:user:{}", email.to_lowercase()), l)),
+        as_limit(*RATE_LIMIT_LOGIN_FAIL_IP).map(|l| (format!("loginfail:ip:{}", ip_key), l)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if fail_limits.iter().any(|(key, limit)| RL_WINDOW_LOGIN_FAIL.is_exhausted(key, *limit)) {
+        return HttpResponse::TooManyRequests().json(WebResponse {
+            success: false,
+            message: "Too many login attempts".into(),
+            total_data: 0,
+            data: Value::Null,
+        });
+    }
+
     // Verify credentials. New credentials are stored as one-way Argon2 hashes.
     // Legacy deployments may still hold AES-encrypted (reversible) passwords, so
     // we transparently verify those and opportunistically re-hash on success.
@@ -209,7 +228,7 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         verify_password_async(pass_in.to_string(), password_db.clone()).await
     } else if stored_is_legacy {
         // Legacy reversible format: compare against the decrypted value.
-        pass_in == decrypt(state.encrypt_key.clone(), password_db.clone())
+        decrypt(&state.encrypt_key, &password_db).is_ok_and(|p| p == pass_in)
     } else {
         // No stored credential (user absent/disabled). Run a dummy verify so the
         // response time is comparable to the valid-user path.
@@ -218,33 +237,8 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
     };
 
     if !password_ok {
-        // Apply per-user and per-IP failure rate limits within a 5-minute window.
-        // Any of these env values <= 0 disables that specific limiter.
-        // Defaults if env not set: user=5 per 5 min, ip=20 per 5 min
-        let fail_user_limit_i64: i64 = *RATE_LIMIT_LOGIN_FAIL_USER;
-        let fail_ip_limit_i64: i64 = *RATE_LIMIT_LOGIN_FAIL_IP;
-
-        let mut over_user = false;
-        let mut over_ip = false;
-        let user_key = email.to_lowercase();
-        if fail_user_limit_i64 > 0 {
-            let limit = (fail_user_limit_i64.min(u32::MAX as i64)) as u32;
-            over_user = !RL_WINDOW_LOGIN_FAIL
-                .check_and_increment(&format!("loginfail:user:{}", user_key), limit);
-        }
-        if fail_ip_limit_i64 > 0 {
-            let limit = (fail_ip_limit_i64.min(u32::MAX as i64)) as u32;
-            over_ip = !RL_WINDOW_LOGIN_FAIL
-                .check_and_increment(&format!("loginfail:ip:{}", ip_key), limit);
-        }
-
-        if over_user || over_ip {
-            return HttpResponse::TooManyRequests().json(WebResponse {
-                success: false,
-                message: "Too many login attempts".into(),
-                total_data: 0,
-                data: Value::Null,
-            });
+        for (key, limit) in &fail_limits {
+            RL_WINDOW_LOGIN_FAIL.check_and_increment(key, *limit);
         }
 
         return HttpResponse::Unauthorized().json(WebResponse {
@@ -627,7 +621,7 @@ pub async fn verify_password(
     let password_ok = if is_argon2_hash(&password_db) {
         verify_password_async(pass_in, password_db).await
     } else if stored_is_legacy {
-        pass_in == decrypt(state.encrypt_key.clone(), password_db)
+        decrypt(&state.encrypt_key, &password_db).is_ok_and(|p| p == pass_in)
     } else {
         let _ = verify_password_async(pass_in, DUMMY_PASSWORD_HASH.clone()).await;
         false
@@ -661,33 +655,34 @@ pub async fn verify_password(
 
 // NCO-POST
 pub async fn register(state: Data<AppState>, multipart: Multipart) -> impl Responder {
-    let body = match multipart_to_json(multipart).await {
-        Ok(v) => v,
-        Err(e) => {
-            return HttpResponse::BadRequest().json(WebResponse {
-                success: false,
-                message: format!("Invalid multipart: {}", e),
-                total_data: 0,
-                data: Value::Null,
-            });
-        }
-    };
-
-    if body["email"] == "" || body["password"] == "" || body["name"] == "" || body["phone"] == "" {
-        return HttpResponse::BadRequest().json(WebResponse {
+    let refuse = |status: actix_web::http::StatusCode, message: &str| {
+        HttpResponse::build(status).json(WebResponse {
             success: false,
-            message: "Email and Password is required".to_string(),
+            message: message.to_string(),
             total_data: 0,
             data: Value::Null,
-        });
-    }
-
-    let password_value = &body["password"];
-    let password = if let Some(s) = password_value.as_str() {
-        s.to_string()
-    } else {
-        password_value.to_string()
+        })
     };
+    let enabled = std::env::var("ALLOW_REGISTER")
+        .is_ok_and(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"));
+    if !enabled {
+        return refuse(actix_web::http::StatusCode::FORBIDDEN, "Registration is disabled");
+    }
+    let body = match multipart_to_json(multipart, false).await {
+        Ok(v) => v,
+        Err(e) => return refuse(actix_web::http::StatusCode::BAD_REQUEST, &format!("Invalid multipart: {}", e)),
+    };
+
+    // Numeric-looking form fields arrive as JSON numbers.
+    let text = |key: &str| match &body[key] {
+        Value::String(s) => s.trim().to_string(),
+        Value::Null => String::new(),
+        v => v.to_string(),
+    };
+    let (email, phone, name, password) = (text("email"), text("phone"), text("name"), text("password"));
+    if [&email, &phone, &name, &password].iter().any(|v| v.is_empty()) {
+        return refuse(actix_web::http::StatusCode::BAD_REQUEST, "email, password, name and phone are required");
+    }
 
     let encrypt_password = hash_password_async(password).await;
 
@@ -697,10 +692,6 @@ pub async fn register(state: Data<AppState>, multipart: Multipart) -> impl Respo
         .naive_local()
         .format("%Y-%m-%d %H:%M:%S")
         .to_string();
-    let email = body["email"].to_string().trim_matches('"').to_string();
-    let phone = body["phone"].to_string().trim_matches('"').to_string();
-    let name = body["name"].to_string().trim_matches('"').to_string();
-
     // enabled type depends on DB: Postgres expects boolean, others accept 1/0
     let enabled_val = match state.db_type.as_str() {
         "postgres" => Value::Bool(true),
@@ -745,12 +736,7 @@ pub async fn register(state: Data<AppState>, multipart: Multipart) -> impl Respo
             total_data: 1,
             data: Value::Null,
         }),
-        Err(err) => HttpResponse::InternalServerError().json(WebResponse {
-            success: false,
-            message: format!("Error NCO-POST: {}", err),
-            total_data: 0,
-            data: Value::Null,
-        }),
+        Err(err) => crate::error::ApiError::respond_message(&format!("Error NCO-POST: {}", err)),
     }
 }
 
@@ -928,8 +914,7 @@ pub async fn generate_users(
 
     if id_user == 0 {
         id_user = 1;
-        // create string number
-        let random_pass = rand::rng().random_range(1000..9999).to_string();
+        let random_pass = crate::cli::generate_random_password();
         let encrypt_password = hash_password(&random_pass);
 
         println!("==========================================");
@@ -1052,15 +1037,8 @@ pub async fn generate_users(
             log_output("ERROR", "QUERY", "generate/table/flx_users-sequence", err.to_string(), true);
         }
 
-        // Insert default roles (two rows) with AST bulk insert
-        if let Err(err) = generate_role_admin(
-            &state,
-            ds,
-            id_user,
-            vec!["flx_users".into(), "flx_roles".into()],
-        )
-        .await
-        {
+        let endpoints = vec!["flx_users".into(), "flx_roles".into()];
+        if let Err(err) = generate_role_admin(&state, ds, id_user, endpoints).await {
             log_output(
                 "ERROR",
                 "generate_users",
@@ -1068,6 +1046,19 @@ pub async fn generate_users(
                 format!("Failed to generate roles: {}", err),
                 true,
             );
+        }
+    }
+
+    // The bootstrap account administers by role, not by its id. Accounts created before
+    // 0.7 do not have that role yet.
+    let admin = crate::auth::Claims {
+        rl: roles_for_user(&state, &id_user.to_string()).await,
+        ..Default::default()
+    };
+    if !admin.has_role("admin") {
+        let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+        if let Err(err) = generate_role_admin(&state, ds, id_user, vec!["admin".into()]).await {
+            log_output("ERROR", "generate_users", "generate_role_admin", format!("Failed to grant the admin role: {}", err), true);
         }
     }
 

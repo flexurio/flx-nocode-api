@@ -42,7 +42,7 @@ pub async fn execute_procedure(
          }
          Err(e) => {
              let _ = tx.rollback().await;
-             Err(format!("Error NCO-PATCH: {}", e))
+             Err(format!("Error executing database procedure: {}", e))
          }
     }
 }

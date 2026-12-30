@@ -758,12 +758,12 @@ impl SqlStore {
     }
 
     /// Build a batch UNION ALL query to validate unique constraints.
-    /// Supports optional PK exclusion for UPDATE operations.
+    /// `exclude_pk` (all key columns) leaves out the row being updated.
     pub fn preview_validate_unique_batch(
         &self,
         table: &str,
         checks: &[UniqueCheck],
-        exclude_pk: Option<(&str, DbParam)>,
+        exclude_pk: &[(String, DbParam)],
     ) -> anyhow::Result<(String, Vec<DbParam>)> {
         if checks.is_empty() { return Ok(("".to_string(), vec![])); }
 
@@ -778,10 +778,16 @@ impl SqlStore {
                  conds.push(format!("{} = {}", col, next_placeholder_for(&self.db_type, idx)));
                  params.push(val.clone());
              }
-             if let Some((pk_col, pk_val)) = &exclude_pk {
-                 idx += 1;
-                 conds.push(format!("{} <> {}", pk_col, next_placeholder_for(&self.db_type, idx)));
-                 params.push(pk_val.clone());
+             if !exclude_pk.is_empty() {
+                 let same_row: Vec<String> = exclude_pk
+                     .iter()
+                     .map(|(pk_col, pk_val)| {
+                         idx += 1;
+                         params.push(pk_val.clone());
+                         format!("{} = {}", pk_col, next_placeholder_for(&self.db_type, idx))
+                     })
+                     .collect();
+                 conds.push(format!("NOT ({})", same_row.join(" AND ")));
              }
              
              // Returns 1 if duplicate exists (invalid), 0 if unique (valid)

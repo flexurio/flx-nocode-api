@@ -212,3 +212,35 @@ pub async fn run_table_generation(app_state: &web::Data<AppState>) -> anyhow::Re
 //         }
 //     });
 // }
+
+/// Refuse keys an attacker could guess: signing tokens with a published example
+/// value lets anyone log in as anyone.
+pub fn check_key(name: &str, value: &str) -> Result<(), String> {
+    const MIN_LEN: usize = 16;
+    const PLACEHOLDERS: [&str; 6] = ["change", "replace_with", "your-", "your_", "placeholder", "example"];
+    let lower = value.trim().to_ascii_lowercase();
+    let problem = if lower.is_empty() {
+        "is not set".to_string()
+    } else if lower.len() < MIN_LEN {
+        format!("is shorter than {} characters", MIN_LEN)
+    } else if PLACEHOLDERS.iter().any(|p| lower.contains(p)) {
+        "still holds an example value".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(format!("{} {}. Generate one with `openssl rand -hex 32` or run `flx-nocode-api init`.", name, problem))
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::check_key;
+
+    #[test]
+    fn weak_keys_are_refused() {
+        for v in ["", "  ", "short", "your-super-secret-key-change-this-in-production", "replace_with_a_long_random_secret"] {
+            let e = check_key("SECRET_KEY", v).unwrap_err();
+            assert!(e.starts_with("SECRET_KEY"), "{e}");
+        }
+        assert!(check_key("SECRET_KEY", "0123456789abcdef0123456789abcdef").is_ok());
+    }
+}

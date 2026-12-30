@@ -125,9 +125,8 @@ pub fn validate_token(
     req: &actix_web::HttpRequest,
     state: &web::Data<AppState>,
 ) -> Result<Claims, Box<HttpResponse>> {
-    // Fast path: check IP whitelist and public routes first
-    if is_ip_whitelisted(req, &state.whitelist_ips) ||
-        state.is_public_route(req.path()) {
+    // Fast path: whitelisted machine-to-machine callers
+    if is_ip_whitelisted(req, &state.whitelist_ips) {
         return Ok(Claims::default());
     }
 
@@ -799,8 +798,45 @@ fn claims_from_converter(json: &Value, converter: &ClaimsConverter) -> Claims {
 }
 
 fn is_ip_whitelisted(req: &actix_web::HttpRequest, whitelist: &[String]) -> bool {
+    if whitelist.is_empty() {
+        return false;
+    }
     let ip = get_client_ip(req);
-    whitelist.contains(&ip)
+    whitelist.iter().any(|rule| crate::helpers::ip_matches(&ip, rule))
+}
+
+/// Roles that may call `/admin/*`, seed tables and read every audit row
+/// (`ADMIN_ROLES`, comma-separated).
+static ADMIN_ROLES: Lazy<Vec<String>> = Lazy::new(|| {
+    env::var("ADMIN_ROLES")
+        .unwrap_or_else(|_| "admin,Super Admin,Administrator".to_string())
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+});
+
+/// Does the caller hold one of `ADMIN_ROLES`? Anonymous and IP-whitelisted
+/// callers (role `*`) are not administrators.
+pub fn is_admin(claims: &Claims) -> bool {
+    ADMIN_ROLES.iter().any(|role| claims.has_role(role))
+}
+
+#[cfg(test)]
+mod is_admin_tests {
+    use super::{is_admin, Claims};
+
+    #[test]
+    fn only_named_roles_count() {
+        let with = |id: &str, rl: &str| is_admin(&Claims { id: id.into(), rl: rl.into(), ..Claims::default() });
+        for rl in ["admin/1", "ADMIN", "user/2,administrator/1", "Super Admin/127"] {
+            assert!(with("9", rl), "{rl}");
+        }
+        // Neither the first user, nor a full bitmask, nor access to `flx_roles` makes an administrator.
+        for rl in ["", "127", "*/127", "flx_roles/127", "user/1,viewer/2"] {
+            assert!(!with("1", rl), "{rl}");
+        }
+    }
 }
 
 // Contoh penggunaan
@@ -815,8 +851,6 @@ pub fn get_user_info_from_token(
     }
 
     if is_ip_whitelisted(req, &state.whitelist_ips) {
-        println!("IP is whitelisted, returning default claims.");
-        // Anda bisa sesuaikan isi Claims berikut sesuai kebutuhan
         return Ok(Claims::default());
     }
 

@@ -172,21 +172,18 @@ where
             let fut = self.service.call(req);
             return Box::pin(fut);
         }
-        // Access AppState to evaluate public routes
-        let is_public = req
-            .app_data::<web::Data<AppState>>()
-            .map(|st| {
-                let route = req.path().trim_start_matches('/');
-                // `GET /<route>/{id}` is as public as `GET /<route>`; writes by id are not.
-                st.is_public_route(route)
-                    || (req.method() == actix_web::http::Method::GET
-                        && route.trim_end_matches('/').split_once('/').is_some_and(|(entity, id)| {
-                            !id.contains('/')
-                                && st.is_public_route(entity)
-                                && crate::registry::schema(entity).is_some()
-                        }))
-            })
-            .unwrap_or(false);
+        // Routes opened to anonymous callers (`route_publics`)
+        let is_public = {
+            let route = req.path().trim_matches('/');
+            let method = req.method().as_str();
+            crate::registry::is_public(route, method)
+                // `/<route>/{id}` follows `/<route>`.
+                || route.split_once('/').is_some_and(|(entity, id)| {
+                    !id.contains('/')
+                        && crate::registry::is_public(entity, method)
+                        && crate::registry::schema(entity).is_some()
+                })
+        };
         if is_public {
             let fut = self.service.call(req);
             return Box::pin(fut);

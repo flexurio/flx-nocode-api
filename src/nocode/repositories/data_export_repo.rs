@@ -21,6 +21,6 @@ pub async fn execute_export_query(
 
     match state.store.query(query).await {
         Ok(res) => Ok(res),
-        Err(e) => Err(format!("Error EXPORT(AST) query: {}", e)),
+        Err(e) => Err(format!("Error executing database export query: {}", e)),
     }
 }

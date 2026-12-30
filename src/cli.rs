@@ -16,16 +16,11 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
-/// Generate a random 4-digit numeric password.
-fn generate_random_password() -> String {
-    const CHARSET: &[u8] = b"0123456789";
+/// Random password of 20 letters and digits (about 116 bits), without look-alikes.
+pub fn generate_random_password() -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     let mut rng = rand::rng();
-    (0..4)
-        .map(|_| {
-            let idx = rng.random_range(0..CHARSET.len());
-            CHARSET[idx] as char
-        })
-        .collect()
+    (0..20).map(|_| CHARSET[rng.random_range(0..CHARSET.len())] as char).collect()
 }
 
 /// Run the `reset-password` CLI command.

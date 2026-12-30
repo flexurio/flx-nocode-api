@@ -69,3 +69,33 @@ pub fn refuse_ignored_filters(
     crate::log::log_output("WARN", "IGNORED FILTER", route, format!("{:?}", message), false);
     None
 }
+
+/// Encrypted columns whose plaintext `claims` may read (`decrypt_roles`). Never the
+/// user password, which older installations stored reversibly.
+pub fn decryptable_columns<'a>(
+    table_schema: &'a crate::model::TableSchema,
+    claims: Option<&crate::auth::Claims>,
+) -> Vec<&'a str> {
+    let Some(claims) = claims else { return Vec::new() };
+    table_schema
+        .columns
+        .iter()
+        .filter(|c| c.encrypt && !(table_schema.table == "flx_users" && c.name == "password"))
+        .filter(|c| c.decrypt_roles.iter().any(|r| r.trim() == "*" || claims.has_role(r)))
+        .map(|c| c.name.as_str())
+        .collect()
+}
+
+/// Replace the ciphertext of `columns` in `rows`. A value that cannot be decrypted
+/// (written before encryption was enabled, or with another key) is left as it is.
+pub fn decrypt_rows(key: &str, columns: &[&str], rows: &mut [Value]) {
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        for col in columns {
+            if let Some(Value::String(s)) = row.get_mut(*col)
+                && let Ok(plain) = crate::crypt::decrypt(key, s)
+            {
+                *s = plain;
+            }
+        }
+    }
+}

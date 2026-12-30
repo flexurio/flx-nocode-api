@@ -922,7 +922,7 @@ pub async fn call_tool(
 
 /// Evaluate `rules.json` for `op` exactly like the REST services do.
 fn caller_may(state: &AppState, identity: &CallerIdentity, entity: &str, op: Op) -> Option<bool> {
-    if !state.require_auth || state.is_public_route(entity) {
+    if state.is_anonymous(entity, op.method().as_str()) {
         return None;
     }
     let claims = identity.claims.as_ref()?;

@@ -33,8 +33,9 @@ pub async fn delete(
                 },
                 None => crate::error::ApiError::from_message(&err),
             };
-            if bad_request.is_none() && err.contains("not found") {
-                // Historical contract for DELETE on a missing row.
+            let missing_row = err.starts_with(crate::nocode::repositories::data_update_repo::NOT_FOUND_PREFIX);
+            if bad_request.is_none() && !missing_row && err.contains("not found") {
+                // The route's own configuration is missing.
                 status.status = actix_web::http::StatusCode::FAILED_DEPENDENCY;
             }
             let message = status.message.clone();

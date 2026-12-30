@@ -182,8 +182,21 @@ async fn deliver(client: &reqwest::Client, target: &str, headers: &str, payload:
     }
 }
 
-/// Deliver one claimed row and record the result.
-async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, max_attempts: i64) {
+/// Rows to deliver now: pending ones, and `sending` ones whose lease ran out because the
+/// worker that claimed them died.
+fn due_filter(now: &str) -> QF {
+    QF::And(vec![
+        QF::Or(vec![
+            QF::Eq("status".into(), QV::Str("pending".into())),
+            QF::Eq("status".into(), QV::Str("sending".into())),
+        ]),
+        QF::Lte("next_attempt_at".into(), QV::Str(now.into())),
+    ])
+}
+
+/// Deliver one row, if this worker wins the claim, and record the result. The claim holds
+/// for `lease_secs`; after that another worker may take the row over.
+async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, max_attempts: i64, lease_secs: i64) {
     let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let attempts = row.get("attempts").and_then(|v| v.as_i64()).unwrap_or(0);
     let target = row.get("target").and_then(|v| v.as_str()).unwrap_or("");
@@ -193,16 +206,20 @@ async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, ma
     // Claim: only one worker/replica wins the conditional update.
     let claimed = match state.store.begin_tx().await {
         Ok(mut tx) => {
+            let lease_end = chrono::Utc::now() + chrono::Duration::seconds(lease_secs);
             let n = tx
                 .update(
                     TABLE,
-                    Some(QF::And(vec![QF::Eq("id".into(), QV::I64(id)), QF::Eq("status".into(), QV::Str("pending".into()))])),
-                    json!({ "status": "sending", "attempts": attempts + 1 }),
+                    Some(QF::And(vec![QF::Eq("id".into(), QV::I64(id)), QF::Eq("attempts".into(), QV::I64(attempts)), due_filter(&now_iso())])),
+                    json!({
+                        "status": "sending",
+                        "attempts": attempts + 1,
+                        "next_attempt_at": lease_end.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    }),
                 )
                 .await
                 .unwrap_or(0);
-            let _ = tx.commit().await;
-            n == 1
+            tx.commit().await.is_ok() && n == 1
         }
         Err(_) => false,
     };
@@ -226,7 +243,11 @@ async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, ma
             json!({ "status": "pending", "last_error": e, "next_attempt_at": next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) })
         }
     };
-    let _ = state.store.update(TABLE, Some(QF::Eq("id".into(), QV::I64(id))), patch).await;
+    // `attempts` is unchanged only while the claim is still ours.
+    let mine = QF::And(vec![QF::Eq("id".into(), QV::I64(id)), QF::Eq("attempts".into(), QV::I64(attempts + 1))]);
+    if let Err(e) = state.store.update(TABLE, Some(mine), patch).await {
+        log_output("WARN", "OUTBOX", "RESULT", format!("id={}: {}", id, e), true);
+    }
 }
 
 /// Poll `flx_outbox` and deliver due rows. One task per process; replicas
@@ -237,6 +258,7 @@ pub fn start_worker(state: Arc<AppState>) {
     let max_attempts: i64 = std::env::var("OUTBOX_MAX_ATTEMPTS").ok().and_then(|s| s.parse().ok()).unwrap_or(8).max(1);
     let timeout_secs: u64 = std::env::var("OUTBOX_HTTP_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10).max(1);
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs)).build().unwrap_or_default();
+    let lease_secs = timeout_secs as i64 + 60;
     log_output("OUTBOX", "START", "worker", format!("poll={}ms batch={} max_attempts={}", poll_ms, batch, max_attempts), true);
 
     tokio::spawn(async move {
@@ -250,16 +272,13 @@ pub fn start_worker(state: Arc<AppState>) {
             tick += 1;
             let due = QQ::from(TABLE)
                 .select(["id", "attempts", "target", "headers", "payload"])
-                .r#where(QF::And(vec![
-                    QF::Eq("status".into(), QV::Str("pending".into())),
-                    QF::Lte("next_attempt_at".into(), QV::Str(now_iso())),
-                ]))
+                .r#where(due_filter(&now_iso()))
                 .order_by("id", true)
                 .limit(batch);
             match state.store.query(&due).await {
                 Ok(rows) => {
                     for row in &rows {
-                        process_row(&state, &client, row, max_attempts).await;
+                        process_row(&state, &client, row, max_attempts, lease_secs).await;
                     }
                 }
                 Err(e) => {

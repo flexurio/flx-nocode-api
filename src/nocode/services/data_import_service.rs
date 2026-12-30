@@ -8,14 +8,14 @@ use std::sync::Arc;
 use crate::AppState;
 use crate::audit::{AuditEntry, write_audit};
 use crate::auth::{Claims, check_access, get_user_info_from_token};
-use crate::crypt::{encrypt, is_encrypted_string};
+use crate::crypt::protect_column;
 use crate::helpers::get_client_ip;
 use crate::log::log_output;
 use crate::model::{TableSchema, WebResponse};
 use crate::nocode::foreign_key::check_data_foreign_key;
 use crate::nocode::id_pattern::IdPattern;
-use crate::nocode::repositories::data_create_repo::generate_brace_id;
-use crate::nocode::repositories::data_import_repo::{calculate_max_id, perform_bulk_insert_sql};
+use crate::nocode::repositories::data_create_repo::generate_custom_id;
+use crate::nocode::repositories::data_import_repo::perform_bulk_insert_sql;
 use crate::storage::sql_store::InsertValue;
 
 // Helper to determine bulk batch size
@@ -26,79 +26,25 @@ fn get_import_batch_size() -> usize {
         .unwrap_or(500)
 }
 
-/// Id of an imported row that has none, for a brace pattern: same counter as `POST`.
-async fn next_brace_id(
+/// Id of an imported row that has none: same pattern and counter as `POST`.
+async fn next_id(
     state: &AppState,
     tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table_schema: &TableSchema,
-    pattern: &IdPattern,
+    function: &str,
     row: &Map<String, Value>,
     additional: &Map<String, Value>,
     auth_token: Option<&str>,
 ) -> Result<String, String> {
-    let id_col = table_schema
-        .columns
-        .iter()
-        .find(|c| c.name == "id")
-        .ok_or_else(|| "no id column".to_string())?;
     let mut body = row.clone();
     body.extend(additional.clone());
-    generate_brace_id(state, tx, &table_schema.table, id_col, pattern, &Value::Object(body), auth_token).await
+    let tokens: Vec<String> = function.split('/').map(str::to_string).collect();
+    generate_custom_id(state, tx, table_schema, &Value::Object(body), &tokens, auth_token).await
 }
 
-// Helper: build prefix/width from a `/`-syntax function
-fn derive_id_prefix_and_width(function: &str) -> (String, usize) {
-    let parts: Vec<&str> = function.split('/').collect();
-    let mut prefix = String::new();
-    let mut width: usize = 0;
-    for part in parts.iter() {
-        match *part {
-            "%Y" => {
-                prefix.push('/');
-                prefix.push_str(&chrono::Utc::now().format("%Y").to_string());
-            }
-            "%m" => {
-                prefix.push('/');
-                prefix.push_str(&chrono::Utc::now().format("%m").to_string());
-            }
-            "%d" => {
-                prefix.push('/');
-                prefix.push_str(&chrono::Utc::now().format("%d").to_string());
-            }
-            "%mROMAWI" => {
-                prefix.push('/');
-                let m = chrono::Utc::now().format("%m").to_string();
-                let roman = match m.as_str() {
-                    "01" => "I",
-                    "02" => "II",
-                    "03" => "III",
-                    "04" => "IV",
-                    "05" => "V",
-                    "06" => "VI",
-                    "07" => "VII",
-                    "08" => "VIII",
-                    "09" => "IX",
-                    "10" => "X",
-                    "11" => "XI",
-                    "12" => "XII",
-                    _ => "",
-                };
-                prefix.push_str(roman);
-            }
-            p if p.contains("ID") => {
-                let s_append = p.replace("ID", "");
-                width = s_append.len();
-            }
-            other => {
-                prefix.push('/');
-                prefix.push_str(other);
-            }
-        }
-    }
-    if !prefix.is_empty() {
-        prefix.remove(0);
-    }
-    (prefix, width)
+/// Top-level fields read by the `{request.<path>}` tokens of an id function.
+fn id_request_fields(function: &str) -> impl Iterator<Item = &str> {
+    function.split("{request.").skip(1).filter_map(|s| s.split_once('}')).map(|(path, _)| path.split('.').next().unwrap_or(path))
 }
 
 fn json_value_to_string(v: &Value) -> String {
@@ -204,7 +150,7 @@ pub async fn process_import_request(
 ) -> Result<WebResponse, WebResponse> {
     // 1. Auth Check
     let mut claims = Claims::default();
-    if state.require_auth && !state.is_public_route(&route) {
+    if !state.is_anonymous(&route, "POST") {
         claims = get_user_info_from_token(&req, state.clone()).map_err(|_| WebResponse {
             success: false,
             message: "Invalid token".to_string(),
@@ -428,28 +374,11 @@ pub async fn process_import_request(
         .filter(|c| if include_id { true } else { c.name != "id" })
         .collect();
 
-    let mut id_ctx: Option<(String, usize, i64)> = None;
-    let id_pattern = match id_fn.as_deref().filter(|_| include_id).map(IdPattern::parse) {
-        Some(parsed) => parsed.map_err(|message| WebResponse {
-            success: false,
-            message,
-            total_data: 0,
-            data: Value::Null,
-        })?,
-        None => None,
-    };
-    let auth_token = req.headers().get("Authorization").and_then(|h| h.to_str().ok());
-    if id_pattern.is_none()
-        && let Some(func) = id_fn.as_ref().filter(|_| include_id)
-    {
-        let (prefix, width) = derive_id_prefix_and_width(func);
-        let max_id = calculate_max_id(&state, &table_schema, &prefix).await;
-        // Parse last ID number
-        let last = max_id.rsplit('/').next().unwrap_or("0");
-        // simplistic trimming of leading zeros
-        let next_num: i64 = last.trim_start_matches('0').parse().unwrap_or(0);
-        id_ctx = Some((prefix, width, next_num));
+    let id_fn = id_fn.filter(|_| include_id);
+    if let Some(Err(message)) = id_fn.as_deref().map(IdPattern::parse) {
+        return Err(super::web_err(message));
     }
+    let auth_token = req.headers().get("Authorization").and_then(|h| h.to_str().ok());
 
     // 7. Queue Logic
     let isqueue = parameters
@@ -465,7 +394,7 @@ pub async fn process_import_request(
         // queue implementation is mostly cloning rows into jobs.
         // For simplicity and correctness with original file, I will replicate it.
         let _t0 = std::time::Instant::now();
-        let actor_id_opt = if state.require_auth && !state.is_public_route(&route) {
+        let actor_id_opt = if !state.is_anonymous(&route, "POST") {
             Some(claims.id.clone())
         } else {
             None
@@ -485,17 +414,14 @@ pub async fn process_import_request(
                 };
 
                 if col.name == "id" && value_str.is_empty() {
-                    if let Some(pattern) = &id_pattern {
+                    if let Some(function) = &id_fn {
                         // The worker's insert numbers the record; hand it the inputs it needs.
-                        for field in pattern.request_fields() {
+                        for field in id_request_fields(function) {
                             if let Some(v) = additional_columns.get(field).or_else(|| row.get(field)) {
                                 doc.entry(field).or_insert_with(|| v.clone());
                             }
                         }
                         continue;
-                    } else if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
-                        *next_num += 1;
-                        value_str = format!("{}/{:0>width$}", prefix, next_num, width = width);
                     } else if !all_rows_have_id {
                         return Err(WebResponse {
                             success: false,
@@ -507,8 +433,9 @@ pub async fn process_import_request(
                 }
 
                 // Encrypt
-                if col.encrypt && !value_str.is_empty() && !is_encrypted_string(&value_str) {
-                    value_str = encrypt(state.encrypt_key.clone(), value_str);
+                if col.encrypt {
+                    value_str = protect_column(&state.encrypt_key, &table_schema.table, &col.name, &value_str)
+                        .map_err(super::web_err)?;
                 }
 
                 doc.insert(col.name.clone(), Value::from(value_str)); // simplification: storing everything as string or inferring logic
@@ -591,8 +518,8 @@ pub async fn process_import_request(
                 };
 
                 if col.name == "id" && value_str.is_empty() {
-                    if let Some(pattern) = &id_pattern {
-                        match next_brace_id(&state, &mut *tx, &table_schema, pattern, row, &additional_columns, auth_token).await {
+                    if let Some(function) = &id_fn {
+                        match next_id(&state, &mut *tx, &table_schema, function, row, &additional_columns, auth_token).await {
                             Ok(id) => value_str = id,
                             Err(e) => {
                                 let _ = tx.rollback().await;
@@ -604,9 +531,6 @@ pub async fn process_import_request(
                                 });
                             }
                         }
-                    } else if let Some((ref prefix, width, ref mut next_num)) = id_ctx {
-                        *next_num += 1;
-                        value_str = format!("{}/{:0>width$}", prefix, next_num, width = width);
                     } else if !all_rows_have_id {
                         let _ = tx.rollback().await;
                         return Err(WebResponse {
@@ -651,8 +575,9 @@ pub async fn process_import_request(
                 }
 
                 // Encrypt
-                if col.encrypt && !value_str.is_empty() && !is_encrypted_string(&value_str) {
-                    value_str = encrypt(state.encrypt_key.clone(), value_str);
+                if col.encrypt {
+                    value_str = protect_column(&state.encrypt_key, &table_schema.table, &col.name, &value_str)
+                        .map_err(super::web_err)?;
                 }
 
                 if audit_on {

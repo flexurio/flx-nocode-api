@@ -62,9 +62,10 @@ pub async fn process_get_request(
 ) -> HttpResponse {
     // Role-specific projection from rules.json `allowed_fields` (None = no restriction).
     let mut field_filter: Option<Vec<String>> = None;
+    let mut decrypt_columns: Vec<&str> = Vec::new();
     
     // Auth Check
-    if state.require_auth && !state.is_public_route(route) {
+    if !state.is_anonymous(route, "GET") {
         let claims = match get_user_info_from_token(req, state.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -81,8 +82,6 @@ pub async fn process_get_request(
         // are not user-specific (rules.json only gates route+method), and every
         // writer invalidates `flx:public:<route>*`; a per-user key was never
         // invalidated and served stale rows until the Redis TTL expired.
-        let _ = &claims.id;
-
         if let Err(e) = check_access(&claims, req) {
             return HttpResponse::Unauthorized().json(WebResponse {
                 success: false,
@@ -92,6 +91,7 @@ pub async fn process_get_request(
             });
         }
         field_filter = crate::auth::allowed_fields_for(&claims, req);
+        decrypt_columns = super::decryptable_columns(table_schema, Some(&claims));
     }
 
     // Schema Validations
@@ -184,8 +184,8 @@ pub async fn process_get_request(
     };
     log_output_lazy("DEBUG", "ISREDIS", route, || format!("isredis: {}", isredis), true);
 
-    // A role-specific projection must never be served from, or written to, the shared cache.
-    let use_cache = (isredis || table_schema.redis.ttl > 0) && field_filter.is_none();
+    // A role-specific projection or plaintext must never be served from, or written to, the shared cache.
+    let use_cache = (isredis || table_schema.redis.ttl > 0) && field_filter.is_none() && decrypt_columns.is_empty();
 
     if use_cache {
         let version = route_version(route, state.is_cachedb).await;
@@ -268,18 +268,14 @@ pub async fn process_get_request(
                 // `Bytes` clone is a ref-count increment: no copy, no re-serialization.
                 resp.body(page.body.clone())
             }
-            Err(e) => HttpResponse::InternalServerError().json(WebResponse {
-                success: false,
-                message: e.to_string(),
-                total_data: 0,
-                data: Value::Null,
-            }),
+            Err(e) => crate::error::ApiError::respond_message(&e),
         };
     }
 
     // Uncached path (role-specific projection, or caching disabled for the entity).
     match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter).await {
-        Ok((rows, total, next_cursor)) => {
+        Ok((mut rows, total, next_cursor)) => {
+            super::decrypt_rows(&state.encrypt_key, &decrypt_columns, &mut rows);
             if let Some(id) = id && rows.is_empty() {
                 return not_found(route, id);
             }
@@ -307,14 +303,7 @@ pub async fn process_get_request(
             apply_page_headers(&mut resp, req, table_schema, &etag, next_cursor.as_deref());
             resp.body(body)
         }
-        Err(e) => {
-            HttpResponse::InternalServerError().json(WebResponse {
-                success: false,
-                message: e, // Error message formatted in repo
-                total_data: 0,
-                data: Value::Null,
-            })
-        }
+        Err(e) => crate::error::ApiError::respond_message(&e),
     }
 }
 
