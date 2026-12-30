@@ -647,6 +647,9 @@ pub struct TableSchema {
     /// Rows a caller may read and write, from the claims of its token.
     #[serde(default)]
     pub row_scope: Option<crate::nocode::row_scope::RowScopeDef>,
+    /// A query instead of a table: the route is a read-only report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::nocode::report::ReportDef>,
     /// Conditions every saved record meets.
     #[serde(default)]
     pub validations: Vec<crate::nocode::computed::Validation>,
@@ -673,6 +676,7 @@ impl Default for TableSchema {
                 ttl: 0,
             },
             get: OperationGet {
+                aggregate: None,
                 enable_method: false,
                 columns: vec![],
                 parameters: vec![],
@@ -732,6 +736,7 @@ impl Default for TableSchema {
             http_cache_secs: 0,
             strict_filters: true,
             row_scope: None,
+            report: None,
             validations: vec![],
             declared_cols: std::sync::OnceLock::new(),
         }
@@ -881,7 +886,9 @@ pub struct OperationGet {
     /// Static WHERE fragments. Entity files may spell this `where_clause` or `where_clauses`.
     #[serde(default, alias = "where_clauses")]
     pub where_clause: Vec<String>,
-    
+    /// Columns for `?group_by=` and `?agg=`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<crate::nocode::report::AggregateDef>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

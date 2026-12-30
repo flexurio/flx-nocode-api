@@ -65,6 +65,12 @@ pub async fn check_table_design(
         )
         .await,
     );
+    if table_schema.report.is_some() {
+        // A report has neither keys nor storage types of its own.
+        design = Ok(());
+        guard_errors.extend(crate::nocode::report::lint(&table_schema));
+        guard_errors.extend(crate::nocode::report::check_against_database(state.db.as_ref(), state.db_type.as_str(), &table_schema).await);
+    }
     if !guard_errors.is_empty() {
         let mut errors = design.err().unwrap_or_default();
         errors.extend(guard_errors);
@@ -248,7 +254,7 @@ pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "s
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "table", "primary_key", "foreign_keys", "columns", "indexes", "details",
     "action_triggers", "triggers", "redis", "get", "post", "put", "del", "patch", "trace",
-    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters", "row_scope", "validations",
+    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters", "row_scope", "validations", "report",
 ];
 
 /// Keys a `columns[]` object may contain (mirrors `model::Column` + aliases).
@@ -1244,7 +1250,7 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
             }
         }
     }
-    for e in crate::nocode::transition_guard::lint(schema).into_iter().chain(crate::nocode::approval::lint(schema)) {
+    for e in crate::nocode::transition_guard::lint(schema).into_iter().chain(crate::nocode::approval::lint(schema)).chain(crate::nocode::report::lint(schema)) {
         report.error(route, e);
     }
     for field in schema.del.allowed_when.keys() {

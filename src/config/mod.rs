@@ -119,8 +119,9 @@ pub fn load_config_from(dir: &str, db_type: &str) -> Result<LoadedConfig, String
             .map_err(|e| format!("ERROR 908ihu76 : Can't read file {} - {}", file_path, e))?;
         let raw: serde_json::Value = serde_json::from_str(&content)
             .map_err(|e| format!("entity/{}.json is not valid JSON: {}", route, e))?;
-        let schema: TableSchema = serde_json::from_value(raw.clone())
+        let mut schema: TableSchema = serde_json::from_value(raw.clone())
             .map_err(|e| format!("entity/{}.json is not a valid entity schema: {}", route, e))?;
+        crate::nocode::report::prepare(route, &mut schema);
 
         // ── Early TRACE upsert validation (Postgres / MSSQL) ─────────────
         let trace_active =

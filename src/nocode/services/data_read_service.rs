@@ -179,6 +179,18 @@ pub async fn process_get_request(
         return HttpResponse::BadRequest().json(super::web_err(message));
     }
 
+    // Totals have columns of their own: the columns they read are checked instead of trimmed.
+    let mut trim = field_filter.clone();
+    if crate::nocode::report::is_requested(&params_map) && id.is_none() {
+        if let Err(e) = crate::nocode::report::check_fields(&params_map, field_filter.as_deref()) {
+            return crate::error::ApiError::respond_message(&e);
+        }
+        trim = None;
+    } else {
+        params_map.remove("agg");
+        params_map.remove("group_by");
+    }
+
     // `?redis=` is a control parameter: honoured, then removed before planning.
     let isredis = match params_map.remove("redis") {
         Some(Value::Bool(b)) => b,
@@ -204,6 +216,9 @@ pub async fn process_get_request(
         if let Some(scope) = &scope {
             key_params.insert("__scope".to_string(), Value::String(format!("{:?}", scope)));
         }
+        if crate::nocode::report::is_personal(table_schema) {
+            key_params.insert("__caller".to_string(), serde_json::to_value(&caller).unwrap_or_default());
+        }
         // A route never contains '/', so by-id keys cannot collide with list keys.
         let key = match id {
             Some(id) => build_cache_key(&format!("{}/{}", route, Value::from(id)), version, &key_params),
@@ -221,6 +236,7 @@ pub async fn process_get_request(
         let route_s = route.to_string();
         let schema = table_schema.clone();
         let pm = params_map.clone();
+        let who = caller.clone();
         let k2 = key.clone();
         let ttl = if table_schema.redis.ttl > 0 { table_schema.redis.ttl as usize } else { 300 };
         let loaded = state
@@ -243,7 +259,7 @@ pub async fn process_get_request(
                 METRICS.record_cache_miss();
 
                 let (rows, total, next_cursor) =
-                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter, &details, scope.as_ref()).await?;
+                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter, &details, scope.as_ref(), who.as_ref()).await?;
                 let result = WebResponse {
                     success: true,
                     message: "Data found".to_string(),
@@ -288,14 +304,14 @@ pub async fn process_get_request(
     }
 
     // Uncached path (role-specific projection, or caching disabled for the entity).
-    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter, &details, scope.as_ref()).await {
+    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter, &details, scope.as_ref(), caller.as_ref()).await {
         Ok((mut rows, total, next_cursor)) => {
             super::decrypt_rows(&state.encrypt_key, &decrypt_columns, &mut rows);
             if let Some(id) = id && rows.is_empty() {
                 return not_found(route, id);
             }
             let mut data = Value::Array(rows);
-            if let Some(allowed) = field_filter.as_deref() {
+            if let Some(allowed) = trim.as_deref() {
                 crate::auth::retain_fields_on(allowed, &mut data);
             }
             let result = WebResponse {

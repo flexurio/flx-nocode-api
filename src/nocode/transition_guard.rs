@@ -51,7 +51,7 @@ fn pg_type(type_data: &str) -> &'static str {
 ///
 /// NULL is written as a literal, because the drivers bind NULL as an integer and
 /// `{record.is_effective} = 'Tidak'` would then be a type error on PostgreSQL.
-fn record_token(dialect: &str, schema: &TableSchema, record: &Map<String, Value>, col: &str) -> anyhow::Result<RecordToken> {
+pub(crate) fn record_token(dialect: &str, schema: &TableSchema, record: &Map<String, Value>, col: &str) -> anyhow::Result<RecordToken> {
     let type_data = match schema.columns.iter().find(|c| c.name == col) {
         Some(c) => c.type_data.as_str(),
         None if record.contains_key(col) => "",

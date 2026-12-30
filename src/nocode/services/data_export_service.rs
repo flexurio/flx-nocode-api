@@ -204,6 +204,14 @@ pub async fn process_export_request(
     if let Some(scope) = crate::nocode::row_scope::Scope::of(table_schema, caller.as_ref(), &endpoints) {
         scope.restrict(table_schema, &mut q);
     }
+    q.with = match crate::nocode::report::source(table_schema, &params_map, caller.as_ref(), state.db_type.as_str()) {
+        Ok(with) => with,
+        Err(e) => return crate::error::ApiError::respond_message(&e),
+    };
+    let totals = crate::nocode::report::is_requested(&params_map);
+    if totals && let Err(e) = crate::nocode::report::check_fields(&params_map, field_filter.as_deref()) {
+        return crate::error::ApiError::respond_message(&e);
+    }
     q.limit = Some(i_limit as u32);
     q.offset = None;
 
@@ -213,7 +221,7 @@ pub async fn process_export_request(
         Err(e) => return crate::error::ApiError::respond_message(&e),
     };
     super::decrypt_rows(&state.encrypt_key, &decrypt_columns, &mut rows);
-    if let Some(allowed) = &field_filter {
+    if let Some(allowed) = field_filter.as_ref().filter(|_| !totals) {
         let mut data = Value::Array(rows);
         crate::auth::retain_fields_on(allowed, &mut data);
         rows = match data {

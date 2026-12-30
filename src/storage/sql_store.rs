@@ -1061,6 +1061,11 @@ fn compile_query_with_dialect(db_type: &str, q: &Query) -> (String, Vec<DbParam>
     let mut sql = String::new();
     let mut params = Vec::<DbParam>::new();
     let mut idx = 0usize;
+    if let Some(w) = &q.with {
+        sql.push_str(&format!("WITH {} AS ({}) ", w.name, w.sql));
+        params.extend(w.params.iter().cloned());
+        idx = params.len();
+    }
 
     // Build SELECT list: honor explicit projection if provided; otherwise, derive from group_by/aggs or fallback to *
     let select_list = if !q.projection.is_empty() {

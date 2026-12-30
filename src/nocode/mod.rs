@@ -25,3 +25,4 @@ pub mod transition_guard;
 pub mod row_scope;
 pub mod computed;
 pub mod migrate;
+pub mod report;

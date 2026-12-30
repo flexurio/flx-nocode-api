@@ -25,7 +25,7 @@ static LIMIT_MAX_ENV: Lazy<i32> = Lazy::new(|| {
 /// even when `get.parameters` does not list them and are never treated as filters.
 pub const RESERVED_PARAMS: &[&str] = &[
     "page", "limit", "sort", "ascending", "search", "count", "with_count", "redis",
-    "fields", "filter", "after",
+    "fields", "filter", "after", "agg", "group_by",
 ];
 
 /// Maximum nesting depth of a `?filter=` JSON tree (`and`/`or` groups).
@@ -33,7 +33,7 @@ pub const FILTER_MAX_DEPTH: usize = 5;
 /// Maximum number of leaf conditions in a `?filter=` JSON tree.
 pub const FILTER_MAX_LEAVES: usize = 50;
 
-fn is_reserved(name: &str) -> bool { RESERVED_PARAMS.contains(&name) }
+pub fn is_reserved(name: &str) -> bool { RESERVED_PARAMS.contains(&name) }
 
 /// Result of `build_read_query`: the AST query plus what the executor needs to
 /// run an optional COUNT and to produce the next keyset cursor.
@@ -476,7 +476,7 @@ fn compute_declared_columns(table_schema: &TableSchema, dialect: &str) -> HashSe
 pub fn undeclared_filter_keys(table_schema: &TableSchema, params_map: &serde_json::Map<String, Value>) -> Vec<String> {
     params_map
         .keys()
-        .filter(|k| !is_reserved(k) && !k.contains("paramjoin"))
+        .filter(|k| !is_reserved(k) && !k.contains("paramjoin") && !crate::nocode::report::is_parameter(table_schema, k))
         .filter(|k| {
             k.contains('.') || k.contains('|') || k.contains("->") || table_schema.columns.iter().any(|c| c.name == **k)
         })
@@ -685,7 +685,7 @@ pub fn build_read_query(
     }
 
     // default deleted_at IS NULL if not requested otherwise (skip for append-only flx_audit_trail)
-    if is_deleted_at && table_schema.table != crate::nocode::audit_trail::TABLE {
+    if is_deleted_at && table_schema.report.is_none() && table_schema.table != crate::nocode::audit_trail::TABLE {
         filters.push(QF::IsNull(format!("{}.deleted_at", table_schema.table)));
     }
 
@@ -795,6 +795,14 @@ pub fn build_read_query(
     if !table_schema.get.having.is_empty() {
         let hv = table_schema.get.having.iter().cloned().map(QE::Raw).collect::<Vec<_>>();
         q = q.having_expr(hv);
+    }
+
+    if crate::nocode::report::is_requested(params_map) {
+        crate::nocode::report::aggregate(table_schema, params_map, dialect, &mut q)
+            .map_err(|e| format!("{}{}", crate::nocode::repositories::data_update_repo::BAD_REQUEST_PREFIX, e))?;
+        let offset = (i_page_ast - 1).saturating_mul(i_limit_ast);
+        q = q.limit(i_limit_ast as u32).offset(offset.max(0) as u32);
+        return Ok(ReadQueryPlan { query: q, count_query: None, sort_keys: Vec::new(), limit: u32::MAX });
     }
 
     // Total count is opt-in (`?count=true` / `?with_count=true`).
@@ -1007,6 +1015,7 @@ async fn embed_details(
 /// narrows the read to one record. `next_cursor` is `Some` when the page
 /// is full and the last row carries all active sort-key values.
 #[allow(clippy::collapsible_if)]
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_dynamic_data(
     state: &AppState,
     route: &str,
@@ -1015,8 +1024,13 @@ pub async fn fetch_dynamic_data(
     pk_filter: Option<QF>,
     details: &[DetailView],
     scope: Option<&crate::nocode::row_scope::Scope>,
+    claims: Option<&crate::auth::Claims>,
 ) -> Result<(Vec<Value>, usize, Option<String>), String> {
     let mut plan = build_read_query(table_schema, params_map, state.db_type.as_str())?;
+    plan.query.with = crate::nocode::report::source(table_schema, params_map, claims, state.db_type.as_str())?;
+    if let Some(count) = &mut plan.count_query {
+        count.with = plan.query.with.clone();
+    }
     if let Some(scope) = scope {
         scope.restrict(table_schema, &mut plan.query);
         if let Some(count) = &mut plan.count_query {
@@ -1048,7 +1062,9 @@ pub async fn fetch_dynamic_data(
     } else { None };
 
     let mut enriched_rows = rows;
-    embed_details(state, route, table_schema, details, &mut enriched_rows).await?;
+    if !crate::nocode::report::is_requested(params_map) {
+        embed_details(state, route, table_schema, details, &mut enriched_rows).await?;
+    }
 
     let total = match plan.count_query {
         Some(cq) => match state.store.query(&cq).await {

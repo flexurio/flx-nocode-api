@@ -31,6 +31,7 @@ Ship full CRUD plus advanced data operations (GET / POST / PUT / DELETE / PATCH 
 13. [Hooks & validation](#13-hooks--validation)
 14. [Formula placeholders](#14-formula-placeholders)
     - 14b. [Expression language](#14b-expression-language)
+    - 14c. [Totals and reports](#14c-totals-and-reports)
 15. [Endpoint reference](#15-endpoint-reference)
 16. [Authentication & authorization](#16-authentication--authorization)
 17. [Import & export](#17-import--export)
@@ -538,6 +539,7 @@ The rules below use the [expression language](#14b-expression-language). They ap
 * `parameters` declares which query‑string filters are accepted, in the form `column.operator` (e.g. `name.eq`, `created_at.gte`). Clients then call `GET /banks?name.eq=BCA`. Use `table.column.operator` for a column of a joined table. The query key must be written exactly as declared.
 * A filter key that is not declared is refused with `400`, on `GET /<route>` and `GET /export/<route>`, instead of returning unfiltered rows. Set `"strict_filters": false` at the top level of the entity to ignore such keys and only log a warning.
 * Pagination is controlled by `LIMIT_DEFAULT` / `LIMIT_MAX`.
+* `aggregate` opens columns for `?group_by=&agg=`, see [§14c](#14c-totals-and-reports).
 
 ---
 
@@ -2617,6 +2619,64 @@ if(date_diff(due_date, today(), 'day') < 0, 'LATE', 'OK')
 
 * Numbers are exact decimals, not floating point. `0.1 + 0.2` is `0.3`.
 * `null` spreads through arithmetic, equals only `null`, and is never smaller or larger than anything. `sum`, `min` and the other aggregates skip it.
+
+---
+
+## 14c. Totals and reports
+
+### Totals of a route (`get.aggregate`)
+
+```json
+"get": { "aggregate": { "group_by": ["status", "customers.region", "month(order_date)"], "measures": ["total"] } }
+```
+
+```
+GET /sales_order?group_by=status,month(order_date)&agg=sum(total),count&sort=-sum_total&order_date.gte=2026-01-01
+```
+
+```json
+[{ "status": "OPEN", "order_date_month": "2026-01", "sum_total": 1250.5, "count": 4 }]
+```
+
+* Only the listed columns can be used; anything else is a `400`. `table.column` needs the table in `get.join_tables`. The periods `year()`, `month()` and `day()` must be listed as such.
+* Functions: `count`, `count(c)`, `count_distinct(c)`, `sum(c)`, `avg(c)`, `min(c)`, `max(c)`. Without `agg` the rows are counted. `count_distinct` also takes the columns of `group_by`.
+* Filters, joins, `where_clause` and `row_scope` apply before the totals are made, so a caller only gets totals of rows they can read. A column missing from `allowed_fields` of their role gives `403`.
+* `sort` takes the names of the result. `page` and `limit` work, `after` and `with_count` do not. `GET /export/<route>` accepts the same parameters.
+
+### Report routes (`report`)
+
+A report is an entity file with a query in place of a table. Add its name to `routes.json` and `rules.json` like any other route.
+
+```json
+{
+  "columns": [
+    { "name": "region", "type_data": "varchar(10)" },
+    { "name": "amount", "type_data": "decimal(18,2)" }
+  ],
+  "get": { "parameters": ["region.eq"], "order_by": ["region"] },
+  "report": {
+    "sql": "SELECT region, SUM(total) AS amount FROM sales_order WHERE deleted_at IS NULL AND order_date >= {param.from} AND ({param.status} IS NULL OR status = {param.status}) GROUP BY region",
+    "parameters": [
+      { "name": "from", "type": "date", "required": true },
+      { "name": "status" }
+    ]
+  }
+}
+```
+
+`GET /sales_by_region?from=2026-01-01&region.eq=W&sort=-amount`
+
+| Key | Meaning |
+|---|---|
+| `columns` | The columns of the result. All of them are returned unless `get.columns` says otherwise. |
+| `report.sql` | One `SELECT` in the dialect of your database. `{param.<name>}` and `{user.<claim>}` are bound as parameters, never pasted into the text. |
+| `report.parameters[]` | `name`, `type` (default `varchar`), `required`, `default`, or `default_expr` ([§14b](#14b-expression-language)) for a default such as `today()`. An absent optional parameter is `NULL`. |
+
+* Filters, `sort`, paging, `with_count`, `get.aggregate`, `row_scope`, `allowed_fields` and export work on the result of the query.
+* The query reads the tables as they are: write `deleted_at IS NULL` yourself, and add `row_scope` to the report when the scope of the underlying entity has to hold here too.
+* An unknown or badly typed parameter is a `400`. Writing to a report is a `405`.
+* `redis.keys` caches a report until its `ttl` ends. Changes to the tables it reads do not clear it.
+* `GET /validate/<route>` runs the query without returning rows and names columns that do not exist.
 
 ---
 
