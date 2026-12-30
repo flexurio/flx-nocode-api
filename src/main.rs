@@ -343,6 +343,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // ── CUSTOM_JWT_QUERY sanity check (after table generation) ───────────────
+    if require_auth {
+        flx_nocode_api::auth::check_custom_jwt_query(&app_state).await;
+    }
+
     // ── Transactional outbox (webhooks) ──────────────────────────────────────
     if app_state.db_type != flx_nocode_api::model::DbType::Mongodb
         && env::var("OUTBOX_ENABLED").map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")).unwrap_or(true)

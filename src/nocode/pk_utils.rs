@@ -58,6 +58,38 @@ pub fn build_pk_filter(pk_columns: &[String], pk_values: &[String]) -> Result<QF
     }
 }
 
+/// `WHERE` text (`a = ? AND b = ?`) and typed parameters selecting the row
+/// addressed by a `/{route}/{id}` path, including composite `a~b` keys.
+pub fn pk_where_clause(schema: &crate::model::TableSchema, id_raw: &str) -> (String, Vec<DbParam>) {
+    let typed = |col: &str, raw: &str| {
+        let type_data = schema.columns.iter().find(|c| c.name == col).map_or("", |c| c.type_data.as_str());
+        dbparam_from_str_and_type(raw, type_data)
+    };
+    match schema.primary_key.columns.as_slice() {
+        [] => ("id = ?".to_string(), vec![typed("id", id_raw)]),
+        [col] => (format!("{} = ?", col), vec![typed(col, id_raw)]),
+        cols => {
+            let parts = parse_pk_values(id_raw);
+            let part = |i: usize| parts.get(i).map_or("", String::as_str);
+            (
+                cols.iter().map(|c| format!("{} = ?", c)).collect::<Vec<_>>().join(" AND "),
+                cols.iter().enumerate().map(|(i, c)| typed(c, part(i))).collect(),
+            )
+        }
+    }
+}
+
+/// Read a row and keep it locked until the transaction ends (SQLite has no row
+/// locks). `where_sql` uses `?` placeholders.
+pub fn select_for_update_sql(table: &str, where_sql: &str, dialect: &str) -> String {
+    let sql = match dialect {
+        "postgres" | "mysql" => format!("SELECT * FROM {} WHERE {} FOR UPDATE", table, where_sql),
+        "mssql" => format!("SELECT * FROM {} WITH (UPDLOCK, ROWLOCK) WHERE {}", table, where_sql),
+        _ => format!("SELECT * FROM {} WHERE {}", table, where_sql),
+    };
+    crate::database::state::rehydrate_placeholders(&sql, dialect)
+}
+
 /// Boolean column kinds. `bool`/`boolean` bind as a native boolean; `bit`/`tinyint(1)`
 /// bind as integer `0`/`1` (the portable encoding for MySQL/MSSQL/SQLite).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

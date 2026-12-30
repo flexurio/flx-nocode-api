@@ -542,6 +542,16 @@ pub struct TransitionCaller<'a> {
     pub cs: Option<&'a str>,
     /// Verified `X-Signature-Token` header for `require_signature` transitions.
     pub signature: SignatureHeader<'a>,
+    /// `X-Change-Reason` header, for `require_reason` transitions.
+    pub reason: Option<&'a str>,
+}
+
+/// Change reason accepted for a `require_reason` transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedReason {
+    pub text: String,
+    /// Column in which the caller must store `text`.
+    pub column: Option<String>,
 }
 
 /// Validated electronic-signature metadata produced when a transition with
@@ -567,6 +577,7 @@ pub struct AppliedSignature {
 pub struct TransitionGuardOutcome {
     pub status_transition_authorized: bool,
     pub applied_signature: Option<AppliedSignature>,
+    pub applied_reason: Option<AppliedReason>,
     /// `transitions[].guard` conditions of the authorized transition. They need
     /// the database, so the caller evaluates them after writing the record and
     /// its details (`crate::nocode::transition_guard::failed_messages`).
@@ -599,7 +610,8 @@ fn record_value_as_identity(val: &Value) -> Option<String> {
 
 /// Shared write guard for one record update: `state_machine` transition matrix
 /// (including per-record `actor_column` and separation-of-duties `not_same_as`
-/// checks) followed by the `locked_when` immutability lock.
+/// checks), the `locked_when` immutability lock, then the transition's
+/// `require_columns` and `require_reason`.
 ///
 /// Used by `PUT`/`PATCH` ([`perform_update`]) and by the cron scheduler
 /// (`crate::nocode::scheduler`, role `"system"`) so both paths enforce exactly
@@ -630,237 +642,346 @@ pub fn check_transition_guards_detailed(
     caller: TransitionCaller<'_>,
 ) -> Result<TransitionGuardOutcome, String> {
     // 1. state_machine transition guard
-    let mut status_transition_authorized = false;
     let mut applied_signature: Option<AppliedSignature> = None;
     let mut guards = Vec::new();
-    if let Some(sm) = &table_schema.state_machine
-        && let Some(new_status_val) = patch.get(&sm.field)
-    {
-        let old_status_val = old_record.get(&sm.field);
-        if old_status_val != Some(new_status_val) {
-            let old_status_str = old_status_val.and_then(|v| v.as_str()).unwrap_or("");
-            let new_status_str = new_status_val.as_str().unwrap_or("");
+    let transition = match &table_schema.state_machine {
+        Some(sm) => find_transition(sm, old_record, patch)?,
+        None => None,
+    };
+    if let (Some(sm), Some(m)) = (&table_schema.state_machine, &transition) {
+        let (trans, old_status_str, new_status_str) = (m.rule, m.from, m.to);
+        if !trans.roles.is_empty() {
+            let role = caller.role.unwrap_or("");
+            let is_role_ok = transition_role_allowed(&trans.roles, role);
+            if !is_role_ok {
+                // FORBIDDEN_PREFIX -> HTTP 403. (A message starting with
+                // "Unauthorized" is classified as 401 by ApiError, which
+                // clients treat as an expired session.)
+                return Err(format!(
+                    "{}state transition on '{}': role '{}' is not permitted to transition from '{}' to '{}'",
+                    FORBIDDEN_PREFIX, sm.field, role, old_status_str, new_status_str
+                ));
+            }
+        }
 
-            let matching_transition = sm.transitions.iter().find(|t| {
-                let matches_to = t.to.eq_ignore_ascii_case(new_status_str);
-                let matches_from = match &t.from {
-                    Value::Array(arr) => arr.iter().any(|v| match v {
-                        Value::String(s) => s.eq_ignore_ascii_case(old_status_str) || s == "*",
-                        _ => false,
-                    }),
-                    Value::String(s) => s.eq_ignore_ascii_case(old_status_str) || s == "*",
-                    _ => false,
-                };
-                matches_to && matches_from
-            });
+        let claim_name = trans
+            .actor_claim
+            .as_deref()
+            .or(sm.actor_claim.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("id");
 
-            match matching_transition {
-                None => {
+        if let Some(actor_col) = trans
+            .actor_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(caller_id) = resolve_caller_identity(&caller, claim_name) else {
+                return Err(format!(
+                    "{}state transition on '{}' from '{}' to '{}' requires caller claim '{}' to match column '{}', but caller identity is empty",
+                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, claim_name, actor_col
+                ));
+            };
+            let Some(record_actor) = old_record.get(actor_col).and_then(record_value_as_identity) else {
+                return Err(format!(
+                    "{}state transition on '{}' from '{}' to '{}' requires column '{}' to match caller, but '{}' is empty",
+                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, actor_col, actor_col
+                ));
+            };
+            if record_actor.as_str() != caller_id {
+                return Err(format!(
+                    "{}state transition on '{}' from '{}' to '{}' is restricted to the actor in column '{}'",
+                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, actor_col
+                ));
+            }
+        }
+
+        if !trans.not_same_as.is_empty() {
+            let Some(caller_id) = resolve_caller_identity(&caller, claim_name) else {
+                return Err(format!(
+                    "{}state transition on '{}' from '{}' to '{}' enforces separation of duties (not_same_as), but caller claim '{}' is empty",
+                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, claim_name
+                ));
+            };
+            for col in &trans.not_same_as {
+                let col = col.trim();
+                if col.is_empty() {
+                    continue;
+                }
+                if let Some(record_actor) = old_record.get(col).and_then(record_value_as_identity)
+                    && record_actor.eq_ignore_ascii_case(caller_id)
+                {
                     return Err(format!(
-                        "Illegal state transition on '{}': cannot transition from '{}' to '{}'",
-                        sm.field, old_status_str, new_status_str
+                        "{}state transition on '{}' from '{}' to '{}' violates separation of duties: caller cannot be the same as '{}'",
+                        FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, col
                     ));
                 }
-                Some(trans) => {
-                    if !trans.roles.is_empty() {
-                        let role = caller.role.unwrap_or("");
-                        let is_role_ok = transition_role_allowed(&trans.roles, role);
-                        if !is_role_ok {
-                            // FORBIDDEN_PREFIX -> HTTP 403. (A message starting with
-                            // "Unauthorized" is classified as 401 by ApiError, which
-                            // clients treat as an expired session.)
-                            return Err(format!(
-                                "{}state transition on '{}': role '{}' is not permitted to transition from '{}' to '{}'",
-                                FORBIDDEN_PREFIX, sm.field, role, old_status_str, new_status_str
-                            ));
-                        }
-                    }
-
-                    let claim_name = trans
-                        .actor_claim
-                        .as_deref()
-                        .or(sm.actor_claim.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("id");
-
-                    if let Some(actor_col) = trans
-                        .actor_column
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let Some(caller_id) = resolve_caller_identity(&caller, claim_name) else {
-                            return Err(format!(
-                                "{}state transition on '{}' from '{}' to '{}' requires caller claim '{}' to match column '{}', but caller identity is empty",
-                                FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, claim_name, actor_col
-                            ));
-                        };
-                        let Some(record_actor) = old_record.get(actor_col).and_then(record_value_as_identity) else {
-                            return Err(format!(
-                                "{}state transition on '{}' from '{}' to '{}' requires column '{}' to match caller, but '{}' is empty",
-                                FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, actor_col, actor_col
-                            ));
-                        };
-                        if record_actor.as_str() != caller_id {
-                            return Err(format!(
-                                "{}state transition on '{}' from '{}' to '{}' is restricted to the actor in column '{}'",
-                                FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, actor_col
-                            ));
-                        }
-                    }
-
-                    if !trans.not_same_as.is_empty() {
-                        let Some(caller_id) = resolve_caller_identity(&caller, claim_name) else {
-                            return Err(format!(
-                                "{}state transition on '{}' from '{}' to '{}' enforces separation of duties (not_same_as), but caller claim '{}' is empty",
-                                FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, claim_name
-                            ));
-                        };
-                        for col in &trans.not_same_as {
-                            let col = col.trim();
-                            if col.is_empty() {
-                                continue;
-                            }
-                            if let Some(record_actor) = old_record.get(col).and_then(record_value_as_identity)
-                                && record_actor.eq_ignore_ascii_case(caller_id)
-                            {
-                                return Err(format!(
-                                    "{}state transition on '{}' from '{}' to '{}' violates separation of duties: caller cannot be the same as '{}'",
-                                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, col
-                                ));
-                            }
-                        }
-                    }
-
-                    if let Some(req_sig) = &trans.require_signature {
-                        let sig = match caller.signature {
-                            SignatureHeader::Missing => {
-                                return Err(format!("{}Signature required", FORBIDDEN_PREFIX));
-                            }
-                            SignatureHeader::Invalid(reason) => {
-                                return Err(format!(
-                                    "{}Signature required ({})",
-                                    FORBIDDEN_PREFIX, reason
-                                ));
-                            }
-                            SignatureHeader::Valid(s) => s,
-                        };
-
-                        // Signature token must belong to the same authenticated user (fail-closed).
-                        let Some(caller_uid) = caller.id.map(str::trim).filter(|s| !s.is_empty()) else {
-                            return Err(format!("{}Signature required", FORBIDDEN_PREFIX));
-                        };
-                        if sig.id.trim() != caller_uid {
-                            return Err(format!(
-                                "{}Signature required (token does not match authenticated user)",
-                                FORBIDDEN_PREFIX
-                            ));
-                        }
-
-                        if !req_sig.allowed_meanings.is_empty()
-                            && !req_sig
-                                .allowed_meanings
-                                .iter()
-                                .any(|m| m.trim().eq_ignore_ascii_case(sig.meaning.trim()))
-                        {
-                            return Err(format!(
-                                "{}Signature meaning '{}' is not permitted for transition from '{}' to '{}'",
-                                FORBIDDEN_PREFIX, sig.meaning, old_status_str, new_status_str
-                            ));
-                        }
-
-                        let signer_identity = if claim_name.eq_ignore_ascii_case("cs") {
-                            let cs_val = if !sig.cs.trim().is_empty() {
-                                Some(sig.cs.trim())
-                            } else {
-                                caller.cs.map(str::trim).filter(|s| !s.is_empty())
-                            };
-                            let Some(cs_id) = cs_val else {
-                                return Err(format!(
-                                    "{}Signature required: caller claim 'cs' is empty",
-                                    FORBIDDEN_PREFIX
-                                ));
-                            };
-                            cs_id.to_string()
-                        } else {
-                            sig.id.trim().to_string()
-                        };
-
-                        let norm_col = |opt: &Option<String>| -> Option<String> {
-                            opt.as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                        };
-
-                        applied_signature = Some(AppliedSignature {
-                            meaning_column: norm_col(&req_sig.meaning_column),
-                            by_column: norm_col(&req_sig.by_column),
-                            at_column: norm_col(&req_sig.at_column),
-                            signer_identity,
-                            meaning: sig.meaning.trim().to_string(),
-                            actor_id: sig.id.trim().to_string(),
-                            actor_custom: if sig.cs.trim().is_empty() {
-                                caller.cs.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-                            } else {
-                                Some(sig.cs.trim().to_string())
-                            },
-                            jti: sig.jti.clone(),
-                            exp: sig.exp as i64,
-                            field: sm.field.clone(),
-                            old_status: old_status_str.to_string(),
-                            new_status: new_status_str.to_string(),
-                        });
-                    }
-
-                    guards = trans.guard.clone();
-                    status_transition_authorized = true;
-                }
             }
         }
-    }
 
-    // 2. locked_when immutability lock
-    if let Some(locked_cfg) = &table_schema.locked_when {
-        let conditions = locked_cfg.get_conditions();
-        let except_cols = locked_cfg.get_except_columns();
-        let sm_field_opt = table_schema.state_machine.as_ref().map(|sm| &sm.field);
+        if let Some(req_sig) = &trans.require_signature {
+            let sig = match caller.signature {
+                SignatureHeader::Missing => {
+                    return Err(format!("{}Signature required", FORBIDDEN_PREFIX));
+                }
+                SignatureHeader::Invalid(reason) => {
+                    return Err(format!(
+                        "{}Signature required ({})",
+                        FORBIDDEN_PREFIX, reason
+                    ));
+                }
+                SignatureHeader::Valid(s) => s,
+            };
 
-        for (field, expected_val) in conditions {
-            if let Some(actual_val) = old_record.get(field) {
-                let is_match = match expected_val {
-                    Value::Array(arr) => arr.iter().any(|v| crate::nocode::trigger_engine::value_matches(v, Some(actual_val))),
-                    single => crate::nocode::trigger_engine::value_matches(single, Some(actual_val)),
+            // Signature token must belong to the same authenticated user (fail-closed).
+            let Some(caller_uid) = caller.id.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(format!("{}Signature required", FORBIDDEN_PREFIX));
+            };
+            if sig.id.trim() != caller_uid {
+                return Err(format!(
+                    "{}Signature required (token does not match authenticated user)",
+                    FORBIDDEN_PREFIX
+                ));
+            }
+
+            if !req_sig.allowed_meanings.is_empty()
+                && !req_sig
+                    .allowed_meanings
+                    .iter()
+                    .any(|m| m.trim().eq_ignore_ascii_case(sig.meaning.trim()))
+            {
+                return Err(format!(
+                    "{}Signature meaning '{}' is not permitted for transition from '{}' to '{}'",
+                    FORBIDDEN_PREFIX, sig.meaning, old_status_str, new_status_str
+                ));
+            }
+
+            let signer_identity = if claim_name.eq_ignore_ascii_case("cs") {
+                let cs_val = if !sig.cs.trim().is_empty() {
+                    Some(sig.cs.trim())
+                } else {
+                    caller.cs.map(str::trim).filter(|s| !s.is_empty())
                 };
-                if is_match {
-                    let modified_keys: Vec<&String> = patch
-                        .keys()
-                        .filter(|k| !k.starts_with("updated_") && !k.eq_ignore_ascii_case("version"))
-                        .collect();
-                    let only_allowed = !modified_keys.is_empty() && modified_keys.iter().all(|k| {
-                        except_cols.contains(k) || (status_transition_authorized && sm_field_opt == Some(*k))
-                    });
-                    if !only_allowed {
-                        return Err(format!(
-                            "Cannot modify locked record: field '{}' is currently '{}'",
-                            field,
-                            match actual_val {
-                                Value::String(s) => s.as_str(),
-                                _ => "locked",
-                            }
-                        ));
-                    }
-                }
-            }
+                let Some(cs_id) = cs_val else {
+                    return Err(format!(
+                        "{}Signature required: caller claim 'cs' is empty",
+                        FORBIDDEN_PREFIX
+                    ));
+                };
+                cs_id.to_string()
+            } else {
+                sig.id.trim().to_string()
+            };
+
+            let norm_col = |opt: &Option<String>| -> Option<String> {
+                opt.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+
+            applied_signature = Some(AppliedSignature {
+                meaning_column: norm_col(&req_sig.meaning_column),
+                by_column: norm_col(&req_sig.by_column),
+                at_column: norm_col(&req_sig.at_column),
+                signer_identity,
+                meaning: sig.meaning.trim().to_string(),
+                actor_id: sig.id.trim().to_string(),
+                actor_custom: if sig.cs.trim().is_empty() {
+                    caller.cs.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                } else {
+                    Some(sig.cs.trim().to_string())
+                },
+                jti: sig.jti.clone(),
+                exp: sig.exp as i64,
+                field: sm.field.clone(),
+                old_status: old_status_str.to_string(),
+                new_status: new_status_str.to_string(),
+            });
+        }
+
+        guards = trans.guard.clone();
+    }
+
+    // 2. locked_when immutability lock: the first matching rule decides.
+    if let Some((rule, (field, actual_val))) = table_schema
+        .locked_when
+        .iter()
+        .find_map(|r| r.matched_condition(old_record).map(|m| (r, m)))
+    {
+        let except_cols = rule.get_except_columns();
+        let sm_field_opt = table_schema.state_machine.as_ref().map(|sm| &sm.field);
+        let modified_keys: Vec<&String> = patch
+            .keys()
+            .filter(|k| !k.starts_with("updated_") && !k.eq_ignore_ascii_case("version"))
+            .collect();
+        let only_allowed = !modified_keys.is_empty()
+            && modified_keys.iter().all(|k| {
+                except_cols.contains(k) || (transition.is_some() && sm_field_opt == Some(*k))
+            });
+        if !only_allowed {
+            return Err(format!(
+                "Cannot modify locked record: field '{}' is currently '{}'",
+                field,
+                actual_val.as_str().unwrap_or("locked")
+            ));
         }
     }
+
+    // 3. Data the transition itself demands. An empty `old_record` means the row
+    //    does not exist, which the caller reports as 404.
+    let applied_reason = match &transition {
+        Some(m) if !old_record.is_empty() => {
+            let reason = required_reason(m, patch, caller.reason);
+            check_required_columns(m, old_record, patch, matches!(reason, Ok(Some(_))))?;
+            reason?
+        }
+        _ => None,
+    };
 
     Ok(TransitionGuardOutcome {
-        status_transition_authorized,
+        status_transition_authorized: transition.is_some(),
         applied_signature,
+        applied_reason,
         guards,
     })
+}
+
+/// Transition requested by a patch.
+struct MatchedTransition<'a> {
+    rule: &'a crate::model::StateTransition,
+    from: &'a str,
+    to: &'a str,
+}
+
+/// Find the configured transition for the status change carried by `patch`.
+/// `Ok(None)` when the status does not change, `Err` when it is not allowed.
+fn find_transition<'a>(
+    sm: &'a crate::model::StateMachine,
+    old_record: &'a serde_json::Map<String, Value>,
+    patch: &'a serde_json::Map<String, Value>,
+) -> Result<Option<MatchedTransition<'a>>, String> {
+    let Some(new_val) = patch.get(&sm.field) else { return Ok(None) };
+    let old_val = old_record.get(&sm.field);
+    if old_val == Some(new_val) {
+        return Ok(None);
+    }
+    let from = old_val.and_then(|v| v.as_str()).unwrap_or("");
+    let to = new_val.as_str().unwrap_or("");
+    let matches_from = |v: &Value| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(from) || s == "*");
+    sm.transitions
+        .iter()
+        .find(|t| {
+            t.to.eq_ignore_ascii_case(to)
+                && match &t.from {
+                    Value::Array(arr) => arr.iter().any(matches_from),
+                    single => matches_from(single),
+                }
+        })
+        .map(|rule| Some(MatchedTransition { rule, from, to }))
+        .ok_or_else(|| {
+            format!(
+                "Illegal state transition on '{}': cannot transition from '{}' to '{}'",
+                sm.field, from, to
+            )
+        })
+}
+
+/// Missing, null, blank text, the text `"null"` (as for `put.columns` `*`) or
+/// an empty list/object. `0` and `false` are values.
+fn is_blank(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            t.is_empty() || t.eq_ignore_ascii_case("null")
+        }
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(o)) => o.is_empty(),
+        Some(_) => false,
+    }
+}
+
+fn configured_column(col: &Option<String>) -> Option<&str> {
+    col.as_deref().map(str::trim).filter(|c| !c.is_empty())
+}
+
+/// Evaluate `require_reason`. The `X-Change-Reason` header wins over the body
+/// column. The stored column value never counts: it belongs to an earlier change.
+fn required_reason(
+    m: &MatchedTransition<'_>,
+    patch: &serde_json::Map<String, Value>,
+    header: Option<&str>,
+) -> Result<Option<AppliedReason>, String> {
+    let Some(cfg) = &m.rule.require_reason else { return Ok(None) };
+    let column = configured_column(&cfg.column);
+    let text = header.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
+        patch.get(column?).filter(|v| !is_blank(Some(v))).map(json_val_to_pk_str)
+    });
+    match text {
+        Some(text) => Ok(Some(AppliedReason { text, column: column.map(str::to_string) })),
+        None => Err(format!(
+            "{}{} for transition {} -> {}: send the 'X-Change-Reason' header{}",
+            BAD_REQUEST_PREFIX,
+            crate::nocode::audit_trail::REASON_REQUIRED_PREFIX,
+            m.from,
+            m.to,
+            column.map(|c| format!(" or field '{}'", c)).unwrap_or_default()
+        )),
+    }
+}
+
+/// Evaluate `require_columns` on the row as it will be after the patch. Columns
+/// the server fills during this transition (signature, reason) count as present.
+fn check_required_columns(
+    m: &MatchedTransition<'_>,
+    old_record: &serde_json::Map<String, Value>,
+    patch: &serde_json::Map<String, Value>,
+    has_reason: bool,
+) -> Result<(), String> {
+    let mut filled: Vec<&str> = Vec::new();
+    if let Some(sig) = &m.rule.require_signature {
+        filled.extend([&sig.meaning_column, &sig.by_column, &sig.at_column].into_iter().filter_map(configured_column));
+    }
+    if has_reason && let Some(r) = &m.rule.require_reason {
+        filled.extend(configured_column(&r.column));
+    }
+    let missing: Vec<&str> = m
+        .rule
+        .require_columns
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !filled.contains(c) && is_blank(patch.get(*c).or_else(|| old_record.get(*c))))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{}Missing required field for transition {} -> {}: {}",
+        BAD_REQUEST_PREFIX,
+        m.from,
+        m.to,
+        missing.join(", ")
+    ))
+}
+
+/// `require_reason` check for a patch about to be queued, so the client gets the
+/// 400 instead of a dead-lettered job. Returns the reason found, if one was
+/// required. Everything else is left to the consumer, because earlier queued
+/// jobs may still change the row.
+pub fn precheck_transition_reason(
+    table_schema: &TableSchema,
+    old_record: &serde_json::Map<String, Value>,
+    patch: &serde_json::Map<String, Value>,
+    header: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(sm) = &table_schema.state_machine else { return Ok(None) };
+    let Ok(Some(m)) = find_transition(sm, old_record, patch) else { return Ok(None) };
+    required_reason(&m, patch, header)
+        .map(|r| r.map(|r| r.text))
+        .map_err(|e| e.trim_start_matches(BAD_REQUEST_PREFIX).to_string())
 }
 
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
@@ -922,15 +1043,11 @@ pub async fn perform_update(
         // Lock the row for the rest of the transaction so two concurrent updates
         // (status transitions, locked_when checks, version bumps) serialise instead
         // of both passing their checks against the same stale snapshot.
-        let select_current_sql = match state.db_type.as_str() {
-            "postgres" | "mysql" => format!("SELECT * FROM {} WHERE {} = ? FOR UPDATE", table_schema.table, pk_col_first),
-            "mssql" => format!("SELECT * FROM {} WITH (UPDLOCK, ROWLOCK) WHERE {} = ?", table_schema.table, pk_col_first),
-            _ => format!("SELECT * FROM {} WHERE {} = ?", table_schema.table, pk_col_first),
-        };
-        let built_select_current = crate::database::state::rehydrate_placeholders(&select_current_sql, state.db_type.as_str());
+        let (pk_where, pk_params) = crate::nocode::pk_utils::pk_where_clause(table_schema, id_raw);
+        let built_select_current = crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str());
         // A failed fetch must not be ignored: an empty `old_record` makes the
         // state-machine and `locked_when` guards below pass vacuously.
-        match tx.raw_sql(&built_select_current, vec![pk_param.clone()]).await {
+        match tx.raw_sql(&built_select_current, pk_params).await {
             Ok(rows) => {
                 if let Some(Value::Object(map)) = rows.into_iter().next() {
                     old_record = map;
@@ -1024,6 +1141,24 @@ pub async fn perform_update(
             }
             applied_signature_with_at = Some((sig, signed_at_iso));
         }
+
+        // 1c. `require_reason`: store the reason after `locked_when`, like the
+        //     signature columns, and use it as the audit reason of this request.
+        let applied_reason = guard_outcome.applied_reason;
+        if let Some(AppliedReason { text, column: Some(col) }) = &applied_reason {
+            let value = Value::String(text.clone());
+            if let Some(meta) = table_schema.columns.iter().find(|c| c.name == *col)
+                && let Err(e) = crate::nocode::field_rules::validate_field_message(meta, &value)
+            {
+                let _ = tx.rollback().await;
+                return Err(format!("{}{}", BAD_REQUEST_PREFIX, e));
+            }
+            patch_fields.insert(col.clone(), value);
+        }
+        let audit_ctx = crate::nocode::audit_trail::AuditContext {
+            reason: applied_reason.as_ref().map(|r| r.text.as_str()).or(audit_ctx.reason),
+            ..audit_ctx
+        };
 
         // 2b. CPOB audit_trail: enforce `require_reason_when` before writing.
         //     Skipped when `old_record` is empty (non-existent row will return 404 below).
@@ -1909,6 +2044,7 @@ mod tests {
                         not_same_as: vec![],
                         require_signature: None,
                         guard: Vec::new(),
+                        ..Default::default()
                     },
                     crate::model::StateTransition {
                         from: serde_json::json!("ACTION_PLANNING"),
@@ -1919,6 +2055,7 @@ mod tests {
                         not_same_as: vec![],
                         require_signature: None,
                         guard: Vec::new(),
+                        ..Default::default()
                     },
                     crate::model::StateTransition {
                         from: serde_json::json!("EVALUATION_APPROVAL"),
@@ -1929,10 +2066,11 @@ mod tests {
                         not_same_as: vec!["prepared_by".to_string(), "pic_nip".to_string()],
                         require_signature: None,
                         guard: Vec::new(),
+                        ..Default::default()
                     },
                 ],
             }),
-            locked_when: Some(serde_json::from_str(r#"{"status": ["EVALUATION_APPROVAL"]}"#).unwrap()),
+            locked_when: vec![serde_json::from_str(r#"{"status": ["EVALUATION_APPROVAL"]}"#).unwrap()],
             ..Default::default()
         }
     }
@@ -2033,6 +2171,40 @@ mod tests {
     }
 
     #[test]
+    fn transition_requirements_edge_cases() {
+        let schema: TableSchema = serde_json::from_value(serde_json::json!({
+            "table": "t",
+            "state_machine": { "field": "status", "transitions": [
+                { "from": "*", "to": "B", "require_columns": ["qty", "why"], "require_reason": { "column": "why" } }
+            ]}
+        }))
+        .unwrap();
+        let map = |v: Value| v.as_object().unwrap().clone();
+        let run = |old: Value, patch: Value, reason: Option<&'static str>| {
+            let caller = TransitionCaller { reason, ..Default::default() };
+            check_transition_guards_detailed(&schema, &map(old), &map(patch), caller)
+        };
+        let to_b = || serde_json::json!({ "status": "B" });
+
+        // 0 is a value, and the reason column is filled from the header.
+        let out = run(serde_json::json!({ "status": "A", "qty": 0 }), to_b(), Some(" ok ")).unwrap();
+        assert_eq!(out.applied_reason, Some(AppliedReason { text: "ok".into(), column: Some("why".into()) }));
+        // The header wins over the body.
+        let both = serde_json::json!({ "status": "B", "why": "body" });
+        let out = run(serde_json::json!({ "status": "A", "qty": 1 }), both, Some("header")).unwrap();
+        assert_eq!(out.applied_reason.unwrap().text, "header");
+        // Not a transition: nothing is required.
+        assert!(run(serde_json::json!({ "status": "B" }), to_b(), None).unwrap().applied_reason.is_none());
+        // Missing row: left to the 404 of the caller.
+        assert!(run(serde_json::json!({}), to_b(), None).is_ok());
+
+        let old = map(serde_json::json!({ "status": "A" }));
+        assert!(precheck_transition_reason(&schema, &old, &map(to_b()), None).unwrap_err().starts_with("Change reason required"));
+        // Missing columns are not a pre-queue error: an earlier queued job may fill them.
+        assert_eq!(precheck_transition_reason(&schema, &old, &map(to_b()), Some("x")), Ok(Some("x".into())));
+    }
+
+    #[test]
     fn test_state_machine_level_actor_claim_fallback() {
         let schema = TableSchema {
             table: "deviations".to_string(),
@@ -2049,6 +2221,7 @@ mod tests {
                     not_same_as: vec![],
                     require_signature: None,
                     guard: Vec::new(),
+                    ..Default::default()
                 }],
             }),
             ..Default::default()
@@ -2102,6 +2275,7 @@ mod tests {
             id: Some("42"),
             cs: Some("NIP-0042"),
             signature: SignatureHeader::Missing,
+            ..Default::default()
         };
         let err = check_transition_guards_detailed(&schema, &old, &patch, no_sig).unwrap_err();
         assert_eq!(err, format!("{}Signature required", FORBIDDEN_PREFIX));
@@ -2122,6 +2296,7 @@ mod tests {
             id: Some("42"),
             cs: Some("NIP-0042"),
             signature: SignatureHeader::Valid(&other_sig),
+            ..Default::default()
         };
         let err = check_transition_guards_detailed(&schema, &old, &patch, wrong_user).unwrap_err();
         assert!(err.starts_with(FORBIDDEN_PREFIX) && err.contains("Signature required"), "{}", err);
@@ -2142,6 +2317,7 @@ mod tests {
             id: Some("42"),
             cs: Some("NIP-0042"),
             signature: SignatureHeader::Valid(&bad_meaning_sig),
+            ..Default::default()
         };
         let err = check_transition_guards_detailed(&schema, &old, &patch, bad_meaning).unwrap_err();
         assert!(err.starts_with(FORBIDDEN_PREFIX) && err.contains("REVIEWED"), "{}", err);
@@ -2162,6 +2338,7 @@ mod tests {
             id: Some("42"),
             cs: Some("NIP-0042"),
             signature: SignatureHeader::Valid(&good_sig),
+            ..Default::default()
         };
         let out = check_transition_guards_detailed(&schema, &old, &patch, ok).unwrap();
         assert!(out.status_transition_authorized);

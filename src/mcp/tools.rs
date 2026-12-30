@@ -1083,10 +1083,11 @@ pub fn describe(name: &str, s: &TableSchema) -> DescribeEntityOutput {
                 return_mode: s.patch.return_mode.clone(),
             },
         },
-        locked_when: s
-            .locked_when
-            .as_ref()
-            .and_then(|l| serde_json::to_value(l).ok()),
+        locked_when: match s.locked_when.as_slice() {
+            [] => None,
+            [rule] => serde_json::to_value(rule).ok(),
+            rules => serde_json::to_value(rules).ok(),
+        },
         state_machine: s
             .state_machine
             .as_ref()
@@ -1156,6 +1157,7 @@ async fn query_records(
         &sr.query_value(),
         &a.entity,
         &schema,
+        None,
         &req,
     )
     .await;

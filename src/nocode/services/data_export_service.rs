@@ -190,12 +190,31 @@ pub async fn process_export_request(
         )));
     }
 
+    // Filters this endpoint would not apply: undeclared keys, plus `?filter=` and
+    // `col->*` wildcards, which only `GET /<route>` implements.
+    let mut ignored = crate::nocode::repositories::data_read_repo::undeclared_filter_keys(table_schema, &params_map);
+    ignored.retain(|k| k != "type" && k != "filename");
+    ignored.extend(
+        params_map
+            .iter()
+            .filter(|(k, v)| {
+                (k.as_str() == "filter" && v.as_str() != Some(""))
+                    || (k.contains("->") && !ignored.contains(k) && !table_schema_get_params.contains(k))
+            })
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>(),
+    );
+    if let Some(message) = super::refuse_ignored_filters(table_schema, route, &ignored) {
+        return HttpResponse::BadRequest().json(super::web_err(message));
+    }
+
     // Build AST Logic (shared with GET, adapted)
     let mut order_col_ast = table_schema.get.order_by.join(", ");
     let mut order_type_ast = "ASC".to_string();
     let mut paramjoins_ast: Vec<ParamJoin> = Vec::new();
 
-    for p in &table_schema.get.parameters {
+    // `table_schema_get_params` has the `*` of required names stripped.
+    for p in &table_schema_get_params {
         let v_opt = if p.contains("paramjoin") {
             params_map.get(p).and_then(|vv| vv.as_str())
         } else { None };
@@ -208,7 +227,7 @@ pub async fn process_export_request(
     }
 
     let mut filters: Vec<QF> = Vec::new();
-    for param in &table_schema.get.parameters {
+    for param in &table_schema_get_params {
          if let Some(value) = params_map.get(param) {
              let value_str = value.as_str().unwrap_or("").to_string();
              match param.as_str() {

@@ -177,7 +177,14 @@ where
             .app_data::<web::Data<AppState>>()
             .map(|st| {
                 let route = req.path().trim_start_matches('/');
+                // `GET /<route>/{id}` is as public as `GET /<route>`; writes by id are not.
                 st.is_public_route(route)
+                    || (req.method() == actix_web::http::Method::GET
+                        && route.trim_end_matches('/').split_once('/').is_some_and(|(entity, id)| {
+                            !id.contains('/')
+                                && st.is_public_route(entity)
+                                && crate::registry::schema(entity).is_some()
+                        }))
             })
             .unwrap_or(false);
         if is_public {

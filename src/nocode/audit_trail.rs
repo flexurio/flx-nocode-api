@@ -878,7 +878,8 @@ pub async fn record_snapshot_diff_in_tx(
     Ok(written)
 }
 
-/// Synchronous `require_reason_when` check for a PUT/PATCH that is about to be
+/// Synchronous change-reason check (`require_reason_when` and the transition's
+/// `require_reason`) for a PUT/PATCH that is about to be
 /// queued (`?isqueue=true`): reads the current row and returns the 400 message
 /// when the patch needs a reason that was not sent. Missing rows pass (the
 /// consumer reports 404); lookup errors pass (the consumer re-checks).
@@ -889,10 +890,12 @@ pub async fn precheck_reason_for_queue(
     body: &Value,
     reason: Option<&str>,
 ) -> Result<(), String> {
-    let Some(cfg) = schema.audit_trail.as_ref().filter(|c| c.enabled) else {
-        return Ok(());
-    };
-    if cfg.require_reason_when.is_empty() || reason.map(|r| !r.trim().is_empty()).unwrap_or(false) {
+    let by_value = schema.audit_trail.as_ref().is_some_and(|c| c.enabled && !c.require_reason_when.is_empty());
+    let by_transition = schema
+        .state_machine
+        .as_ref()
+        .is_some_and(|sm| sm.transitions.iter().any(|t| t.require_reason.is_some()));
+    if !(by_value || by_transition) || reason.map(|r| !r.trim().is_empty()).unwrap_or(false) {
         return Ok(());
     }
     let Some(patch) = body.as_object() else { return Ok(()) };
@@ -923,7 +926,9 @@ pub async fn precheck_reason_for_queue(
         .limit(1);
     let Ok(rows) = state.store.query(&q).await else { return Ok(()) };
     let Some(old) = rows.first().and_then(|r| r.as_object()) else { return Ok(()) };
-    check_require_reason_on_patch(schema, old, patch, None)
+    let body_reason =
+        crate::nocode::repositories::data_update_repo::precheck_transition_reason(schema, old, patch, None)?;
+    check_require_reason_on_patch(schema, old, patch, body_reason.as_deref())
 }
 
 /// Before-images of child rows that an FK `on_delete` cascade (`cascade` /

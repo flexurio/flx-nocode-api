@@ -50,3 +50,22 @@ pub fn collect_missing_required_params(
     }
     missing
 }
+
+/// Apply the entity's `strict_filters` policy to filter keys that would have no
+/// effect: `Some(message)` when the request must be refused with 400. With
+/// `strict_filters: false` the keys are only logged.
+pub fn refuse_ignored_filters(
+    table_schema: &crate::model::TableSchema,
+    route: &str,
+    keys: &[String],
+) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    let message = format!("Filter not available on '{}': {}", route, keys.join(", "));
+    if table_schema.strict_filters {
+        return Some(message);
+    }
+    crate::log::log_output("WARN", "IGNORED FILTER", route, format!("{:?}", message), false);
+    None
+}

@@ -2,6 +2,7 @@ use actix_web::{web::Data, HttpResponse, Responder};
 use serde_json::{json, Value};
 
 use crate::nocode::id_pattern::IdPattern;
+use crate::nocode::repositories::data_read_repo::{parse_param_key, RESERVED_PARAMS};
 use crate::{
     AppState, auth::{check_access, get_user_info_from_token}, log::log_output, model::{
         TableSchema, WebResponse,
@@ -155,31 +156,40 @@ pub fn validate_table_design(design: &TableSchema) -> Result<(), Vec<String>> {
          errors.push("GET parameters must contain search, page, sort, ascending, limit".to_string());
     }
 
+    // Declarations are parsed with the same function the runtime uses to build
+    // filters, so `/validate` and `GET /<route>` cannot disagree on the format:
+    // `col.op` is a column of this entity, `table.col.op` names a joined table.
     for param in &design.get.parameters {
-        if !required_params.contains(&param.as_str()) && !param.contains("deleted_at") {
-             let parts: Vec<&str> = param.split('.').collect();
-             let (table, param_name) = if parts.len() >= 2 {
-                 (parts[0], parts[parts.len() - 2])
-             } else {
-                 (design.table.as_str(), parts[0])
-             };
+        let clean = param.trim_start_matches('*');
+        if RESERVED_PARAMS.contains(&clean) || clean.contains("paramjoin") || clean.contains("deleted_at") {
+            continue;
+        }
+        for part in clean.split('|') {
+            let col = match parse_param_key(part, &design.table, "", true) {
+                Ok((col, _, _)) => col,
+                Err(e) => {
+                    errors.push(format!("GET parameter '{}' is invalid: {}", param, e));
+                    continue;
+                }
+            };
+            let qualified = col.key.split("->").next().unwrap_or_default();
+            let (table, column) = qualified.rsplit_once('.').unwrap_or((design.table.as_str(), qualified));
 
-             let is_col_ok = if table == design.table {
-                 design.columns.iter().any(|col| col.name == param_name)
-             } else {
-                 design.get.join_tables.iter()
-                     .filter(|jt| jt.table == table)
-                     .any(|jt| jt.columns.contains(&param_name.to_string()))
-             };
-
-             if !is_col_ok {
-                 errors.push(format!("GET parameter '{}' does not exist in columns or joined tables", param));
-             } else if !design.primary_key.columns.contains(&param_name.to_string()) {
-                 let in_index = design.indexes.iter().any(|idx| idx.columns.contains(&param_name.to_string()));
-                 if !in_index {
-                      errors.push(format!("GET parameter '{}' is not indexed (and not PK)", param));
-                 }
-             }
+            if table != design.table {
+                // Joined columns are indexed by their own entity, not this one.
+                let joined = design.get.join_tables.iter()
+                    .any(|jt| jt.table == table && jt.columns.iter().any(|c| c == column));
+                if !joined {
+                    errors.push(format!("GET parameter '{}' does not exist in columns or joined tables", param));
+                }
+            } else if !design.columns.iter().any(|c| c.name == column) {
+                errors.push(format!("GET parameter '{}' does not exist in columns or joined tables", param));
+            } else if col.json_path.is_none()
+                && !design.primary_key.columns.iter().any(|c| c == column)
+                && !design.indexes.iter().any(|idx| idx.columns.iter().any(|c| c == column))
+            {
+                errors.push(format!("GET parameter '{}' is not indexed (and not PK)", param));
+            }
         }
     }
 
@@ -240,7 +250,7 @@ pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "s
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "table", "primary_key", "foreign_keys", "columns", "indexes", "details",
     "action_triggers", "triggers", "redis", "get", "post", "put", "del", "patch", "trace",
-    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs",
+    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters",
 ];
 
 /// Keys a `columns[]` object may contain (mirrors `model::Column` + aliases).
@@ -255,6 +265,12 @@ pub const KNOWN_COLUMN_KEYS: &[&str] = &[
 /// Keys a `state_machine.transitions[]` object may contain (mirrors `model::StateTransition`).
 pub const KNOWN_TRANSITION_KEYS: &[&str] = &[
     "from", "to", "roles", "actor_column", "actor_claim", "not_same_as", "require_signature", "guard", "guards",
+    "require_columns", "require_reason",
+];
+
+/// Keys the `del` object may contain (mirrors `model::OperationDelete`).
+pub const KNOWN_DELETE_KEYS: &[&str] = &[
+    "enable_method", "pre_process", "columns", "type_delete", "post_process", "allowed_when",
 ];
 
 /// `^[A-Za-z_][A-Za-z0-9_]*$` without pulling in a regex at startup.
@@ -610,7 +626,7 @@ fn lint_webhooks(report: &mut LintReport, route: &str, schema: &TableSchema) {
 fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &TableSchema) {
     lint_index_coverage(report, route, schema);
     lint_webhooks(report, route, schema);
-    if (schema.state_machine.is_some() || schema.locked_when.is_some())
+    if (schema.state_machine.is_some() || !schema.locked_when.is_empty())
         && !LintCtx::has_column(schema, "version")
     {
         report.warn(
@@ -959,6 +975,44 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
                     );
                 }
             }
+            for col in &tr.require_columns {
+                if !LintCtx::has_column(schema, col.trim()) {
+                    report.error(
+                        route,
+                        format!(
+                            "state_machine.transitions[{}].require_columns '{}' is not a column of this entity",
+                            idx, col
+                        ),
+                    );
+                }
+            }
+            if let Some(col) = tr.require_reason.as_ref().and_then(|r| r.column.as_deref()) {
+                let c = col.trim();
+                match schema.columns.iter().find(|meta| meta.name == c) {
+                    None => report.error(
+                        route,
+                        format!(
+                            "state_machine.transitions[{}].require_reason.column '{}' is not a column of this entity",
+                            idx, col
+                        ),
+                    ),
+                    Some(meta) if meta.encrypt => report.error(
+                        route,
+                        format!(
+                            "state_machine.transitions[{}].require_reason.column '{}' is encrypted: the reason is stored as plain text",
+                            idx, c
+                        ),
+                    ),
+                    Some(_) if !schema.put.columns.iter().any(|p| p.trim_end_matches('*') == c) => report.warn(
+                        route,
+                        format!(
+                            "state_machine.transitions[{}].require_reason.column '{}' is not in put.columns: only the X-Change-Reason header can supply the reason",
+                            idx, c
+                        ),
+                    ),
+                    Some(_) => {}
+                }
+            }
             if let Some(sig) = &tr.require_signature {
                 for (prop, col_opt) in [
                     ("meaning_column", &sig.meaning_column),
@@ -992,7 +1046,15 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
     for e in crate::nocode::transition_guard::lint(schema) {
         report.error(route, e);
     }
-    if let Some(lw) = &schema.locked_when {
+    for field in schema.del.allowed_when.keys() {
+        if !LintCtx::has_column(schema, field) {
+            report.error(route, format!("del.allowed_when field '{}' is not a column of this entity", field));
+        }
+    }
+    for lw in &schema.locked_when {
+        if lw.get_conditions().is_empty() {
+            report.warn(route, "locked_when rule has no condition and never locks a record");
+        }
         for field in lw.get_conditions().keys() {
             if !LintCtx::has_column(schema, field) {
                 report.error(
@@ -1242,6 +1304,11 @@ pub fn lint_raw_entity(route: &str, raw: &Value) -> LintReport {
             if !KNOWN_TRANSITION_KEYS.contains(&key.as_str()) {
                 report.warn(route, format!("state_machine.transitions[{}] has unknown key '{}' which is ignored", i, key));
             }
+        }
+    }
+    for key in obj.get("del").and_then(|d| d.as_object()).into_iter().flat_map(|o| o.keys()) {
+        if !KNOWN_DELETE_KEYS.contains(&key.as_str()) {
+            report.warn(route, format!("del has unknown key '{}' which is ignored", key));
         }
     }
     if let Some(cols) = obj.get("columns").and_then(|c| c.as_array()) {
@@ -1612,6 +1679,54 @@ mod tests {
         schema.get.parameters = vec![]; // no standard params
         assert!(validate_table_design(&schema).is_ok());
     }
+
+    fn plant_sites(extra: &[&str]) -> TableSchema {
+        let mut parameters = vec!["search", "page", "sort", "ascending", "limit"];
+        parameters.extend_from_slice(extra);
+        serde_json::from_value(json!({
+            "table": "plant_sites",
+            "primary_key": {"columns": ["id"]},
+            "columns": [
+                {"name": "id", "type_data": "bigint"},
+                {"name": "code", "type_data": "varchar(10)"},
+                {"name": "name", "type_data": "varchar(50)"},
+                {"name": "region_id", "type_data": "bigint"},
+                {"name": "meta", "type_data": "json"}
+            ],
+            "indexes": [{"name": "ix", "columns": ["code", "region_id"]}],
+            "get": {
+                "enable_method": true,
+                "parameters": parameters,
+                "join_tables": [{"table": "regions", "columns": ["title"], "logical": "plant_sites.region_id = regions.id", "type_join": "left"}]
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn get_parameter_forms_accepted_by_the_runtime_are_valid() {
+        for p in [
+            "code.eq", "*code.eq", "id.eq", "plant_sites.code.eq", "regions.title.like",
+            "code.like|regions.title.like", "meta->*.eq", "meta->a.b.eq", "redis", "paramjoin1.eq",
+        ] {
+            assert_eq!(validate_table_design(&plant_sites(&[p])), Ok(()), "{}", p);
+        }
+    }
+
+    #[test]
+    fn wrong_get_parameters_are_reported() {
+        for (p, want) in [
+            ("ghost.eq", "does not exist"),
+            ("regions.ghost.eq", "does not exist"),
+            ("other.title.eq", "does not exist"),
+            ("code.like|ghost.like", "does not exist"),
+            ("name.eq", "is not indexed"),
+            ("code.equals", "unsupported operator"),
+        ] {
+            let errors = validate_table_design(&plant_sites(&[p])).unwrap_err();
+            assert!(errors.len() == 1 && errors[0].contains(want), "{}: {:?}", p, errors);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1962,6 +2077,53 @@ mod lint_tests {
         m2.insert("sales_order_item".to_string(), schema(item_json()));
         let rep2 = lint_schemas(&m2, &["sales_order".to_string(), "sales_order_item".to_string()]);
         assert!(rep2.errors.is_empty(), "{:?}", rep2.errors);
+    }
+
+    #[test]
+    fn transition_requirements_and_delete_guard_lint() {
+        let schema = |reason_col: &str, req: &str, del: &str, lock: &str| -> Value {
+            json!({
+                "table": "t",
+                "columns": [
+                    {"name": "id", "type_data": "int"},
+                    {"name": "status", "type_data": "varchar(20)"},
+                    {"name": "reason", "type_data": "varchar(20)"},
+                    {"name": "secret", "type_data": "varchar(200)", "encrypt": true}
+                ],
+                "primary_key": {"columns": ["id"]},
+                "put": {"enable_method": true, "columns": ["status", "reason*", "secret"]},
+                "state_machine": {"field": "status", "transitions": [
+                    {"from": "A", "to": "B", "require_columns": [req], "require_reason": {"column": reason_col}}
+                ]},
+                "locked_when": [{"status": "A"}, {(lock): "B"}],
+                "del": {"enable_method": true, "allowed_when": {(del): ["A"]}}
+            })
+        };
+        let lint = |v: &Value| {
+            let s: TableSchema = serde_json::from_value(v.clone()).unwrap();
+            let schemas = HashMap::from([("t".to_string(), Arc::new(s))]);
+            lint_schemas(&schemas, &["t".to_string()])
+        };
+        let ok = lint(&schema("reason", "reason", "status", "status"));
+        let relevant = |r: &LintReport| {
+            let all: Vec<String> = r.errors.iter().chain(&r.warnings).cloned().collect();
+            all.into_iter()
+                .filter(|m| ["require_", "allowed_when", "locked_when field"].iter().any(|k| m.contains(k)))
+                .collect::<Vec<_>>()
+        };
+        assert!(relevant(&ok).is_empty(), "{:?}", relevant(&ok));
+
+        let bad = lint(&schema("nope1", "nope2", "nope3", "nope4"));
+        for col in ["nope1", "nope2", "nope3", "nope4"] {
+            assert!(bad.errors.iter().any(|e| e.contains(col)), "{}: {:?}", col, bad.errors);
+        }
+        let encrypted = lint(&schema("secret", "reason", "status", "status"));
+        assert!(encrypted.errors.iter().any(|e| e.contains("is encrypted")), "{:?}", encrypted.errors);
+        let header_only = lint(&schema("id", "reason", "status", "status"));
+        assert!(header_only.warnings.iter().any(|e| e.contains("not in put.columns")), "{:?}", header_only.warnings);
+
+        let raw = lint_raw_entity("t", &json!({"del": {"enable_method": true, "allow_when": {}}}));
+        assert!(raw.warnings.iter().any(|w| w.contains("'allow_when'")), "{:?}", raw.warnings);
     }
 
     #[test]

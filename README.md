@@ -79,7 +79,7 @@ At startup the engine:
                           ▼
    ┌──────────────────────────────────────────────────────────┐
    │  Actix‑web router                                          │
-   │   GET /<route>     POST /<route>    PUT /<route>/{id}      │
+   │   GET /<route>[/{id}]   POST /<route>   PUT /<route>/{id}  │
    │   DELETE /<route>/{id}   PATCH /<route>   TRACE /<route>   │
    │   POST /import/<route>   GET /export/<route>               │
    │   GET /validate/<route>  POST /generate/table/<route>      │
@@ -237,7 +237,7 @@ cp env .env
 
 | Variable | Description |
 |----------|-------------|
-| `CUSTOME_JWT_QUERY` | SQL run at login to enrich the JWT `cs` claim. Use `{:?}` as the user‑id placeholder, e.g. `SELECT email FROM flx_users WHERE id = {:?}`. (`CUSTOM_JWT_QUERY` is also accepted.) |
+| `CUSTOME_JWT_QUERY` | SQL run at login to enrich the JWT `cs` claim. Use `{:?}` as the user‑id placeholder, e.g. `SELECT email FROM flx_users WHERE id = {:?}`. (`CUSTOM_JWT_QUERY` is also accepted.) The first row is used: its `cs` column if present, otherwise the first column; keep the column textual to preserve leading zeros. The query runs once at boot for the `admin` user and logs a warning if it fails or returns nothing. |
 | `WHITE_LIST_IP` | Comma‑separated IPs / CIDR ranges that bypass JWT validation. |
 | `CONVERTER_JWT_SECRET` | HMAC secret to verify externally‑issued JWTs (converter‑token mode). |
 | `CONVERTER_JWT_PUBLIC_KEY` | PEM public key (RS*/ES*/EdDSA) to verify external JWTs. Use literal `\n` for newlines. |
@@ -428,13 +428,13 @@ Each `entity/<route>.json` deserializes into a `TableSchema` (see [src/model.rs]
 | `foreign_keys[]` | `{ column, reference_table, reference_column, on_delete, on_update }`. Actions: `cascade`, `restrict`, `set null`, `no action`. |
 | `details[]` | Array of `DetailSchema` for transactional master‑detail orchestration (see [§9](#9-master-detail-header-detail-transactional-orchestration)). |
 | `action_triggers[]` | Array of `ActionTrigger` for declarative, multi‑table cascading ERP workflows, lot stock deductions, AR/GL posting, and state‑change triggers (see [§10](#10-declarative-action-triggers--erp-cascading-workflows-action_triggers)). Also accepts alias `"triggers"`. |
-| `locked_when` | Document immutability lock: `{ status: ["SHIPPED", "PAID"], except_columns: ["notes"] }`. Prevents updating or deleting records once locked (see [§11](#11-document-immutability--state-machine-governance-locked_when--state_machine)). |
+| `locked_when` | Document immutability lock: `{ status: ["SHIPPED", "PAID"], except_columns: ["notes"] }`. Prevents updating or deleting records once locked. Also accepts an ordered array of rules for tiered locks (see [§11](#11-document-immutability--state-machine-governance-locked_when--state_machine)). |
 | `state_machine` | Declarative state machine transition matrix: `{ field: "status", initial: "DRAFT", transitions: [...] }` with role-based transition guards (see [§11](#11-document-immutability--state-machine-governance-locked_when--state_machine)). |
 | `indexes[]` | `{ name, columns[], unique }`. Unique indexes are enforced on insert/update. |
 | `redis` | `{ keys[], ttl }` — cache blueprint. |
 | `get` | Read pipeline (see below). |
 | `post` / `put` | Create / update behavior + hooks (see [§13](#13-hooks--validation)). Suffix a name in `columns` with `*` to make that field required — e.g. `"columns": ["name*", "phone"]`. |
-| `del` | `{ enable_method, columns, type_delete, pre_process, post_process }`; `type_delete` = `soft` or `hard`. |
+| `del` | `{ enable_method, columns, type_delete, allowed_when, pre_process, post_process }`; `type_delete` = `soft` or `hard`. `allowed_when` limits which records may be deleted (see [§11.1](#111-document-immutability-lock-locked_when)). |
 | `patch` | Stored‑procedure / parameterized op: `{ enable_method, pre_process_sp, parameters[], return_mode }`. `return_mode` = `""` / `rows` / `affected`. For partial updates by id, see `PATCH /<route>/{id}` in [§15](#15-endpoint-reference). |
 | `trace` | Advanced insert + select / upsert pipeline for journaling & change capture. |
 | `seed` | If `true`, registers `POST /seed/<route>` and `POST /generate/seed/<route>` for database seeding (see [§12](#12-database-seeding-seed)). |
@@ -498,7 +498,8 @@ The three `function*` fields work together to auto‑generate an id; they only a
 }
 ```
 
-* `parameters` declares which query‑string filters are accepted, in the form `column.operator` (e.g. `name.eq`, `created_at.gte`). Clients then call `GET /banks?name.eq=BCA`.
+* `parameters` declares which query‑string filters are accepted, in the form `column.operator` (e.g. `name.eq`, `created_at.gte`). Clients then call `GET /banks?name.eq=BCA`. Use `table.column.operator` for a column of a joined table. The query key must be written exactly as declared.
+* A filter key that is not declared is refused with `400`, on `GET /<route>` and `GET /export/<route>`, instead of returning unfiltered rows. Set `"strict_filters": false` at the top level of the entity to ignore such keys and only log a warning.
 * Pagination is controlled by `LIMIT_DEFAULT` / `LIMIT_MAX`.
 
 ---
@@ -842,6 +843,13 @@ When calling `GET /<parent_route>` or `GET /<parent_route>/{id}`, Flexurio autom
   "total_data": 1
 }
 ```
+
+`GET /<route>/{id}` works for every entity with `get.enable_method: true`, with or without `details[]`:
+
+- It returns the same envelope as the list, so `data` is an array with exactly one record. An unknown (or soft-deleted) id returns **`404 Not Found`**.
+- It does not need `id.eq` in `get.parameters`. `where_clause`, `join_tables`, required (`*`) parameters other than the primary key, `?fields=` and caching apply as on the list; paging parameters are ignored.
+- URL-encode ids that contain slashes: `GET /purchase_order/PO%2F2026%2F01%2F0001`. Composite keys are joined with `~` in `primary_key.columns` order, as on `PUT`/`DELETE`.
+- In `rules.json` it is authorized by the `"/<route>/{id}"` rule, not by `"/<route>"`: add a `GET` allow entry there. The `allowed_fields` of that entry trim the response; list a detail's `field` name to keep it.
 
 ---
 
@@ -1474,6 +1482,41 @@ Add `"locked_when"` to `LOC_CONFIG/entity/<route>.json`:
     }
     ```
 
+#### Tiered Locks (`locked_when` as an array)
+
+Use an array when the editable columns depend on the state:
+
+```json
+"locked_when": [
+  { "status": ["SUBMITTED", "PLANNED", "APPROVED"], "except_columns": ["pic_nip", "evaluation", "due_date"] },
+  { "status": ["CLOSED", "CANCELLED"], "except_columns": ["reopen_reason"] }
+]
+```
+
+- **Update**: rules are read in order and the **first** one that matches the current record decides which columns stay editable. Later rules are ignored.
+- **Delete**: a record matched by **any** rule cannot be deleted.
+- A `PUT`/`PATCH` is rejected when it *contains* a locked column, even with an unchanged value. Send only the columns that change.
+- The lock covers the record's own columns. `details[]` rows sent with an otherwise permitted update are still written.
+
+#### Restricting Deletes (`del.allowed_when`)
+
+```json
+"del": { "enable_method": true, "type_delete": "soft", "allowed_when": { "status": ["DRAFT"] } }
+```
+
+`DELETE` is accepted only when the current record matches **every** listed column (one value or an array of accepted values). It is checked in addition to `locked_when`. Otherwise the request fails with HTTP `400`:
+
+```json
+{
+  "success": false,
+  "message": "Cannot delete record: field 'status' is currently 'SUBMITTED', delete is only allowed for: DRAFT",
+  "total_data": 0,
+  "data": null
+}
+```
+
+Deletes caused by a foreign-key cascade or an `action_triggers` step are not checked, and neither rule is enforced on MongoDB.
+
 ---
 
 ### 11.2 Declarative State Machine Transition Matrix (`state_machine`)
@@ -1513,6 +1556,8 @@ Add `"state_machine"` to `LOC_CONFIG/entity/<route>.json`:
 | `transitions[].not_same_as` | `array` | *(optional)* Separation-of-duties (SoD) guard: transition is rejected with HTTP `403 Forbidden` if the caller's identity matches the current row's value in any listed column (e.g. `["prepared_by", "pic_nip"]`). |
 | `transitions[].require_signature` | `object` | *(optional)* GxP / 21 CFR Part 11 electronic signature requirement: `{ "meaning_column", "by_column", "at_column", "allowed_meanings" }`. Requires a valid `X-Signature-Token` header from `POST /auth/verify-password` belonging to the same user; missing/invalid token returns `403 Forbidden` (`Signature required`). Auto-populates the configured columns with server-authoritative values, writes a `SIGN` row to `flx_audit_trail`, and consumes the token (single-use). |
 | `transitions[].guard` | `array` | *(optional)* Business rules for this transition: `[{ "sql", "message" }]`. Each `sql` is one read-only `SELECT` that must return a truthy value; otherwise the request fails with HTTP `400` and the `message`. See [Business-rule guards](#business-rule-guards-guard). |
+| `transitions[].require_columns` | `array` | *(optional)* Columns that must be non-empty once the request is applied to the record; otherwise HTTP `400`. See [Required columns and reason](#required-columns-and-reason-per-transition). |
+| `transitions[].require_reason` | `object` / `true` | *(optional)* This transition needs a change reason; otherwise HTTP `400`. `{ "column": "reject_reason" }` also accepts the reason from that body field and stores it there; `true` accepts the `X-Change-Reason` header only. |
 
 #### Electronic Signature Flow (CPOB / 21 CFR Part 11)
 
@@ -1617,6 +1662,30 @@ Signature semantics:
 ```
 
 Both `actor_column` and `not_same_as` are evaluated inside the same `SELECT ... FOR UPDATE` transaction against the persisted row (`old_record`), so a caller cannot spoof `pic_nip` or `prepared_by` in the same `PUT`/`PATCH` payload to bypass the guard. When rejected, the transaction rolls back and returns HTTP `403 Forbidden`.
+
+#### Required Columns and Reason per Transition
+
+`put.columns` with `*` applies to every update, and `audit_trail.require_reason_when` looks only at the target value. Use these keys when the rule depends on both `from` and `to`:
+
+```json
+"transitions": [
+  { "from": "DRAFT", "to": "ROOT_CAUSE_ANALYSIS", "require_columns": ["pic_nip", "due_date"] },
+  { "from": "EVALUATION_APPROVAL", "to": "ROOT_CAUSE_ANALYSIS", "require_reason": { "column": "reject_reason" } }
+]
+```
+
+| Rule | HTTP `400` message |
+|---|---|
+| `require_columns` | `Missing required field for transition DRAFT -> ROOT_CAUSE_ANALYSIS: pic_nip, due_date` |
+| `require_reason` | `Change reason required for transition EVALUATION_APPROVAL -> ROOT_CAUSE_ANALYSIS: send the 'X-Change-Reason' header or field 'reject_reason'` |
+
+- **`require_columns`** checks the stored record merged with the request, so a value saved earlier counts. `null`, blank text and the text `"null"` are empty; `0` and `false` are not. All missing columns are listed. Columns filled by `require_signature` or `require_reason` count as present.
+- **`require_reason`** needs the reason in the *same* request. A value left in `column` by an earlier transition does not count.
+- If both the header and the body field are sent, the header is used and overwrites the field.
+- The reason is also the `reason` of the request's `flx_audit_trail` rows, and it satisfies `require_reason_when`.
+- On a locked record, a reason sent in the body must be listed in `except_columns`. A reason sent in the header does not.
+- **Scheduler**: `require_columns` applies. The reason is `schedule:<name>`, unless the action's `set` fills the column.
+- **Write queue**: a missing reason is rejected before the request is queued. `require_columns` is checked by the consumer.
 
 #### Business-Rule Guards (`guard`)
 
@@ -1733,8 +1802,9 @@ Inside one `PUT`/`PATCH` transaction, after the row is read with `SELECT ... FOR
 4. `not_same_as` (else `403`)
 5. `require_signature`: `X-Signature-Token` present, valid, unused, same user, meaning in `allowed_meanings` (else `403 Signature required…`)
 6. `locked_when` (an authorized status change is allowed even on a locked row; else `400`)
-7. signature columns (`by_column` / `at_column` / `meaning_column`) are filled by the server **after** `locked_when`, overwriting any value sent in the body
-8. the record and its `details[]` are written, then `guard` is evaluated (else `400` with the guard messages)
+7. `require_columns`, then `require_reason` (else `400`)
+8. signature columns (`by_column` / `at_column` / `meaning_column`) and `require_reason.column` are filled by the server **after** `locked_when`, overwriting any value sent in the body
+9. the record and its `details[]` are written, then `guard` is evaluated (else `400` with the guard messages)
 
 Any failure rolls back the whole transaction, so no other field from the same payload is written.
 
@@ -1746,7 +1816,7 @@ Any failure rolls back the whole transaction, so no other field from the same pa
 | Scheduler (`schedules`) | Cron jobs run as role `system` without `id`/`cs`, so they cannot pass a transition that has `actor_column` or `not_same_as`. Give time-based transitions their own entry with `roles: ["system"]`. |
 | Startup lint | `actor_column` / `not_same_as` / `require_signature.{meaning,by,at}_column` must reference declared columns and `actor_claim` must be `id` or `cs`; otherwise schema validation reports an error. |
 | Scheduler & `require_signature` | Cron jobs have no `X-Signature-Token`, so they can never execute a signed transition. |
-| MongoDB | Not enforced: the MongoDB update path does not run `state_machine` guards (including `require_signature` and `guard`). |
+| MongoDB | Not enforced: the MongoDB update path does not run `state_machine` guards (including `require_signature`, `require_columns`, `require_reason` and `guard`). |
 | Status written by `action_triggers` | Not checked: a trigger that sets the status of a record (`update`, `then_set_parent`) does not go through `state_machine`, so no `guard` runs. |
 
 ---
@@ -2423,6 +2493,7 @@ For a route `<route>` listed in `routes.json` (each method requires `enable_meth
 | Method & path | Schema section | Description |
 |---------------|----------------|-------------|
 | `GET /<route>?col.op=value` | `get` | Filtered read (automatically embeds child records if `details[]` configured). |
+| `GET /<route>/{id}` | `get` | Read one record by primary key; `404` when it does not exist. See [§9.4](#94-reading-masterdetail-records-get). |
 | `POST /<route>` | `post` | Create (multipart/form‑data; supports file uploads & atomic master‑detail items). Required fields use `*` suffix — see [§13](#required-fields--suffix). |
 | `PUT /<route>/{id}` | `put` | Update by id (synchronizes child detail records per `update_strategy`; executes `action_triggers`). |
 | `PATCH /<route>/{id}` | `put` | Partial update by id (updates only sent fields; executes `action_triggers` & writes audit trail). |
@@ -2485,7 +2556,7 @@ When `routes.json` defines a non‑default `converter_token` mapping, JWTs are i
 ## 17. Import & export
 
 * **Import** — `POST /import/<route>` with a multipart file. CSV and XLSX are supported; column headers must match the entity's insertable columns. Rows are inserted in batches (`IMPORT_BATCH_SIZE`).
-* **Export** — `GET /export/<route>?type=csv|xlsx` returns the route's data in the requested format (defaults to CSV; falls back to CSV if XLSX generation fails). The same filtering as `GET /<route>` applies.
+* **Export** — `GET /export/<route>?type=csv|xlsx` returns the route's data in the requested format (defaults to CSV; falls back to CSV if XLSX generation fails). The same declared filters as `GET /<route>` apply; `?filter=` and `col->*` wildcards are not supported here and return `400`.
 
 ---
 
@@ -2712,7 +2783,7 @@ Every entity file is linted before the server binds. Errors (invalid identifiers
 
 ### 25.2 GET query syntax
 
-All of the following work even when `get.parameters` is empty; filters still require the column to be declared there.
+All of the following work even when `get.parameters` is empty; filters still require the column to be declared there, and an undeclared filter key returns `400` (see `strict_filters` in [§7](#7-entity-schema-reference)).
 
 | Parameter | Meaning |
 |-----------|---------|

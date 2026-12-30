@@ -1025,6 +1025,7 @@ async fn execute_single_action(
                 if patch.iter().all(|(k, v)| same_value(old.get(k), v)) {
                     continue;
                 }
+                let run_reason = format!("schedule:{}", ctx.schedule.name);
                 let guards = check_transition_guards_detailed(
                     schema,
                     old,
@@ -1034,9 +1035,22 @@ async fn execute_single_action(
                         id: None,
                         cs: None,
                         signature: crate::nocode::repositories::data_update_repo::SignatureHeader::Missing,
+                        reason: Some(&run_reason),
                     },
-                )?
-                .guards;
+                )
+                .map_err(|e| {
+                    let prefix = crate::nocode::repositories::data_update_repo::BAD_REQUEST_PREFIX;
+                    e.strip_prefix(prefix).map(str::to_string).unwrap_or(e)
+                })?;
+                // `require_reason.column`: a reason in `set` wins over the schedule name.
+                let mut patch = patch.clone();
+                if let Some(r) = guards.applied_reason
+                    && let Some(col) = r.column
+                    && patch.get(&col).and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+                {
+                    patch.insert(col, Value::String(r.text));
+                }
+                let guards = guards.guards;
 
                 // SET <patch>, updated_at, updated_by_id, version + 1
                 let mut sets: Vec<String> = patch.keys().map(|c| format!("{} = ?", c)).collect();

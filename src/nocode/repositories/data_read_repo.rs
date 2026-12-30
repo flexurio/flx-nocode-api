@@ -7,6 +7,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use crate::log::{log_output, log_output_lazy};
 use crate::model::{ParamJoin, TableSchema};
 use crate::AppState;
+use crate::database::state::DbParam;
+use crate::nocode::pk_utils::{dbparam_from_str_and_type, validate_pk_path};
 use crate::storage::ast::{Filter as QF, Query as QQ, Val as QV, Expr as QE, Join as QJ, JoinKind as QJK};
 use crate::helpers::{escape_like, is_supported_operator, operator_query};
 
@@ -445,6 +447,34 @@ fn compute_declared_columns(table_schema: &TableSchema, dialect: &str) -> HashSe
     set
 }
 
+/// Request keys that look like a column filter but match no `get.parameters`
+/// entry, i.e. the ones [`build_read_query`] would skip. Keys that cannot be
+/// meant as a filter (cache busters such as `_=123`) are not reported.
+pub fn undeclared_filter_keys(table_schema: &TableSchema, params_map: &serde_json::Map<String, Value>) -> Vec<String> {
+    params_map
+        .keys()
+        .filter(|k| !is_reserved(k) && !k.contains("paramjoin"))
+        .filter(|k| {
+            k.contains('.') || k.contains('|') || k.contains("->") || table_schema.columns.iter().any(|c| c.name == **k)
+        })
+        .filter(|k| {
+            !table_schema.get.parameters.iter().any(|p| {
+                let p = p.trim_start_matches('*');
+                match p.split_once("->*") {
+                    Some((col, suffix)) => {
+                        k.strip_prefix(col).is_some_and(|r| r.starts_with("->"))
+                            && k.ends_with(suffix)
+                            && parse_param_key(k, &table_schema.table, "", true)
+                                .is_ok_and(|(c, _, _)| c.json_path.as_deref() != Some("*"))
+                    }
+                    None => p == k.as_str(),
+                }
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Parse a `?filter=` JSON value into an AST filter, enforcing the allow-list,
 /// depth and leaf limits. Returns `(filter, touches_deleted_at)`.
 pub fn parse_filter_json(table_schema: &TableSchema, dialect: &str, raw: &Value) -> Result<(Option<QF>, bool), String> {
@@ -798,7 +828,42 @@ pub fn build_read_query(
 // Executor
 // ---------------------------------------------------------------------------
 
-/// Returns `(rows, total, next_cursor)`. `next_cursor` is `Some` when the page
+/// Primary-key filter for `GET /<route>/{id}`, typed after the key columns.
+///
+/// Unlike `?<pk>.eq=`, it does not depend on `get.parameters` (an undeclared
+/// filter is ignored there, which would return every row), and the value is
+/// taken literally: `0001` stays text on a varchar key and `A,B` is not a list.
+/// Composite keys use `~`, as on PUT/DELETE. `Ok(None)` means the id cannot
+/// exist (e.g. text on a numeric key).
+pub fn pk_read_filter(table_schema: &TableSchema, id_raw: &str) -> Result<Option<QF>, String> {
+    let pks = &table_schema.primary_key.columns;
+    let values = match pks.len() {
+        0 => return Err("No primary key columns defined".to_string()),
+        1 => vec![id_raw.to_string()],
+        n => validate_pk_path(id_raw, n)?,
+    };
+    let mut filters = Vec::with_capacity(pks.len());
+    for (pk, raw) in pks.iter().zip(&values) {
+        let type_data = table_schema.columns.iter().find(|c| c.name == bare(pk)).map(|c| c.type_data.as_str());
+        let val = match type_data {
+            Some(t) => match dbparam_from_str_and_type(raw, t) {
+                DbParam::I64(i) => QV::I64(i),
+                DbParam::F64(f) => QV::F64(f),
+                DbParam::Bool(b) => QV::Bool(b),
+                DbParam::Str(_) if !is_text_type(t) && is_numeric_type(t) => return Ok(None),
+                DbParam::Str(s) => QV::Str(s),
+                DbParam::Null => return Ok(None),
+            },
+            None => to_val(raw),
+        };
+        let col = if pk.contains('.') { pk.clone() } else { format!("{}.{}", table_schema.table, pk) };
+        filters.push(QF::Eq(col, val));
+    }
+    Ok(Some(QF::And(filters)))
+}
+
+/// Returns `(rows, total, next_cursor)`. `pk_filter` (see [`pk_read_filter`])
+/// narrows the read to one record. `next_cursor` is `Some` when the page
 /// is full and the last row carries all active sort-key values.
 #[allow(clippy::collapsible_if)]
 pub async fn fetch_dynamic_data(
@@ -806,9 +871,17 @@ pub async fn fetch_dynamic_data(
     route: &str,
     table_schema: &Arc<TableSchema>,
     params_map: &serde_json::Map<String, Value>,
+    pk_filter: Option<QF>,
 ) -> Result<(Vec<Value>, usize, Option<String>), String> {
     let plan = build_read_query(table_schema, params_map, state.db_type.as_str())?;
-    let q = plan.query;
+    let mut q = plan.query;
+    let by_id = pk_filter.is_some();
+    if let Some(pk) = pk_filter {
+        q.filter = Some(match q.filter.take() {
+            Some(f) => QF::And(vec![pk, f]),
+            None => pk,
+        });
+    }
 
     // log query
     log_output_lazy("DEBUG", "DATA READ", route, || format!("Query: {:?}", q), true);
@@ -818,7 +891,7 @@ pub async fn fetch_dynamic_data(
         Err(e) => return Err(format!("Error NCO-GET(AST) route {}: {}. Query : {:?}", route, e, q)),
     };
 
-    let next_cursor = if rows.len() as u32 >= plan.limit {
+    let next_cursor = if !by_id && rows.len() as u32 >= plan.limit {
         rows.last().and_then(|r| next_cursor_from_row(r, &plan.sort_keys))
     } else { None };
 
@@ -947,6 +1020,29 @@ mod tests {
         build_leaf_filter(col.expr, &op, val).unwrap()
     }
 
+    // --- GET /<route>/{id} ---
+
+    #[test]
+    fn pk_read_filter_is_typed_and_literal() {
+        let one = |t: &TableSchema, id: &str| match pk_read_filter(t, id).unwrap() {
+            Some(QF::And(mut f)) if f.len() == 1 => f.pop(),
+            None => None,
+            f => panic!("{:?}", f),
+        };
+        let mut t = schema(&[], &["id"]);
+        assert!(matches!(one(&t, "7"), Some(QF::Eq(c, QV::I64(7))) if c == "orders.id"));
+        assert!(one(&t, "abc").is_none(), "text can never match a numeric key");
+        t.columns[0].type_data = "varchar(40)".into();
+        for id in ["0001", "A,B", "ZZ/2026/0001", "a~b", "true"] {
+            assert!(matches!(one(&t, id), Some(QF::Eq(_, QV::Str(s))) if s == id), "{}", id);
+        }
+        t.primary_key.columns = vec!["code".into(), "qty".into()];
+        assert!(matches!(pk_read_filter(&t, "x~3").unwrap(), Some(QF::And(f)) if f.len() == 2));
+        assert!(pk_read_filter(&t, "x").is_err());
+        t.primary_key.columns.clear();
+        assert!(pk_read_filter(&t, "1").is_err(), "no key must never read the whole table");
+    }
+
     // --- operator parsing ---
 
     #[test]
@@ -1073,6 +1169,20 @@ mod tests {
                 assert!(matches!(&fs[0], QF::Eq(c, QV::Str(s)) if c == "orders.code" && s == "A"));
             }
             f => panic!("{:?}", f),
+        }
+    }
+
+    #[test]
+    fn undeclared_filter_keys_are_listed() {
+        let t = schema(&["*code.eq", "orders.qty.gt", "code.like|qty.like", "meta->*.eq", "limit"], &["orders.id"]);
+        let keys = |ks: &[&str]| {
+            let p: Vec<(&str, Value)> = ks.iter().map(|k| (*k, json!("1"))).collect();
+            undeclared_filter_keys(&t, &params(&p))
+        };
+        assert!(keys(&["code.eq", "orders.qty.gt", "code.like|qty.like", "meta->a.b.eq"]).is_empty());
+        assert!(keys(&["limit", "count", "fields", "filter", "after", "paramjoin1.eq", "_", "t"]).is_empty());
+        for k in ["qty.gt", "code.like", "ghost.eq", "code.equals", "code", "meta->a.gt", "meta->*.eq", "metadata->a.eq"] {
+            assert_eq!(keys(&[k]), vec![k.to_string()]);
         }
     }
 

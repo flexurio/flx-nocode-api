@@ -615,6 +615,71 @@ mod custom_claim_tests {
     }
 }
 
+/// Configured `cs` claim query. Prefers the correctly-spelled env var, falls back to
+/// the legacy typo for backward compatibility with existing deployments.
+fn custom_jwt_query() -> Option<String> {
+    ["CUSTOM_JWT_QUERY", "CUSTOME_JWT_QUERY"]
+        .iter()
+        .filter_map(|key| env::var(key).ok())
+        .map(|sql| sql.trim().to_string())
+        .find(|sql| !sql.is_empty())
+}
+
+/// Run the `cs` claim query for one user. `Ok("")` means no row or a NULL value.
+/// The query text is kept as written (lowercasing broke case-sensitive identifiers
+/// and string literals); the user id is always bound, never interpolated.
+async fn run_custom_jwt_query(state: &AppState, sql: &str, id_user: &str) -> Result<String, String> {
+    let sql = sql.replace("{:?}", "?");
+    let as_text = || vec![DbParam::Str(id_user.to_string())];
+    let query = async {
+        // PostgreSQL has no implicit cast between text and integer parameters:
+        // `user_id = $1` on a BIGINT column fails when the id is bound as text. Bind
+        // numeric ids as integers there, and retry as text for text id columns.
+        let numeric_id = id_user.parse::<i64>().ok().filter(|n| n.to_string() == id_user);
+        match numeric_id {
+            Some(n) if state.db_type == crate::model::DbType::Postgres => {
+                match state.db.query_with_params(&sql, vec![DbParam::I64(n)]).await {
+                    Ok(rows) => Ok(rows),
+                    Err(int_err) => state
+                        .db
+                        .query_with_params(&sql, as_text())
+                        .await
+                        .map_err(|e| format!("{} (retried with a text id: {})", int_err, e)),
+                }
+            }
+            _ => state.db.query_with_params(&sql, as_text()).await.map_err(|e| e.to_string()),
+        }
+    };
+    // Bounded so a slow query cannot hang logins.
+    match tokio::time::timeout(std::time::Duration::from_millis(500), query).await {
+        Ok(Ok(rows)) => Ok(rows.first().map(custom_claim_value).unwrap_or_default()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("timeout after 500ms".to_string()),
+    }
+}
+
+/// Boot check: a broken `CUSTOM_JWT_QUERY` only shows up as an empty `cs` claim, which
+/// makes every `actor_claim: "cs"` guard fail closed. Try it once for the admin user.
+pub async fn check_custom_jwt_query(state: &AppState) {
+    use crate::storage::ast::{Filter, Query, Val};
+    let Some(sql) = custom_jwt_query() else { return };
+    let q = Query::from("flx_users")
+        .select(["id"])
+        .r#where(Filter::Eq("email".into(), Val::Str("admin".into())))
+        .limit(1);
+    let rows = state.store.query(&q).await.unwrap_or_default();
+    let Some(id) = rows.first().and_then(|row| claim_as_string(row, "id")) else { return };
+    match run_custom_jwt_query(state, &sql, &id).await {
+        Ok(cs) if cs.is_empty() => eprintln!(
+            "WARNING: CUSTOM_JWT_QUERY returned no value for the admin user (id {}); its `cs` claim \
+             will be empty. Ignore this if admin has no such value, otherwise check the query.",
+            id
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("WARNING: CUSTOM_JWT_QUERY failed, `cs` claims will be empty: {}", e),
+    }
+}
+
 // Handler untuk login dan generate token
 pub async fn create_token(
     id_user: String,
@@ -627,34 +692,11 @@ pub async fn create_token(
         .expect("valid timestamp")
         .timestamp() as usize;
 
-    // Prefer the correctly-spelled env var, fall back to the legacy typo for
-    // backward compatibility with existing deployments.
-    let query = env::var("CUSTOM_JWT_QUERY").or_else(|_| env::var("CUSTOME_JWT_QUERY"));
     let mut addjwt = String::new();
-    if let Ok(mut sql_query) = query {
-        // Keep the query as written: lowercasing broke case-sensitive identifiers
-        // (MySQL table names on Linux) and string literals.
-        sql_query = sql_query.trim().to_string();
-
-        if !sql_query.is_empty() {
-            // Replace the placeholder with `?` so query_with_params can bind it safely.
-            // This prevents SQL injection: the value is passed as a bound parameter,
-            // never interpolated into the query string.
-            sql_query = sql_query.replace("{:?}", "?");
-
-            // Optimize: Add timeout to prevent hanging on slow queries
-            let query_future = state.db.query_with_params(&sql_query, vec![DbParam::Str(id_user.clone())]);
-            addjwt = match tokio::time::timeout(std::time::Duration::from_millis(500), query_future).await {
-                Ok(Ok(results)) => results.first().map(custom_claim_value).unwrap_or_default(),
-                Ok(Err(e)) => {
-                    eprintln!("Error executing custom JWT query: {}", e);
-                    String::new()
-                }
-                Err(_) => {
-                    eprintln!("Custom JWT query timeout after 500ms");
-                    String::new()
-                }
-            };
+    if let Some(sql) = custom_jwt_query() {
+        match run_custom_jwt_query(&state, &sql, &id_user).await {
+            Ok(cs) => addjwt = cs,
+            Err(e) => eprintln!("Error executing custom JWT query: {}", e),
         }
     }
 

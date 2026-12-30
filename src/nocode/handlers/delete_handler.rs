@@ -23,8 +23,17 @@ pub async fn delete(
              HttpResponse::Ok().json(res)
         },
         Err(err) => {
-            let mut status = crate::error::ApiError::from_message(&err);
-            if err.contains("not found") {
+            let bad_request = err.strip_prefix(crate::nocode::repositories::data_update_repo::BAD_REQUEST_PREFIX);
+            let mut status = match bad_request {
+                // Guard rejections: fixed status, whatever words the config values contain.
+                Some(msg) => crate::error::ApiError {
+                    status: actix_web::http::StatusCode::BAD_REQUEST,
+                    message: msg.to_string(),
+                    detail: None,
+                },
+                None => crate::error::ApiError::from_message(&err),
+            };
+            if bad_request.is_none() && err.contains("not found") {
                 // Historical contract for DELETE on a missing row.
                 status.status = actix_web::http::StatusCode::FAILED_DEPENDENCY;
             }

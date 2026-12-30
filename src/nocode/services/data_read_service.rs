@@ -46,11 +46,18 @@ fn apply_page_headers(resp: &mut actix_web::HttpResponseBuilder, req: &HttpReque
     }
 }
 
+fn not_found(route: &str, id: &str) -> HttpResponse {
+    HttpResponse::NotFound().json(super::web_err(format!("Record '{}' not found in '{}'", id, route)))
+}
+
+/// `GET /<route>` (`id` = `None`) and `GET /<route>/{id}`: same access rules,
+/// projection, detail embedding and caching; a missing id answers 404.
 pub async fn process_get_request(
     state: &web::Data<AppState>,
     parameters: &web::Query<Value>,
     route: &str,
     table_schema: &Arc<TableSchema>,
+    id: Option<&str>,
     req: &HttpRequest,
 ) -> HttpResponse {
     // Role-specific projection from rules.json `allowed_fields` (None = no restriction).
@@ -129,13 +136,40 @@ pub async fn process_get_request(
     let mut table_schema_get_params = table_schema.get.parameters.clone();
 
     // Required Param Validation
-    let missing_required =
+    let mut missing_required =
         super::collect_missing_required_params(&mut table_schema_get_params, &params_map);
+    if id.is_some() {
+        // The path already supplies the primary key.
+        missing_required.retain(|name| {
+            let col = name.strip_suffix(".eq").unwrap_or(name);
+            let col = col.strip_prefix(&format!("{}.", table_schema.table)).unwrap_or(col);
+            !table_schema.primary_key.columns.iter().any(|pk| pk == col)
+        });
+    }
     if !missing_required.is_empty() {
         return HttpResponse::BadRequest().json(super::web_err(format!(
             "Required parameters missing: {}",
             missing_required.join(", ")
         )));
+    }
+
+    let mut pk_filter = None;
+    if let Some(id) = id {
+        match data_read_repo::pk_read_filter(table_schema, id) {
+            Ok(Some(f)) => pk_filter = Some(f),
+            Ok(None) => return not_found(route, id),
+            Err(e) => return HttpResponse::BadRequest().json(super::web_err(e)),
+        }
+        // Paging has no meaning for a single record (`?page=2` would hide it).
+        for p in ["page", "limit", "after", "count", "with_count"] {
+            params_map.remove(p);
+        }
+    }
+
+    // A filter that is not applied would return rows the client meant to exclude.
+    let ignored = data_read_repo::undeclared_filter_keys(table_schema, &params_map);
+    if let Some(message) = super::refuse_ignored_filters(table_schema, route, &ignored) {
+        return HttpResponse::BadRequest().json(super::web_err(message));
     }
 
     // `?redis=` is a control parameter: honoured, then removed before planning.
@@ -155,7 +189,11 @@ pub async fn process_get_request(
 
     if use_cache {
         let version = route_version(route, state.is_cachedb).await;
-        let key = build_cache_key(route, version, &params_map);
+        // A route never contains '/', so by-id keys cannot collide with list keys.
+        let key = match id {
+            Some(id) => build_cache_key(&format!("{}/{}", route, Value::from(id)), version, &params_map),
+            None => build_cache_key(route, version, &params_map),
+        };
         let if_none_match = req
             .headers()
             .get(header::IF_NONE_MATCH)
@@ -190,7 +228,7 @@ pub async fn process_get_request(
                 METRICS.record_cache_miss();
 
                 let (rows, total, next_cursor) =
-                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm).await?;
+                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter).await?;
                 let result = WebResponse {
                     success: true,
                     message: "Data found".to_string(),
@@ -216,6 +254,9 @@ pub async fn process_get_request(
 
         return match loaded {
             Ok(page) => {
+                if let Some(id) = id && page.total_data == 0 {
+                    return not_found(route, id);
+                }
                 if if_none_match.as_deref() == Some(page.etag.as_str()) {
                     let mut resp = HttpResponse::NotModified();
                     apply_page_headers(&mut resp, req, table_schema, &page.etag, page.next_cursor.as_deref());
@@ -237,8 +278,11 @@ pub async fn process_get_request(
     }
 
     // Uncached path (role-specific projection, or caching disabled for the entity).
-    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map).await {
+    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter).await {
         Ok((rows, total, next_cursor)) => {
+            if let Some(id) = id && rows.is_empty() {
+                return not_found(route, id);
+            }
             let mut data = Value::Array(rows);
             if let Some(allowed) = field_filter.as_deref() {
                 crate::auth::retain_fields_on(allowed, &mut data);

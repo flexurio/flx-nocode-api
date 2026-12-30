@@ -416,6 +416,32 @@ pub struct StateTransition {
     /// `message` to the HTTP 400 response.
     #[serde(default, alias = "guards", skip_serializing_if = "Vec::is_empty")]
     pub guard: Vec<TransitionGuard>,
+    /// Columns that must be non-empty after the request body is applied to the
+    /// current row. Rejected with HTTP 400 otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_columns: Vec<String>,
+    /// Demands a change reason for this transition only (HTTP 400 otherwise).
+    /// Accepts an object or `true` (header only, no column).
+    #[serde(default, deserialize_with = "de_require_reason", skip_serializing_if = "Option::is_none")]
+    pub require_reason: Option<RequireReason>,
+}
+
+/// `state_machine.transitions[].require_reason`.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RequireReason {
+    /// Column that may carry the reason in the body instead of the
+    /// `X-Change-Reason` header, and in which the reason is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+}
+
+fn de_require_reason<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<RequireReason>, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => Ok(None),
+        serde_json::Value::Bool(true) => Ok(Some(RequireReason::default())),
+        other => serde_json::from_value(other).map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 /// One SQL condition of `state_machine.transitions[].guard`.
@@ -430,6 +456,8 @@ pub struct TransitionGuard {
     pub message: String,
 }
 
+/// One immutability rule of `locked_when`. The record is locked by the rule
+/// when any of its conditions matches.
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct LockedWhen {
     #[serde(default)]
@@ -476,6 +504,45 @@ impl LockedWhen {
     pub fn get_except_columns(&self) -> &[String] {
         &self.except_columns
     }
+
+    /// First condition matched by `record`, as `(column, current value)`.
+    pub fn matched_condition<'a>(
+        &'a self,
+        record: &'a serde_json::Map<String, serde_json::Value>,
+    ) -> Option<(&'a str, &'a serde_json::Value)> {
+        self.conditions.iter().find_map(|(field, expected)| {
+            let actual = record.get(field)?;
+            condition_matches(expected, Some(actual)).then_some((field.as_str(), actual))
+        })
+    }
+}
+
+/// `expected` is one value or a list of accepted values.
+pub fn condition_matches(expected: &serde_json::Value, actual: Option<&serde_json::Value>) -> bool {
+    use crate::nocode::trigger_engine::value_matches;
+    match expected {
+        serde_json::Value::Array(any_of) => any_of.iter().any(|v| value_matches(v, actual)),
+        single => value_matches(single, actual),
+    }
+}
+
+/// `locked_when` is one rule object or an ordered array of rules.
+fn de_locked_when<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<LockedWhen>, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => Ok(Vec::new()),
+        rules @ serde_json::Value::Array(_) => serde_json::from_value(rules),
+        rule => serde_json::from_value(rule).map(|r| vec![r]),
+    }
+    .map_err(serde::de::Error::custom)
+}
+
+/// Keeps the object form for a single rule, as written in existing configs.
+fn ser_locked_when<S: serde::Serializer>(rules: &[LockedWhen], s: S) -> Result<S::Ok, S::Error> {
+    match rules {
+        [] => s.serialize_none(),
+        [rule] => rule.serialize(s),
+        many => many.serialize(s),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -508,8 +575,9 @@ pub struct TableSchema {
     pub patch: Patch,
     #[serde(default)]
     pub trace: Trace,
-    #[serde(default)]
-    pub locked_when: Option<LockedWhen>,
+    /// Immutability rules, first match wins.
+    #[serde(default, deserialize_with = "de_locked_when", serialize_with = "ser_locked_when")]
+    pub locked_when: Vec<LockedWhen>,
     #[serde(default)]
     pub state_machine: Option<StateMachine>,
     /// Structured CPOB/GxP column-level audit trail into `flx_audit_trail`.
@@ -539,6 +607,11 @@ pub struct TableSchema {
     /// which the server answers with a cheap `304`.
     #[serde(default)]
     pub http_cache_secs: u64,
+    /// Reject GET/export requests carrying a filter key that `get.parameters`
+    /// does not declare (400). `false` ignores the key and logs a warning, so
+    /// the response then holds rows the client asked to filter out.
+    #[serde(default = "default_true")]
+    pub strict_filters: bool,
     /// Allow-list of filterable column identities (`table.col`, `table.col->path`,
     /// `table.col->*`) derived from `get.parameters`. Computed once per schema on
     /// first use instead of on every GET request.
@@ -591,6 +664,7 @@ impl Default for TableSchema {
                 columns: vec![],
                 type_delete: "soft".to_string(),
                 post_process: "".to_string(),
+                allowed_when: Default::default(),
             },
             patch: Patch {
                 enable_method: false,
@@ -608,7 +682,7 @@ impl Default for TableSchema {
                 column_groups: vec![],
                 column_conflicts: vec![],
             },
-            locked_when: None,
+            locked_when: vec![],
             state_machine: None,
             audit_trail: None,
             auto_generate: false,
@@ -618,6 +692,7 @@ impl Default for TableSchema {
             webhooks: vec![],
             schedules: vec![],
             http_cache_secs: 0,
+            strict_filters: true,
             declared_cols: std::sync::OnceLock::new(),
         }
     }
@@ -818,6 +893,10 @@ pub struct OperationDelete {
     pub type_delete: String,
     #[serde(default)]
     pub post_process: String,
+    /// Column → accepted value(s). When set, DELETE is rejected with HTTP 400
+    /// unless the current row matches every listed column.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub allowed_when: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -1144,7 +1223,7 @@ mod tests {
         let schema: TableSchema = serde_json::from_str(json).unwrap();
         assert_eq!(schema.table, "transaction_sales_order");
 
-        let lock_cfg = schema.locked_when.unwrap();
+        let lock_cfg = &schema.locked_when[0];
         let conds = lock_cfg.get_conditions();
         assert!(conds.contains_key("status"));
 
@@ -1156,6 +1235,36 @@ mod tests {
         assert_eq!(sm.transitions[0].actor_column, None);
         assert_eq!(sm.transitions[0].actor_claim, None);
         assert!(sm.transitions[0].not_same_as.is_empty());
+    }
+
+    #[test]
+    fn locked_when_accepts_object_or_array_and_round_trips() {
+        let object = serde_json::json!({ "status": ["CLOSED"], "except_columns": ["notes"] });
+        let array = serde_json::json!([object.clone(), { "status": "VOID", "except_columns": [] }]);
+        for (cfg, len) in [(object, 1), (array, 2)] {
+            let s: TableSchema = serde_json::from_value(serde_json::json!({ "locked_when": cfg.clone() })).unwrap();
+            assert_eq!(s.locked_when.len(), len);
+            assert_eq!(serde_json::to_value(&s).unwrap()["locked_when"], cfg);
+        }
+        for cfg in [serde_json::json!({}), serde_json::json!({ "locked_when": null })] {
+            let s: TableSchema = serde_json::from_value(cfg).unwrap();
+            assert!(s.locked_when.is_empty());
+            let back: TableSchema = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+            assert!(back.locked_when.is_empty());
+        }
+        assert!(serde_json::from_value::<TableSchema>(serde_json::json!({ "locked_when": ["CLOSED"] })).is_err());
+    }
+
+    #[test]
+    fn require_reason_serde_forms() {
+        let parse = |v: serde_json::Value| {
+            serde_json::from_value::<StateTransition>(serde_json::json!({ "from": "A", "to": "B", "require_reason": v }))
+                .map(|t| t.require_reason)
+        };
+        assert_eq!(parse(serde_json::json!(true)).unwrap(), Some(RequireReason { column: None }));
+        assert_eq!(parse(serde_json::json!(false)).unwrap(), None);
+        assert_eq!(parse(serde_json::json!({ "column": "r" })).unwrap(), Some(RequireReason { column: Some("r".into()) }));
+        assert!(parse(serde_json::json!({ "colum": "r" })).is_err(), "typo must not be ignored");
     }
 
     #[test]

@@ -618,3 +618,65 @@ async fn write_read_cache_etag_metrics() {
 
     let _ = std::io::stderr().flush();
 }
+
+/// FR-09: a declaration accepted by `/validate` filters at runtime, and a filter
+/// key that is not declared is refused instead of returning every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_filters_validate_and_undeclared_are_refused() {
+    let srv = start_server().await;
+    let c = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+    let url = |p: &str| format!("{}{}", srv.base, p);
+    let get = async |p: &str| {
+        let r = c.get(url(p)).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let rows = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["data"].as_array().unwrap().len();
+    let write_entity = |name: &str, param: &str, strict: bool| {
+        let json = ENTITY
+            .replace("master_department", name)
+            .replace("idx_department_code", &format!("idx_{name}_code"))
+            .replace(r#"["code.eq"]"#, &format!(r#"["search","page","sort","ascending","limit","{param}"]"#))
+            .replace(r#""http_cache_secs": 120"#, &format!(r#""strict_filters": {strict}"#));
+        std::fs::write(srv.config_dir.join("entity").join(format!("{name}.json")), json).unwrap();
+    };
+    write_entity("plant_sites", "code.eq", true);
+    write_entity("plant_required", "*code.eq", true);
+    write_entity("plant_lenient", "code.eq", false);
+    std::fs::write(
+        srv.config_dir.join("routes.json"),
+        r#"{"routes":["master_department","plant_sites","plant_required","plant_lenient"],"route_publics":[]}"#,
+    )
+    .unwrap();
+    let r = c.post(url("/admin/reload")).send().await.unwrap();
+    assert_eq!(r.status(), 200, "reload: {}", r.text().await.unwrap_or_default());
+    for route in ["plant_sites", "plant_required", "plant_lenient"] {
+        for code in ["TL", "TX"] {
+            let r = c.post(url(&format!("/{route}")))
+                .json(&serde_json::json!({ "code": code, "name": code }))
+                .send().await.unwrap();
+            assert_eq!(r.status(), 200, "POST: {}", r.text().await.unwrap_or_default());
+        }
+        let (status, body) = get(&format!("/validate/{route}")).await;
+        assert_eq!(status, 200, "{}", body);
+        let (status, body) = get(&format!("/{route}?code.eq=TL")).await;
+        assert_eq!((status, rows(&body)), (200, 1), "{}", body);
+        let (status, body) = get(&format!("/export/{route}?type=csv&code.eq=TL")).await;
+        assert_eq!(status, 200, "{}", body);
+        assert!(body.contains("TL") && !body.contains("TX"), "{}", body);
+    }
+
+    for q in ["name.eq=x", "plant_sites.code.eq=TL", "name=x"] {
+        for prefix in ["", "/export"] {
+            let (status, body) = get(&format!("{prefix}/plant_sites?{q}")).await;
+            assert_eq!(status, 400, "{prefix} {q}: {body}");
+            assert!(body.contains(q.split('=').next().unwrap()), "{}", body);
+        }
+    }
+    let (status, body) = get("/export/plant_sites?filter=%7B%22code.eq%22%3A%22TL%22%7D").await;
+    assert_eq!(status, 400, "{}", body);
+    // Not a filter: cache buster and control parameters.
+    let (status, body) = get("/plant_sites?_=123&count=true&fields=code").await;
+    assert_eq!((status, rows(&body)), (200, 2), "{}", body);
+    let (status, body) = get("/plant_lenient?name.eq=x").await;
+    assert_eq!((status, rows(&body)), (200, 2), "{}", body);
+}

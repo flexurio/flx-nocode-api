@@ -740,6 +740,7 @@ pub async fn process_update_request(
         },
         cs: actor_custom,
         signature: sig_header,
+        reason: change_reason.as_deref(),
     };
 
     // Call Repository

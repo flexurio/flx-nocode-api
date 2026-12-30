@@ -11,6 +11,7 @@ pub async fn select(
     parameters: web::Query<Value>,
     route: String,
     table_schema: Arc<TableSchema>,
+    id: Option<String>,
     req: HttpRequest,
 ) -> impl Responder {
     data_read_service::process_get_request(
@@ -18,6 +19,7 @@ pub async fn select(
         &parameters,
         &route,
         &table_schema,
+        id.as_deref(),
         &req
     )
     .await

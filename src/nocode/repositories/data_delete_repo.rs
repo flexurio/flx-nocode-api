@@ -4,9 +4,49 @@ use crate::model::{TableSchema, ReferenceForeignKey};
 use crate::storage::sql_store::{SqlStore, InsertValue};
 use crate::log::log_output;
 use crate::nocode::foreign_key::process_foreign_keys_delete_update_txstore;
+use crate::nocode::repositories::data_update_repo::{BAD_REQUEST_PREFIX, NOT_FOUND_PREFIX};
 use crate::nocode::pk_utils::{build_pk_filter, dbparam_from_str_and_type, json_value_from_str_and_type};
 use chrono::Local;
 use serde_json::Value;
+
+/// Reject the delete of a record locked by any `locked_when` rule, or outside
+/// the values listed in `del.allowed_when`.
+fn check_delete_allowed(
+    table_schema: &TableSchema,
+    record: &serde_json::Map<String, Value>,
+    id_raw: &str,
+) -> Result<(), String> {
+    if let Some((field, actual)) = table_schema.locked_when.iter().find_map(|r| r.matched_condition(record)) {
+        return Err(format!(
+            "{}Cannot delete locked record: field '{}' is currently '{}'",
+            BAD_REQUEST_PREFIX,
+            field,
+            actual.as_str().unwrap_or("locked")
+        ));
+    }
+    let allowed = &table_schema.del.allowed_when;
+    if !allowed.is_empty() && record.is_empty() {
+        return Err(format!("{}{} not found", NOT_FOUND_PREFIX, id_raw));
+    }
+    for (field, expected) in allowed {
+        let actual = record.get(field);
+        if !crate::model::condition_matches(expected, actual) {
+            let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            let expected_text = match expected {
+                Value::Array(any_of) => any_of.iter().map(text).collect::<Vec<_>>().join(", "),
+                single => text(single),
+            };
+            return Err(format!(
+                "{}Cannot delete record: field '{}' is currently '{}', delete is only allowed for: {}",
+                BAD_REQUEST_PREFIX,
+                field,
+                actual.map(text).unwrap_or_default(),
+                expected_text
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn perform_delete_sql(
@@ -92,46 +132,38 @@ pub async fn perform_delete_sql(
     // Transaction
     let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
 
-    // Fetch pre-delete record state for locked_when check and on_delete triggers
+    // Fetch pre-delete record state for the delete guards and on_delete triggers.
+    // Guarded entities lock the row, so a concurrent status change cannot slip in
+    // between the check and the delete.
+    let guarded = !table_schema.locked_when.is_empty() || !table_schema.del.allowed_when.is_empty();
     let mut old_record: serde_json::Map<String, Value> = serde_json::Map::new();
-    let pk_cols = &table_schema.primary_key.columns;
-    let pk_col_first = pk_cols.first().cloned().unwrap_or_else(|| "id".to_string());
-    let pk_meta = table_schema.columns.iter().find(|c| c.name == pk_col_first);
-    let pk_param = if let Some(m) = pk_meta {
-        crate::nocode::pk_utils::dbparam_from_str_and_type(id_raw, &m.type_data)
+    let (pk_where, pk_params) = crate::nocode::pk_utils::pk_where_clause(table_schema, id_raw);
+    let built_select_current = if guarded {
+        crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str())
     } else {
-        crate::database::state::DbParam::Str(id_raw.to_string())
+        crate::database::state::rehydrate_placeholders(
+            &format!("SELECT * FROM {} WHERE {}", table_schema.table, pk_where),
+            state.db_type.as_str(),
+        )
     };
-
-    let select_current_sql = format!("SELECT * FROM {} WHERE {} = ?", table_schema.table, pk_col_first);
-    let built_select_current = crate::database::state::rehydrate_placeholders(&select_current_sql, state.db_type.as_str());
-    if let Ok(rows) = tx.raw_sql(&built_select_current, vec![pk_param]).await
-        && let Some(Value::Object(map)) = rows.into_iter().next() {
-        old_record = map;
-    }
-
-    // 1. Check document immutability lock (locked_when)
-    if let Some(locked_cfg) = &table_schema.locked_when {
-        let conditions = locked_cfg.get_conditions();
-        for (field, expected_val) in conditions {
-            if let Some(actual_val) = old_record.get(field) {
-                let is_match = match expected_val {
-                    Value::Array(arr) => arr.iter().any(|v| crate::nocode::trigger_engine::value_matches(v, Some(actual_val))),
-                    single => crate::nocode::trigger_engine::value_matches(single, Some(actual_val)),
-                };
-                if is_match {
-                    let _ = tx.rollback().await;
-                    return Err(format!(
-                        "Cannot delete locked record: field '{}' is currently '{}'",
-                        field,
-                        match actual_val {
-                            Value::String(s) => s.as_str(),
-                            _ => "locked",
-                        }
-                    ));
-                }
+    match tx.raw_sql(&built_select_current, pk_params).await {
+        Ok(rows) => {
+            if let Some(Value::Object(map)) = rows.into_iter().next() {
+                old_record = map;
             }
         }
+        // Without the row the guards below would pass vacuously.
+        Err(e) if guarded => {
+            let _ = tx.rollback().await;
+            return Err(format!("Error reading current record: {}", e));
+        }
+        Err(_) => {}
+    }
+
+    // 1. Document immutability (`locked_when`) and `del.allowed_when`
+    if let Err(e) = check_delete_allowed(table_schema, &old_record, id_raw) {
+        let _ = tx.rollback().await;
+        return Err(e);
     }
 
     // PRE-PROCESS

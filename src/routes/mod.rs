@@ -201,7 +201,21 @@ async fn entity_get(
     if !schema.get.enable_method {
         return method_disabled(&route, req.method());
     }
-    boxed(crate::nocode::handlers::get_handler::select(state, parameters, route, schema, req.clone()).await, &req)
+    boxed(crate::nocode::handlers::get_handler::select(state, parameters, route, schema, None, req.clone()).await, &req)
+}
+
+async fn entity_get_one(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    parameters: web::Query<Value>,
+    path: Path<(String, String)>,
+) -> HttpResponse {
+    let (route, id) = path.into_inner();
+    let schema = match resolve(&state, &route) { Ok(s) => s, Err(r) => return *r };
+    if !schema.get.enable_method {
+        return method_disabled(&route, req.method());
+    }
+    boxed(crate::nocode::handlers::get_handler::select(state, parameters, route, schema, Some(id), req.clone()).await, &req)
 }
 
 async fn entity_post(
@@ -697,6 +711,7 @@ pub fn configure_routes(
     );
     cfg.service(
         web::resource("/{route}/{id}")
+            .route(web::get().to(entity_get_one))
             .route(web::delete().to(entity_delete))
             .route(web::put().to(entity_put))
             .route(web::patch().to(entity_put)),
@@ -710,7 +725,7 @@ pub fn configure_routes(
             }
             let Some(schema) = reg.schemas.get(route) else { continue };
             let mut methods: Vec<&str> = Vec::new();
-            if schema.get.enable_method { methods.push("GET"); methods.push("GET /export"); }
+            if schema.get.enable_method { methods.push("GET"); methods.push("GET /{id}"); methods.push("GET /export"); }
             if schema.post.enable_method { methods.push("POST"); methods.push("POST /import"); }
             if schema.put.enable_method { methods.push("PUT /{id}"); methods.push("PATCH /{id}"); }
             if schema.patch.enable_method { methods.push("PATCH"); }
