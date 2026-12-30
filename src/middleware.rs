@@ -59,6 +59,21 @@ where
 
 pub struct GlobalRateLimitMiddleware<S> { service: Rc<S> }
 
+fn too_many(req: ServiceRequest, is_mcp: bool) -> ServiceResponse<BoxBody> {
+    METRICS.record_rate_limit_hit();
+    let resp = if is_mcp {
+        // JSON-RPC shaped so MCP clients can surface the error.
+        HttpResponse::TooManyRequests().insert_header(("retry-after", "1")).json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32000, "message": "Too many requests; retry after 1 second" }
+        }))
+    } else {
+        HttpResponse::TooManyRequests().json(WebResponse { success: false, message: "Too many requests".into(), total_data: 0, data: Value::default() })
+    };
+    req.into_response(resp.map_into_boxed_body())
+}
+
 impl<S> Service<ServiceRequest> for GlobalRateLimitMiddleware<S>
 where
     S: Service<ServiceRequest, Response = ServiceResponse<BoxBody>, Error = Error> + 'static,
@@ -100,23 +115,20 @@ where
             };
             let key = build_key(op, path_seg, &ip);
             let limiter = if method == "GET" { &*RL_WINDOW_GET } else { &*RL_WINDOW_MUTATE };
-            if !limiter.check_and_increment(&key, limit_val as u32) {
-                METRICS.record_rate_limit_hit();  // Record rate limit metric
-                let resp = if is_mcp {
-                    // JSON-RPC shaped so MCP clients can surface the error.
-                    actix_web::HttpResponse::TooManyRequests()
-                        .insert_header(("retry-after", "1"))
-                        .json(serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": null,
-                            "error": { "code": -32000, "message": "Too many requests; retry after 1 second" }
-                        }))
-                        .map_into_boxed_body()
-                } else {
-                    actix_web::HttpResponse::TooManyRequests().json(WebResponse { success: false, message: "Too many requests".into(), total_data: 0, data: Value::default() }).map_into_boxed_body()
-                };
-                let (req_head, _pl) = req.into_parts();
-                return Box::pin(async move { Ok(ServiceResponse::new(req_head, resp)) });
+            let limit = limit_val as u32;
+            if *crate::rate_limit::SHARED {
+                let service = self.service.clone();
+                return Box::pin(async move {
+                    if !limiter.allow(&key, limit).await {
+                        return Ok(too_many(req, is_mcp));
+                    }
+                    METRICS.record_request();
+                    service.call(req).await
+                });
+            }
+            if !limiter.check_and_increment(&key, limit) {
+                let refused = too_many(req, is_mcp);
+                return Box::pin(async move { Ok(refused) });
             }
         }
         METRICS.record_request();  // Record all requests

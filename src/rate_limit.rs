@@ -86,6 +86,61 @@ impl RateLimiter {
     }
 }
 
+/// `RATE_LIMIT_REDIS=true`: all replicas count together, in Redis.
+pub static SHARED: Lazy<bool> = Lazy::new(|| {
+    let on = |name: &str| std::env::var(name).unwrap_or_default().trim().to_string();
+    matches!(on("RATE_LIMIT_REDIS").to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") && !on("REDIS_HOST").is_empty()
+});
+/// Until when (unix ms) Redis is left alone after it did not answer.
+static AWAY_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+impl RateLimiter {
+    /// [`Self::check_and_increment`], counted across replicas with `RATE_LIMIT_REDIS`.
+    pub async fn allow(&self, key: &str, limit: u32) -> bool {
+        match self.shared_count(key, true).await {
+            Some(count) => count <= u64::from(limit),
+            None => self.check_and_increment(key, limit),
+        }
+    }
+
+    /// [`Self::is_exhausted`], counted across replicas with `RATE_LIMIT_REDIS`.
+    pub async fn exhausted(&self, key: &str, limit: u32) -> bool {
+        match self.shared_count(key, false).await {
+            Some(count) => count >= u64::from(limit),
+            None => self.is_exhausted(key, limit),
+        }
+    }
+
+    /// Uses of `key` in this window. `None`: count here, because Redis is not used or not answering.
+    async fn shared_count(&self, key: &str, add: bool) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let now = chrono::Utc::now().timestamp_millis();
+        if !*SHARED || AWAY_UNTIL.load(Ordering::Relaxed) > now {
+            return None;
+        }
+        let window = self.window.as_secs().max(1);
+        let name = format!("flx:rl:{}:{}:{}", window, key, now as u64 / 1000 / window);
+        let ask = async {
+            let mut conn = crate::database::redis::get_connection().await?;
+            let count: u64 = if add {
+                let (count,): (u64,) = redis::pipe().atomic().incr(&name, 1).expire(&name, window as i64 + 5).ignore().query_async(&mut conn).await?;
+                count
+            } else {
+                redis::cmd("GET").arg(&name).query_async::<Option<u64>>(&mut conn).await?.unwrap_or(0)
+            };
+            Ok::<u64, anyhow::Error>(count)
+        };
+        let error = match tokio::time::timeout(Duration::from_millis(250), ask).await {
+            Ok(Ok(count)) => return Some(count),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "no answer".to_string(),
+        };
+        AWAY_UNTIL.store(now + 2000, Ordering::Relaxed);
+        crate::log::log_output("WARN", "RATE-LIMIT", "redis", format!("{}; this process counts on its own", error), true);
+        None
+    }
+}
+
 pub static RL_WINDOW_LOGIN: Lazy<RateLimiter> = Lazy::new(|| RateLimiter::new(60));
 pub static RL_WINDOW_MUTATE: Lazy<RateLimiter> = Lazy::new(|| RateLimiter::new(1));
 pub static RL_WINDOW_GET: Lazy<RateLimiter> = Lazy::new(|| RateLimiter::new(1));

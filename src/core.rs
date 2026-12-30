@@ -62,7 +62,7 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
     let limit_i64: i64 = *RATE_LIMIT_LOGIN_PER_MIN;
     if limit_i64 > 0 {
         let limit = (limit_i64.min(u32::MAX as i64)) as u32;
-        if !RL_WINDOW_LOGIN.check_and_increment(&format!("login:{}", ip_key), limit) {
+        if !RL_WINDOW_LOGIN.allow(&format!("login:{}", ip_key), limit).await {
             return HttpResponse::TooManyRequests().json(WebResponse {
                 success: false,
                 message: "Too many login attempts".into(),
@@ -207,7 +207,11 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
     .into_iter()
     .flatten()
     .collect();
-    if fail_limits.iter().any(|(key, limit)| RL_WINDOW_LOGIN_FAIL.is_exhausted(key, *limit)) {
+    let mut exhausted = false;
+    for (key, limit) in &fail_limits {
+        exhausted = exhausted || RL_WINDOW_LOGIN_FAIL.exhausted(key, *limit).await;
+    }
+    if exhausted {
         return HttpResponse::TooManyRequests().json(WebResponse {
             success: false,
             message: "Too many login attempts".into(),
@@ -235,7 +239,7 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
 
     if !password_ok {
         for (key, limit) in &fail_limits {
-            RL_WINDOW_LOGIN_FAIL.check_and_increment(key, *limit);
+            RL_WINDOW_LOGIN_FAIL.allow(key, *limit).await;
         }
 
         return HttpResponse::Unauthorized().json(WebResponse {
@@ -535,7 +539,7 @@ pub async fn verify_password(
     let limit_i64: i64 = *RATE_LIMIT_VERIFY_PASSWORD_PER_MIN;
     if limit_i64 > 0 {
         let limit = (limit_i64.min(u32::MAX as i64)) as u32;
-        if !RL_WINDOW_VERIFY_PASSWORD.check_and_increment(&format!("verify_pw:{}", claims.id), limit) {
+        if !RL_WINDOW_VERIFY_PASSWORD.allow(&format!("verify_pw:{}", claims.id), limit).await {
             return HttpResponse::TooManyRequests().json(WebResponse {
                 success: false,
                 message: "Too many password verification attempts".into(),

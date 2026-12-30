@@ -272,6 +272,7 @@ cp .env.example .env
 | `RATE_LIMIT_MUTATE_PER_SEC` | `10` | Per‑second limit for mutating methods. |
 | `RATE_LIMIT_GET_PER_SEC` | `20` | Per‑second limit for `GET`. |
 | `RATE_LIMIT_MCP_PER_SEC` | `30` | Per‑second limit for the MCP endpoint (see [§18](#18-mcp-server-model-context-protocol)). |
+| `RATE_LIMIT_REDIS` | `false` | `true` counts all these limits in Redis, so that several replicas share them. While Redis does not answer, each replica counts on its own. |
 | `RATE_LIMIT_LOGIN_FAIL_USER` / `RATE_LIMIT_LOGIN_FAIL_IP` | `5` / `20` | Failed‑login limits over a 5‑minute window. |
 
 ### Performance & server tuning
