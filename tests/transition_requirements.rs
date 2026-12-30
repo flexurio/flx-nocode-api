@@ -208,10 +208,17 @@ impl Api {
     }
 }
 
+/// One server for both parts: with `IT_DB_URL` they share a database, and two
+/// servers would create the same tables at the same time.
 #[tokio::test]
-async fn transition_requirements_tiered_locks_and_delete_guard() {
+async fn transition_requirements_end_to_end() {
     let srv = start_server().await;
     let api = Api { http: reqwest::Client::new(), base: srv.base.clone() };
+    tiered_locks_and_requirements(&api).await;
+    single_object_lock_and_composite_key(&api).await;
+}
+
+async fn tiered_locks_and_requirements(api: &Api) {
     let id = api.create("docs", json!({ "title": "Doc" })).await;
     let path = format!("/docs/{}", id);
     let submit = json!({ "status": "SUBMITTED" });
@@ -288,11 +295,7 @@ async fn transition_requirements_tiered_locks_and_delete_guard() {
     assert_eq!(status, 404, "{}", v);
 }
 
-#[tokio::test]
-async fn single_object_lock_and_composite_key() {
-    let srv = start_server().await;
-    let api = Api { http: reqwest::Client::new(), base: srv.base.clone() };
-
+async fn single_object_lock_and_composite_key(api: &Api) {
     let id = api.create("legacy", json!({ "title": "A", "status": "OPEN" })).await;
     let path = format!("/legacy/{}", id);
     api.ok(Method::PUT, &path, json!({ "title": "B", "status": "CLOSED" }), None).await;

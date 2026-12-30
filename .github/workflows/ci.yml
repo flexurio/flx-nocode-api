@@ -80,7 +80,7 @@ jobs:
         env:
           IT_DB_TYPE: ${{ matrix.db }}
           IT_DB_URL: ${{ matrix.url }}
-        run: cargo test --locked --test e2e_http --test transition_guard --test custom_jwt_claim -- --nocapture
+        run: cargo test --locked --test e2e_http --test transition_guard --test transition_requirements --test custom_jwt_claim -- --nocapture
       - name: Run MySQL strict-mode regression tests
         if: ${{ !cancelled() && matrix.db == 'mysql' }}
         env:
