@@ -6,6 +6,7 @@ pub mod postgres;
 pub mod sqlite;
 #[cfg(feature = "mssql")]
 pub mod mssql;
+pub mod numeric;
 pub mod state;
 pub mod redis;
 pub mod connection;

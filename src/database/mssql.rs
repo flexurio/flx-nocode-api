@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 use tiberius::{AuthMethod, Client, EncryptionLevel, Query, Row};
 use tokio_util::compat::TokioAsyncWriteCompatExt;
 
+use super::numeric::{decimal_to_json, f32_to_json};
 use super::state::{rehydrate_placeholders, DbParam, DbRepository, DbTransaction};
 
 #[cfg(feature = "bb8")]
@@ -142,6 +143,14 @@ pub struct MssqlRepo {
     pub client: Arc<tokio::sync::Mutex<TiberiusClient>>,
 }
 
+/// DECIMAL(p,s) up to 38 digits; beyond rust_decimal's 28 it keeps the exact string.
+fn mssql_numeric_to_json(n: tiberius::numeric::Numeric) -> Value {
+    match rust_decimal::Decimal::try_from_i128_with_scale(n.value(), u32::from(n.scale())) {
+        Ok(d) => decimal_to_json(d),
+        Err(_) => Value::String(n.to_string()),
+    }
+}
+
 pub fn mssql_rows_to_json(rows: &[Row]) -> Vec<Value> {
     if rows.is_empty() {
         return Vec::new();
@@ -165,6 +174,12 @@ pub fn mssql_rows_to_json(rows: &[Row]) -> Vec<Value> {
                 v.and_then(serde_json::Number::from_f64)
                     .map(Value::Number)
                     .unwrap_or(Value::Null)
+            } else if let Ok(v) = row.try_get::<f32, _>(idx) {
+                // REAL: not readable as f64, came back NULL.
+                v.map(f32_to_json).unwrap_or(Value::Null)
+            } else if let Ok(v) = row.try_get::<tiberius::numeric::Numeric, _>(idx) {
+                // DECIMAL/NUMERIC: not readable as f64, came back NULL.
+                v.map(mssql_numeric_to_json).unwrap_or(Value::Null)
             } else if let Ok(v) = row.try_get::<bool, _>(idx) {
                 v.map(Value::Bool).unwrap_or(Value::Null)
             } else if let Ok(v) = row.try_get::<chrono::NaiveDateTime, _>(idx) {

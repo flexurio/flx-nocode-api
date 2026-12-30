@@ -707,18 +707,53 @@ fn extract_token_claims_no_validation(token: &str, state: web::Data<AppState>) -
     let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let json: Value = serde_json::from_slice(&decoded).ok()?;
 
-    // read converter_token from state
-    let converter = &state.converter_token;
-    Some(Claims {
+    Some(claims_from_converter(&json, &state.converter_token))
+}
+
+/// Read a claim as a string. External issuers are inconsistent about types
+/// (e.g. `"user_id": 98` vs `"user_id": "98"`), so scalars are stringified
+/// instead of being dropped. Missing/null/array/object claims yield `None`.
+fn claim_as_string(json: &Value, key: &str) -> Option<String> {
+    match json.get(key)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(match n.as_f64() {
+            // 98.0 -> "98" (some encoders emit integers as floats)
+            Some(f) if !n.is_i64() && !n.is_u64() && f.fract() == 0.0 && f.abs() < 9e15 => {
+                format!("{}", f as i64)
+            }
+            _ => n.to_string(),
+        }),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Read a claim as an unsigned integer, accepting integer, float and
+/// numeric-string encodings.
+fn claim_as_usize(json: &Value, key: &str) -> Option<usize> {
+    match json.get(key)? {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .map(|v| v as usize),
+        Value::String(s) => s.trim().parse::<usize>().ok(),
+        _ => None,
+    }
+}
+
+/// Map an externally-issued JWT payload to internal `Claims` using the
+/// configured `converter_token` field names.
+fn claims_from_converter(json: &Value, converter: &ClaimsConverter) -> Claims {
+    Claims {
         jti: None,
         typ: None,
-        id: json.get(&converter.id).and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        nm: json.get(&converter.nm).and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        exp: json.get(&converter.exp).and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-        at: json.get(&converter.at).and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-        rl: json.get(&converter.rl).and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        cs: json.get(&converter.cs).and_then(|v| v.as_str()).unwrap_or("converter_token").to_string(),
-    })
+        id: claim_as_string(json, &converter.id).unwrap_or_default(),
+        nm: claim_as_string(json, &converter.nm).unwrap_or_default(),
+        exp: claim_as_usize(json, &converter.exp).unwrap_or(0),
+        at: claim_as_usize(json, &converter.at).unwrap_or(0),
+        rl: claim_as_string(json, &converter.rl).unwrap_or_default(),
+        cs: claim_as_string(json, &converter.cs).unwrap_or_else(|| "converter_token".to_string()),
+    }
 }
 
 fn is_ip_whitelisted(req: &actix_web::HttpRequest, whitelist: &[String]) -> bool {
@@ -1332,6 +1367,57 @@ mod tests {
             retain_fields_on(&allowed, &mut data);
         }
         assert_eq!(data, serde_json::json!([{ "id": 1, "secret": 1 }]));
+    }
+
+    fn voltune_converter() -> ClaimsConverter {
+        ClaimsConverter {
+            id: "user_id".to_string(),
+            nm: "name".to_string(),
+            exp: "exp".to_string(),
+            at: "".to_string(),
+            rl: "role".to_string(),
+            cs: "".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_converter_token_numeric_id_becomes_string() {
+        let payload = serde_json::json!({
+            "company_id": 1,
+            "exp": 1800971007u64,
+            "id": "VLTN-621",
+            "name": "Yohanes Wijaya",
+            "role": "customer-service",
+            "user_id": 98
+        });
+        let claims = claims_from_converter(&payload, &voltune_converter());
+        assert_eq!(claims.id, "98");
+        assert_eq!(claims.nm, "Yohanes Wijaya");
+        assert_eq!(claims.rl, "customer-service");
+        assert_eq!(claims.exp, 1800971007);
+        assert_eq!(claims.at, 0);
+        assert_eq!(claims.cs, "converter_token");
+    }
+
+    #[test]
+    fn test_converter_token_string_id_unchanged() {
+        let payload = serde_json::json!({ "user_id": "98", "name": "A", "role": "r", "exp": "1800971007" });
+        let claims = claims_from_converter(&payload, &voltune_converter());
+        assert_eq!(claims.id, "98");
+        assert_eq!(claims.exp, 1800971007);
+    }
+
+    #[test]
+    fn test_converter_token_other_scalar_encodings() {
+        let c = voltune_converter();
+        let float_id = claims_from_converter(&serde_json::json!({ "user_id": 98.0, "exp": 1800971007.0 }), &c);
+        assert_eq!(float_id.id, "98");
+        assert_eq!(float_id.exp, 1800971007);
+        let negative = claims_from_converter(&serde_json::json!({ "user_id": -5 }), &c);
+        assert_eq!(negative.id, "-5");
+        let missing = claims_from_converter(&serde_json::json!({ "user_id": null, "role": ["a"] }), &c);
+        assert_eq!(missing.id, "");
+        assert_eq!(missing.rl, "");
     }
 
     // --- Claims ---

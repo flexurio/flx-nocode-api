@@ -141,7 +141,7 @@ libc = { version = "0.2", optional = true }
 default = ["mysql", "postgres", "sqlite", "mssql", "mongodb", "mcp"]
 # default = ["mysql"]
 mysql = ["sqlx/mysql", "sqlx/chrono", "sqlx/rust_decimal"]
-postgres = ["sqlx/postgres", "sqlx/chrono"]
+postgres = ["sqlx/postgres", "sqlx/chrono", "sqlx/rust_decimal"]
 sqlite = ["sqlx/sqlite", "sqlx/chrono"]
 mssql = ["tiberius/chrono", "bb8"]
 mongodb = ["dep:mongodb"]

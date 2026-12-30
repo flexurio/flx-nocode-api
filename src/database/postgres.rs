@@ -5,6 +5,7 @@ use sqlx::{
     Column, Pool, Row, Transaction,
 };
 
+use super::numeric::{decimal_to_json, f32_to_json};
 use super::state::{rehydrate_placeholders, DbParam, DbRepository, DbTransaction};
 
 pub struct PostgresRepo {
@@ -15,7 +16,10 @@ pub struct PostgresRepo {
 enum PgColType {
     Int8,
     Int4Or2,
-    FloatNumeric,
+    Float4,
+    Float8,
+    Numeric,
+    Money,
     TextLike,
     Bytea,
     Bool,
@@ -38,8 +42,17 @@ fn determine_pg_col_type(column: &sqlx::postgres::PgColumn) -> PgColType {
         PgColType::Int8
     } else if type_info_debug.contains("INT4") || type_info_debug.contains("INT2") {
         PgColType::Int4Or2
-    } else if type_info_debug.contains("FLOAT") || type_info_debug.contains("NUMERIC") {
-        PgColType::FloatNumeric
+    } else if type_info_debug.contains("NUMERIC") {
+        // sqlx decodes NUMERIC/DECIMAL only as rust_decimal; reading it as f64 failed
+        // the type check and returned NULL for every DECIMAL column and SUM()/AVG().
+        PgColType::Numeric
+    } else if type_info_debug.contains("MONEY") {
+        PgColType::Money
+    } else if type_info_debug.contains("FLOAT4") {
+        // REAL is not f64-compatible in sqlx either.
+        PgColType::Float4
+    } else if type_info_debug.contains("FLOAT") {
+        PgColType::Float8
     } else if type_info_debug.contains("CHAR")
         || type_info_debug.contains("TEXT")
         || type_info_debug.contains("UUID")
@@ -102,13 +115,38 @@ pub fn pgrows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
                         Value::Null
                     }
                 },
-                PgColType::FloatNumeric => match row.try_get::<Option<f64>, _>(idx) {
+                PgColType::Float8 => match row.try_get::<Option<f64>, _>(idx) {
                     Ok(Some(v)) => serde_json::Number::from_f64(v)
                         .map(Value::Number)
                         .unwrap_or(Value::Null),
                     Ok(None) => Value::Null,
                     Err(e) => {
                         println!("Failed to get {} as Option<f64>: {:?}", name, e);
+                        Value::Null
+                    }
+                },
+                PgColType::Float4 => match row.try_get::<Option<f32>, _>(idx) {
+                    Ok(Some(v)) => f32_to_json(v),
+                    Ok(None) => Value::Null,
+                    Err(e) => {
+                        println!("Failed to get {} as Option<f32>: {:?}", name, e);
+                        Value::Null
+                    }
+                },
+                PgColType::Numeric => match row.try_get::<Option<rust_decimal::Decimal>, _>(idx) {
+                    Ok(Some(d)) => decimal_to_json(d),
+                    Ok(None) => Value::Null,
+                    Err(e) => {
+                        println!("Failed to get {} as Option<Decimal>: {:?}", name, e);
+                        Value::Null
+                    }
+                },
+                // Assumes the default 2 fractional digits (lc_monetary); MONEY carries no scale.
+                PgColType::Money => match row.try_get::<Option<sqlx::postgres::types::PgMoney>, _>(idx) {
+                    Ok(Some(m)) => decimal_to_json(m.to_decimal(2)),
+                    Ok(None) => Value::Null,
+                    Err(e) => {
+                        println!("Failed to get {} as Option<PgMoney>: {:?}", name, e);
                         Value::Null
                     }
                 },
