@@ -283,6 +283,11 @@ fn without_lists(schema: &TableSchema, view: &Record) -> Value {
     Value::Object(view.iter().filter(|(k, _)| !schema.details.iter().any(|d| d.field == **k)).map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
+/// Has the entity, or may its lines have, columns to compute or checks?
+pub fn needs_values(schema: &TableSchema) -> bool {
+    has_rules(schema) || !schema.details.is_empty()
+}
+
 /// Drop what the client sent for computed columns.
 pub fn strip(schema: &TableSchema, record: &mut Record) {
     for col in schema.columns.iter().filter(|c| is_computed(c)) {
@@ -294,9 +299,7 @@ pub fn strip(schema: &TableSchema, record: &mut Record) {
 ///
 /// What reads `parent` waits for [`after_write`] unless this is a line of the document itself.
 pub fn on_create(schema: &TableSchema, body: &mut Record, claims: Option<&Claims>) -> Result<(), String> {
-    let lines = schema.details.iter().filter(|d| body.get(&d.field).is_some_and(Value::is_array));
-    let lines: Vec<_> = lines.filter_map(|d| child_schema(d).filter(|c| has_rules(c)).map(|c| (d, c))).collect();
-    if !has_rules(schema) && lines.is_empty() {
+    if !needs_values(schema) {
         return Ok(());
     }
     strip(schema, body);
@@ -305,19 +308,7 @@ pub fn on_create(schema: &TableSchema, body: &mut Record, claims: Option<&Claims
     let mut view = typed(schema, body);
     with_defaults(schema, &mut view);
     compute(schema, &mut view, None, claims, |c| !late.contains(c.name.as_str()) && !waits(&c.compute))?;
-
-    for (detail, child) in lines {
-        let parent = without_lists(schema, &view);
-        let Some(Value::Array(items)) = body.get_mut(&detail.field) else { continue };
-        for (i, item) in items.iter_mut().enumerate() {
-            if let Value::Object(line) = item {
-                line_on_create(&child, line, &parent, claims).map_err(|e| at_line(detail, i, e))?;
-            }
-        }
-        let fresh = typed(schema, &Map::from_iter([(detail.field.clone(), body[&detail.field].clone())]));
-        view.extend(fresh);
-    }
-
+    lines_on_create(schema, body, &mut view, claims)?;
     compute(schema, &mut view, None, claims, |c| late.contains(c.name.as_str()) && !waits(&c.compute))?;
     check(schema, &view, None, claims, Event::Create, |src| !waits(src))?;
     for col in schema.columns.iter().filter(|c| is_computed(c)) {
@@ -328,12 +319,35 @@ pub fn on_create(schema: &TableSchema, body: &mut Record, claims: Option<&Claims
     Ok(())
 }
 
+/// Compute and check the lines in `record`, and show the result to `view`.
+fn lines_on_create(schema: &TableSchema, record: &mut Record, view: &mut Record, claims: Option<&Claims>) -> Result<(), String> {
+    for detail in &schema.details {
+        // Said here: a formula over the list would only complain about the list.
+        if let Some(i) = record.get(&detail.field).and_then(Value::as_array).and_then(|items| items.iter().position(|v| !v.is_object())) {
+            return Err(rejected(format!("Detail item #{} in '{}' must be a JSON object", i + 1, detail.field)));
+        }
+        let Some(child) = child_schema(detail).filter(|c| needs_values(c)) else { continue };
+        let parent = without_lists(schema, view);
+        let Some(Value::Array(items)) = record.get_mut(&detail.field) else { continue };
+        for (i, item) in items.iter_mut().enumerate() {
+            if let Value::Object(line) = item {
+                line_on_create(&child, line, &parent, claims).map_err(|e| at_line(detail, i, e))?;
+            }
+        }
+        view.extend(typed(schema, &Map::from_iter([(detail.field.clone(), Value::Array(items.clone()))])));
+    }
+    Ok(())
+}
+
 fn line_on_create(child: &TableSchema, line: &mut Record, parent: &Value, claims: Option<&Claims>) -> Result<(), String> {
     strip(child, line);
     let mut view = typed(child, line);
     with_defaults(child, &mut view);
     view.insert("parent".into(), parent.clone());
-    compute(child, &mut view, None, claims, |_| true)?;
+    let late = from_details(child);
+    compute(child, &mut view, None, claims, |c| !late.contains(c.name.as_str()))?;
+    lines_on_create(child, line, &mut view, claims)?;
+    compute(child, &mut view, None, claims, |c| late.contains(c.name.as_str()))?;
     check(child, &view, None, claims, Event::Create, |_| true)?;
     for col in child.columns.iter().filter(|c| is_computed(c)) {
         line.insert(col.name.clone(), view.remove(&col.name).unwrap_or(Value::Null));
@@ -349,8 +363,21 @@ pub fn new_lines(child: &TableSchema, line: &mut Record, parent: &Record, claims
     with_defaults(child, &mut view);
     view.insert("parent".into(), Value::Object(parent.clone()));
     // A stored line may send only its changes; what cannot be computed yet follows later.
-    let values = compute(child, &mut view, None, claims, |_| true).unwrap_or_default();
-    line.extend(values.into_iter().filter(|(_, v)| !v.is_null()));
+    let late = from_details(child);
+    let early = compute(child, &mut view, None, claims, |c| !late.contains(c.name.as_str())).unwrap_or_default();
+    let mut fresh = Map::new();
+    for detail in &child.details {
+        let Some(below) = child_schema(detail).filter(|c| needs_values(c)) else { continue };
+        let Some(Value::Array(items)) = line.get_mut(&detail.field) else { continue };
+        let Value::Object(document) = without_lists(child, &view) else { continue };
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            new_lines(&below, item, &document, claims);
+        }
+        fresh.insert(detail.field.clone(), Value::Array(items.clone()));
+    }
+    view.extend(typed(child, &fresh));
+    let values = compute(child, &mut view, None, claims, |c| late.contains(c.name.as_str())).unwrap_or_default();
+    line.extend(early.into_iter().chain(values).filter(|(_, v)| !v.is_null()));
 }
 
 // ── In the transaction ────────────────────────────────────────────────────────
@@ -398,7 +425,8 @@ async fn write(tx: &mut (dyn TxStore + '_), schema: &TableSchema, id: &str, chan
         .map_err(|e| format!("Error executing update of computed columns: {}", e))
 }
 
-/// Compute and check stored lines under `parent`; `rows` get the new values.
+/// Compute and check stored lines under `parent`; `rows` get the new values. What depends on lines
+/// of their own follows in [`finish_lines`].
 pub async fn settle_lines(
     env: &Env<'_>,
     tx: &mut (dyn TxStore + '_),
@@ -413,11 +441,25 @@ pub async fn settle_lines(
         view.insert("parent".into(), Value::Object(parent.clone()));
         let late = from_details(&child);
         let changed = compute(&child, &mut view, None, env.claims, |c| !late.contains(c.name.as_str())).map_err(|e| at_line(detail, i, e))?;
-        check(&child, &view, None, env.claims, Event::Update, |_| true).map_err(|e| at_line(detail, i, e))?;
+        if child.details.is_empty() {
+            check(&child, &view, None, env.claims, Event::Update, |_| true).map_err(|e| at_line(detail, i, e))?;
+        }
         if !changed.is_empty() {
             write(tx, &child, &record_id(&child, line), &changed).await?;
             line.extend(changed);
         }
+    }
+    Ok(())
+}
+
+/// After the lines of `rows` were written: what depends on them, and all checks of `rows`.
+pub async fn finish_lines(env: &Env<'_>, tx: &mut (dyn TxStore + '_), detail: &DetailSchema, rows: &mut [Value]) -> Result<(), String> {
+    let Some(child) = child_schema(detail).filter(|c| !c.details.is_empty()) else { return Ok(()) };
+    for (i, row) in rows.iter_mut().enumerate() {
+        let Value::Object(line) = row else { continue };
+        let id = record_id(&child, line);
+        let changed = Box::pin(after_write(env, &mut *tx, &child, &id, Some(line), line)).await.map_err(|e| at_line(detail, i, e))?;
+        line.extend(changed);
     }
     Ok(())
 }
@@ -498,6 +540,7 @@ pub async fn after_write(
             let mut parent = typed(schema, record);
             parent.retain(|k, _| !schema.details.iter().any(|d| d.field == *k));
             settle_lines(env, tx, detail, &parent, &mut rows).await?;
+            finish_lines(env, tx, detail, &mut rows).await?;
             audit_lines(env, tx, &child, &before, &rows).await?;
         }
         lists.insert(detail.field.clone(), Value::Array(rows));

@@ -1897,7 +1897,7 @@ fn execute_action<'a>(
                     let mut effects = env.effects();
                     effects.touched_routes.push(route.to_string());
                     effects.touched_routes.extend(
-                        schema.details.iter().map(|d| d.target_table.clone()).filter(|t| !t.is_empty()),
+                        crate::registry::line_routes(&schema),
                     );
                     effects.touched_routes.extend(created.touched_routes);
                 }
@@ -1988,7 +1988,7 @@ fn execute_action<'a>(
                     let mut effects = env.effects();
                     effects.touched_routes.push(route.to_string());
                     effects.touched_routes.extend(
-                        schema.details.iter().map(|d| d.target_table.clone()).filter(|t| !t.is_empty()),
+                        crate::registry::line_routes(&schema),
                     );
                     effects.touched_routes.extend(updated.touched_routes);
                 }

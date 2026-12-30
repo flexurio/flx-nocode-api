@@ -114,6 +114,7 @@ pub async fn delete_in_tx(
     req: DeleteRequest<'_>,
 ) -> Result<Vec<String>, String> {
     let DeleteRequest { route, id_raw, ref_fks, actor_id, claims, audit_ctx, auth_token, expected_version, scope, depth } = req;
+    crate::nocode::pk_utils::check_key_types(table_schema, id_raw)?;
     let is_soft = table_schema.del.type_delete == "soft";
     let (exec_sql, exec_params) = if is_soft {
         // Decide types for deleted_by_id
@@ -208,7 +209,25 @@ pub async fn delete_in_tx(
     // (taken before the parent DELETE so DB-level ON DELETE CASCADE is covered too).
     let cascade_snapshots = crate::nocode::audit_trail::snapshot_fk_cascade(&mut *tx, route, ref_fks, id_raw).await?;
 
+    // The lines go before a document that is really deleted (foreign keys of the database), and
+    // after one that is only marked: they take over its `deleted_at`.
+    let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+    let removal = super::lines::Removal {
+        state,
+        ds: &ds,
+        actor_id,
+        audit_ctx,
+        origin: Some(super::lines::Origin { route, schema: table_schema, id_raw, soft: is_soft, ref_fks }),
+    };
+    let document = [Value::Object(old_record.clone())];
+    let mut lines = Vec::new();
+    if !is_soft {
+        lines = super::lines::remove(&removal, &mut *tx, table_schema, &document).await?;
+    }
     tx.raw_sql(&exec_sql, exec_params).await.map_err(|e| format!("Error NCO-DELETE: {}", e))?;
+    if is_soft {
+        lines = super::lines::remove(&removal, &mut *tx, table_schema, &document).await?;
+    }
     let (is_fk_ok, err_message) = process_foreign_keys_delete_update_txstore(
         "DELETE",
         state,
@@ -228,7 +247,8 @@ pub async fn delete_in_tx(
     }
 
     let env = crate::nocode::computed::Env { state, claims, audit: audit_ctx };
-    let rolled_up = crate::nocode::computed::roll_up(&env, &mut *tx, table_schema, &[&old_record]).await?;
+    let mut rolled_up = crate::nocode::computed::roll_up(&env, &mut *tx, table_schema, &[&old_record]).await?;
+    rolled_up.extend(super::lines::roll_up(&env, &mut *tx, &lines).await?);
 
     if table_schema.del.post_process.contains("SQL:") {
         crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.del.post_process.clone(), &body, route, claims)

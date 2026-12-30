@@ -624,7 +624,7 @@ pub async fn answer(state: &AppState, task_id: i64, answer: &Answer, ctx: &Answe
             if done.moved {
                 let mut touched = done.touched;
                 touched.push(route.clone());
-                touched.extend(schema.details.iter().map(|d| d.target_table.clone()).filter(|t| !t.is_empty()));
+                touched.extend(crate::registry::line_routes(&schema));
                 crate::database::state::invalidate_routes(state, &touched).await;
             }
             match done.restarted {

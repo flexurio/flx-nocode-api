@@ -304,6 +304,21 @@ async fn entity_delete(
     )
 }
 
+async fn entity_restore(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let (route, id) = path.into_inner();
+    let schema = match resolve(&state, &route) { Ok(s) => s, Err(r) => return *r };
+    if is_audit_trail_target(&route, &schema) {
+        return audit_trail_immutable_err();
+    }
+    if !schema.del.enable_method {
+        return method_disabled(&route, req.method());
+    }
+    match crate::nocode::services::data_delete_service::process_restore_request(&state, &route, &schema, &id, &req).await {
+        Ok(done) => HttpResponse::Ok().json(done),
+        Err(e) => e.respond(),
+    }
+}
+
 /// PUT and PATCH on `/{route}/{id}` share the update handler (PATCH = partial / status update).
 async fn entity_put(
     state: web::Data<AppState>,
@@ -1025,6 +1040,7 @@ pub fn configure_routes(
     cfg.service(web::resource("/generate/table/{route}").route(web::post().to(entity_generate_table)));
     cfg.service(web::resource("/generate/seed/{route}").route(web::post().to(entity_seed)));
     cfg.service(web::resource("/seed/{route}").route(web::post().to(entity_seed)));
+    cfg.service(web::resource("/{route}/{id}/restore").route(web::post().to(entity_restore)));
     cfg.service(web::resource("/{route}/{id}/transitions").route(web::get().to(record_transitions)));
     cfg.service(
         web::resource("/{route}/{id}/approvals")

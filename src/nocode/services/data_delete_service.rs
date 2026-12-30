@@ -149,6 +149,62 @@ pub async fn process_delete_request(
     })
 }
 
+/// `POST /<route>/{id}/restore`: undo a soft delete.
+pub async fn process_restore_request(
+    state: &web::Data<AppState>,
+    route: &str,
+    table_schema: &TableSchema,
+    id_raw: &str,
+    req: &HttpRequest,
+) -> Result<WebResponse, crate::error::ApiError> {
+    use crate::nocode::repositories::lines;
+    let mut claims = None;
+    if !state.is_anonymous(route, "POST") {
+        let c = get_user_info_from_token(req, state.clone()).map_err(|_| crate::error::ApiError::from_route_error("Invalid token"))?;
+        check_access(&c, req).map_err(|e| crate::error::ApiError::from_route_error(&format!("Unauthorized: {}", e)))?;
+        claims = Some(c);
+    }
+    let fail = |e: String| crate::error::ApiError::from_route_error(&e);
+    lines::check_restorable(table_schema).map_err(fail)?;
+    validate_pk_path(id_raw, table_schema.primary_key.columns.len().max(1)).map_err(fail)?;
+    let reason = crate::nocode::audit_trail::extract_change_reason(req);
+    let request_id = crate::nocode::audit_trail::extract_request_id(req);
+    let actor_id = claims.as_ref().map_or("", |c| c.id.as_str());
+    let audit_ctx = crate::nocode::audit_trail::AuditContext {
+        action: "RESTORE",
+        actor_id: if actor_id.is_empty() { "0" } else { actor_id },
+        actor_custom: claims.as_ref().map(|c| c.cs.as_str()).filter(|s| !s.is_empty()),
+        reason: reason.as_deref(),
+        request_id: request_id.as_deref(),
+    };
+    // The rows a caller may restore are those they may delete.
+    let record_path = format!("/{}/{}", route, id_raw);
+    let scope = crate::nocode::row_scope::Scope::of(table_schema, claims.as_ref(), &[(req.path(), "POST"), (&record_path, "DELETE")]);
+    let restore = lines::Restore {
+        route,
+        id_raw,
+        actor_id,
+        claims: claims.as_ref(),
+        audit_ctx: &audit_ctx,
+        auth_token: req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
+        scope: scope.as_ref(),
+    };
+    let (mut record, touched) = lines::restore(state, table_schema, restore).await.map_err(fail)?;
+    crate::database::state::invalidate_routes(state, &touched).await;
+    crate::database::state::invalidate_record(state, route, "restore", id_raw).await;
+    write_audit(&AuditEntry {
+        at: Local::now().to_rfc3339(),
+        actor_id: actor_id.to_string(),
+        action: "RESTORE",
+        route,
+        id: Some(id_raw),
+        ip: Some(get_client_ip(req).as_str()),
+    });
+    // The caller reads the record under the rules of GET.
+    record.retain(|k, _| k == "id" || k.eq_ignore_ascii_case("version") || table_schema.primary_key.columns.contains(k));
+    Ok(WebResponse { success: true, message: "Data restored".to_string(), total_data: 1, data: Value::Object(record) })
+}
+
 /// A delete made by a trigger (`delete_via_route`) or a schedule.
 pub struct RouteDelete<'a> {
     pub route: &'a str,

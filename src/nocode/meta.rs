@@ -51,6 +51,7 @@ struct Rights {
     create: Option<Option<Vec<String>>>,
     update: Option<Option<Vec<String>>>,
     delete: bool,
+    restore: bool,
     export: bool,
     import: bool,
 }
@@ -64,6 +65,7 @@ impl Rights {
             create: may(schema.post.enable_method, &all, "POST"),
             update: may(schema.put.enable_method, &one, "PUT"),
             delete: may(schema.del.enable_method, &one, "DELETE").is_some(),
+            restore: may(schema.del.enable_method && schema.del.type_delete == "soft", &format!("{}/restore", one), "POST").is_some(),
             export: may(schema.get.enable_method, &format!("/export/{}", route), "GET").is_some(),
             import: may(schema.post.enable_method, &format!("/import/{}", route), "POST").is_some(),
         }
@@ -75,6 +77,7 @@ impl Rights {
             ("create", self.create.is_some()),
             ("update", self.update.is_some()),
             ("delete", self.delete),
+            ("restore", self.restore),
             ("export", self.export),
             ("import", self.import),
         ]

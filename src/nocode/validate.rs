@@ -248,7 +248,7 @@ pub const SUPPORTED_PARAM_OPERATORS: &[&str] = crate::helpers::SUPPORTED_OPERATO
 pub const RESERVED_GET_PARAMS: &[&str] = &["search", "page", "sort", "ascending", "limit", "redis"];
 
 /// Trigger events after `normalize_trigger_event`.
-pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "status_change", "any"];
+pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "restore", "status_change", "any"];
 
 /// Top-level keys an entity JSON file may contain.
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
@@ -743,8 +743,8 @@ fn lint_webhooks(report: &mut LintReport, route: &str, schema: &TableSchema) {
         if !(w.url.starts_with("http://") || w.url.starts_with("https://")) {
             report.error(route, format!("webhooks[{}].url '{}' must start with http:// or https://", i, w.url));
         }
-        if !matches!(w.event.as_str(), "on_create" | "on_update" | "on_delete" | "on_approval" | "*") {
-            report.warn(route, format!("webhooks[{}].event '{}' is not on_create, on_update, on_delete, on_approval or *; only a schedule can send it", i, w.event));
+        if !matches!(w.event.as_str(), "on_create" | "on_update" | "on_delete" | "on_restore" | "on_approval" | "*") {
+            report.warn(route, format!("webhooks[{}].event '{}' is not on_create, on_update, on_delete, on_restore, on_approval or *; only a schedule can send it", i, w.event));
         }
     }
 }
@@ -1029,7 +1029,7 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
             report.error(
                 route,
                 format!(
-                    "action_triggers '{}' has unknown event '{}' (supported: on_update, on_create/insert, on_delete, on_status_change, any)",
+                    "action_triggers '{}' has unknown event '{}' (supported: on_update, on_create/insert, on_delete, on_restore, on_status_change, any)",
                     trig.name, trig.event
                 ),
             );

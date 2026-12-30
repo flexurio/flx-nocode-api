@@ -951,6 +951,8 @@ pub struct DetailView {
     columns: Option<Vec<String>>,
     /// Lines to return; `None` = all.
     scope: Option<crate::nocode::row_scope::Scope>,
+    /// Lines of the lines.
+    below: Vec<DetailView>,
 }
 
 /// The `details[]` a caller may see. The parent's rule grants its lines, unless the child route has
@@ -958,6 +960,17 @@ pub struct DetailView {
 /// columns as `GET` on its own route (key columns always). A refused detail is left out of the
 /// record, not shown empty: an empty array sent back on `PUT` would delete the lines.
 pub fn detail_views(state: &AppState, table_schema: &TableSchema, claims: Option<&crate::auth::Claims>) -> Vec<DetailView> {
+    views_below(state, table_schema, claims, &mut vec![table_schema.table.clone()])
+}
+
+/// `path`: the tables from the document down to `table_schema`, so a table that refers to itself
+/// (a tree) is shown one level deep.
+fn views_below(
+    state: &AppState,
+    table_schema: &TableSchema,
+    claims: Option<&crate::auth::Claims>,
+    path: &mut Vec<String>,
+) -> Vec<DetailView> {
     let registry = crate::registry::current();
     let mut views = Vec::new();
     for (index, detail) in table_schema.details.iter().enumerate() {
@@ -966,6 +979,7 @@ pub fn detail_views(state: &AppState, table_schema: &TableSchema, claims: Option
         }
         let mut columns = None;
         let mut scope = None;
+        let mut below = Vec::new();
         let child = registry
             .schemas
             .get_key_value(&detail.target_table)
@@ -982,14 +996,20 @@ pub fn detail_views(state: &AppState, table_schema: &TableSchema, claims: Option
                 }
             }
             scope = crate::nocode::row_scope::lines_scope(state, child_route, child, claims);
+            if !path.contains(&child.table) {
+                path.push(child.table.clone());
+                below = views_below(state, child, claims, path);
+                path.pop();
+            }
             if let Some(cols) = &mut columns {
                 cols.extend(child.primary_key.columns.iter().cloned());
+                cols.extend(below.iter().filter_map(|v| child.details[v.index].parent_key_column.clone()).filter(|c| !c.is_empty()));
                 cols.push(detail.foreign_key_column.clone());
                 cols.sort();
                 cols.dedup();
             }
         }
-        views.push(DetailView { index, columns, scope });
+        views.push(DetailView { index, columns, scope, below });
     }
     views
 }
@@ -1058,10 +1078,13 @@ async fn embed_details(
         for col in child.as_ref().map(|s| s.primary_key.columns.as_slice()).unwrap_or_default() {
             query = query.order_by(col.clone(), true);
         }
-        let lines = state.store.query(&query).await.map_err(|e| {
+        let mut lines = state.store.query(&query).await.map_err(|e| {
             log_output("ERROR", "DATA READ DETAILS", route, format!("{}: {}. Query: {:?}", detail.field, e, query), true);
             format!("Error executing database query on {}.{}: {}", route, detail.field, e)
         })?;
+        if let Some(child) = child.as_ref().filter(|_| !view.below.is_empty() && !lines.is_empty()) {
+            Box::pin(embed_details(state, route, child, &view.below, &mut lines)).await?;
+        }
         let mut groups: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
         for line in lines {
             if let Some(fk) = line.get(&detail.foreign_key_column).map(key_text) {

@@ -177,7 +177,33 @@ fn prepare_update(
         }
     }
 
-    // In-memory Pre-processing of Details for Update
+    let prepared_details = prepare_detail_updates(state, table_schema, body, actor_id, claims, &mut detail_fk_checks)?;
+
+    // Add updated_at/by
+    let updated_by_type = table_schema
+        .columns
+        .iter()
+        .find(|c| c.name == "updated_by_id")
+        .map(|c| c.type_data.clone())
+        .unwrap_or_else(|| "int".to_string());
+    patch_fields.insert(
+        "updated_by_id".to_string(),
+        json_value_from_str_and_type(actor_id, &updated_by_type),
+    );
+
+    Ok(PreparedUpdate { patch_fields, fk_checks, detail_fk_checks, details: prepared_details })
+}
+
+/// The `details[]` of `body`, and theirs, as changes to the stored lines.
+#[allow(clippy::collapsible_if)]
+fn prepare_detail_updates(
+    state: &AppState,
+    table_schema: &TableSchema,
+    body: &Value,
+    actor_id: &str,
+    claims: Option<&Claims>,
+    detail_fk_checks: &mut Vec<(String, String, String, String, String)>,
+) -> Result<Vec<data_update_repo::PreparedDetailUpdateBatch>, String> {
     let mut prepared_details: Vec<data_update_repo::PreparedDetailUpdateBatch> = Vec::new();
     let skip_columns: std::collections::HashSet<&str> = [
         "created_at", "created_by_id", "updated_at", "updated_by_id", "deleted_at", "deleted_by_id",
@@ -195,10 +221,8 @@ fn prepare_update(
                 _ => return Err(rejected(format!("Field '{}' must be an array of objects", detail.field))),
             };
 
-            let registry = crate::registry::current();
-            let target_schema_opt = registry.schemas.get(&detail.target_table);
-
-            if let Some(detail_schema) = target_schema_opt {
+            if let Some(detail_schema) = crate::registry::schema_of_table(&detail.target_table) {
+                let detail_schema = detail_schema.as_ref();
                 let strategy = data_update_repo::DetailUpdateStrategy::from_opt(
                     detail.update_strategy.as_deref(),
                 );
@@ -317,6 +341,7 @@ fn prepare_update(
                     .unwrap_or_else(|| "int".to_string());
 
                 let mut insert_rows: Vec<Vec<InsertValue>> = Vec::new();
+                let mut insert_children = Vec::new();
                 let mut update_items: Vec<data_update_repo::PreparedDetailUpdateItem> = Vec::new();
                 let mut seen_update_pks: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
@@ -326,7 +351,7 @@ fn prepare_update(
                         return Err(rejected(format!("Detail item #{} in '{}' must be an object", idx + 1, detail.field)));
                     };
                     let computed_item;
-                    let item_obj = if crate::nocode::computed::has_rules(detail_schema) {
+                    let item_obj = if crate::nocode::computed::needs_values(detail_schema) {
                         let mut line = item_obj.clone();
                         let empty = serde_json::Map::new();
                         crate::nocode::computed::new_lines(detail_schema, &mut line, body.as_object().unwrap_or(&empty), claims);
@@ -358,6 +383,10 @@ fn prepare_update(
                     };
 
                     // Helper closure to build a full INSERT row for this item
+                    let at_item = |e: String| {
+                        let text = e.strip_prefix(data_update_repo::BAD_REQUEST_PREFIX).unwrap_or(&e);
+                        rejected(format!("Item #{} in '{}': {}", idx + 1, detail.field, text))
+                    };
                     let build_insert_row = |fk_checks: &mut Vec<(String, String, String, String, String)>| -> Result<Vec<InsertValue>, String> {
                         let mut row_values: Vec<InsertValue> = Vec::with_capacity(detail_insert_cols.len());
                         for col_name in &detail_insert_cols {
@@ -537,7 +566,7 @@ fn prepare_update(
                         }
 
                         let fallback_insert_row = if !pk_auto_increment {
-                            match build_insert_row(&mut detail_fk_checks) {
+                            match build_insert_row(detail_fk_checks) {
                                 Ok(r) => Some(r),
                                 Err(msg) => return Err(rejected(msg)),
                             }
@@ -551,11 +580,24 @@ fn prepare_update(
                             pk_param,
                             set_fields,
                             fallback_insert_row,
+                            children: match detail_schema.details.is_empty() {
+                                true => Vec::new(),
+                                false => {
+                                    let line = Value::Object(item_obj.clone());
+                                    prepare_detail_updates(state, detail_schema, &line, actor_id, claims, detail_fk_checks).map_err(at_item)?
+                                }
+                            },
                         });
                     } else {
-                        match build_insert_row(&mut detail_fk_checks) {
+                        match build_insert_row(detail_fk_checks) {
                             Ok(r) => insert_rows.push(r),
                             Err(msg) => return Err(rejected(msg)),
+                        }
+                        if !detail_schema.details.is_empty() {
+                            let line = Value::Object(item_obj.clone());
+                            let actor = Some(actor_id).filter(|a| !a.is_empty());
+                            let below = super::data_create_service::prepare_details(state, detail_schema, &line, actor, detail_fk_checks);
+                            insert_children.push(below.map_err(|e| at_item(e.message))?);
                         }
                     }
                 }
@@ -578,25 +620,14 @@ fn prepare_update(
                     insert_columns: detail_insert_cols,
                     fk_index,
                     insert_rows,
+                    insert_children,
                     update_items,
                 });
             }
         }
     }
 
-    // Add updated_at/by
-    let updated_by_type = table_schema
-        .columns
-        .iter()
-        .find(|c| c.name == "updated_by_id")
-        .map(|c| c.type_data.clone())
-        .unwrap_or_else(|| "int".to_string());
-    patch_fields.insert(
-        "updated_by_id".to_string(),
-        json_value_from_str_and_type(actor_id, &updated_by_type),
-    );
-
-    Ok(PreparedUpdate { patch_fields, fk_checks, detail_fk_checks, details: prepared_details })
+    Ok(prepared_details)
 }
 
 /// An update made on behalf of a trigger (`update_via_route`).
@@ -875,10 +906,8 @@ pub async fn process_update_request(
             let mut updated_data = outcome.data;
             // Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
             crate::database::state::invalidate_record(state, route, "update", &id_raw).await;
-            for detail in &table_schema.details {
-                if !detail.target_table.is_empty() && detail.target_table != route {
-                    crate::database::state::invalidate_route(state, &detail.target_table).await;
-                }
+            for line_route in crate::registry::line_routes(table_schema).iter().filter(|r| *r != route) {
+                crate::database::state::invalidate_route(state, line_route).await;
             }
 
             if auth_required {

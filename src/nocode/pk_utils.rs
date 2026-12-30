@@ -61,6 +61,20 @@ pub fn pk_filter(schema: &crate::model::TableSchema, id_raw: &str) -> Result<QF,
     Ok(if filters.len() == 1 { filters.remove(0) } else { QF::And(filters) })
 }
 
+/// 404 for an id that cannot be a key of `schema` (`/orders/abc` where the key is a number):
+/// PostgreSQL refuses the comparison instead of finding nothing.
+pub fn check_key_types(schema: &crate::model::TableSchema, id_raw: &str) -> Result<(), String> {
+    let keys = &schema.primary_key.columns;
+    for (column, raw) in keys.iter().zip(parse_pk_values(id_raw, keys.len())) {
+        let type_data = schema.columns.iter().find(|c| c.name == *column).map_or("", |c| c.type_data.as_str());
+        let numeric = type_data.to_ascii_lowercase().contains("int") && !is_bool_type(type_data);
+        if numeric && raw.trim().parse::<i64>().is_err() {
+            return Err(format!("{}{} not found", crate::nocode::repositories::data_update_repo::NOT_FOUND_PREFIX, id_raw));
+        }
+    }
+    Ok(())
+}
+
 /// `WHERE` text (`a = ? AND b = ?`) and typed parameters selecting the row
 /// addressed by a `/{route}/{id}` path, including composite `a~b` keys.
 pub fn pk_where_clause(schema: &crate::model::TableSchema, id_raw: &str) -> (String, Vec<DbParam>) {

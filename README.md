@@ -356,7 +356,7 @@ The reload re-reads the directory, runs the configuration lint, creates tables/i
 ]
 ```
 
-`event` is `on_create`, `on_update`, `on_delete` or `*`. The event row is written to `flx_outbox` **in the same transaction** as the record, so it exists exactly when the write committed; a background worker POSTs `{event, entity, table, id, actor_id, at, record, old_record}` with exponential backoff (`OUTBOX_MAX_ATTEMPTS`, then `status = failed`). The user's request never waits for the receiver. Metrics: `flx_outbox_pending`, `flx_outbox_sent`, `flx_outbox_failed`.
+`event` is `on_create`, `on_update`, `on_delete`, `on_restore` or `*`. The event row is written to `flx_outbox` **in the same transaction** as the record, so it exists exactly when the write committed; a background worker POSTs `{event, entity, table, id, actor_id, at, record, old_record}` with exponential backoff (`OUTBOX_MAX_ATTEMPTS`, then `status = failed`). The user's request never waits for the receiver. Metrics: `flx_outbox_pending`, `flx_outbox_sent`, `flx_outbox_failed`.
 
 Actions of type `webhook` and `email` in `action_triggers` ([§10.3](#103-schema-configuration-reference-action_triggers)) and `schedules` ([§11b.7](#11b7-actions)) use the same outbox.
 
@@ -767,7 +767,7 @@ Configure one or more detail relationships inside `LOC_CONFIG/entity/<parent_rou
 | `update_strategy` | `"replace"` | Strategy on `PUT`/`PATCH /<route>/{id}`: `"replace"` (delete all existing child rows & insert new), `"upsert"` (update rows matching `id`, insert rows without `id`, and delete or keep omitted rows per `delete_missing`), or `"append"` (insert new rows only; existing rows are untouched). |
 | `delete_missing` | `true` | Only applies when `update_strategy` is `"upsert"`. When `true` (default), existing child rows omitted from the payload are soft-deleted (if `del.type_delete == "soft"` and the child table has `deleted_at`) or hard-deleted. Set to `false` to leave omitted child rows untouched. |
 | `lock_with_parent` | `true` | The lines share the lock of their document: while the parent matches [`locked_when`](#111-document-immutability-lock-locked_when), they cannot be changed through `PUT /<route>/{id}` or through the child's own route. `false` turns this off. |
-| `cascade_delete` | `true` | When `true`, deleting the parent via `DELETE /<route>/{id}` automatically deletes child records in the same transaction. |
+| `cascade_delete` | `true` | Deleting the document deletes its lines, and theirs, in the same transaction. Lines of a soft-deleted document are soft-deleted; without a `deleted_at` column they stay. An `on_delete` of the line's own `foreign_keys[]` (`restrict`, `set null`, `cascade`) takes precedence. |
 
 ### 9.2 Creating Master‑Detail Records (`POST`)
 
@@ -929,6 +929,34 @@ Every item in the payload is INSERTed as a new line. Existing lines are **never*
 | Quotation, draft PO, cart | Item lines | `replace` | Nothing else refers to the lines; simplest behavior |
 
 > **GxP tip:** for 21 CFR Part 11 / EU Annex 11 audit trails, combine `upsert` with `del.type_delete: "soft"` on the child entity and make sure the child table has the columns `created_at`, `created_by_id`, `updated_at`, `updated_by_id`, `deleted_at` and `deleted_by_id`. Every line then keeps who created it, who last changed it and who removed it.
+
+#### 9.3.7 Lines with lines
+
+A line may have `details[]` of its own: declare them on the child entity. Order → items → lots needs nothing else, at any depth:
+
+```json
+POST /sales_order
+{ "customer": "PT Maju", "items": [
+    { "sku": "A", "lots": [ { "lot_no": "L1", "qty": 2 }, { "lot_no": "L2", "qty": 3 } ] },
+    { "sku": "B" }
+] }
+```
+
+* `POST`, `PUT` and `PATCH` write all levels in one transaction, and `GET` returns them nested. Each level follows its own `update_strategy`. A line sent without the nested field keeps its lines.
+* Computed columns work from the bottom up: a quantity of `sum(lots, qty)` on the item and a total of `sum(items, qty)` on the order. `parent` is the line one level up.
+* `validations[]`, `locked_when` of the line, `row_scope`, `rules.json` of the nested routes and the audit trail apply on every level. An error names the place: `Item #1 in 'items': Item #2 in 'lots': …`.
+* Removing a line removes its lines.
+* An entity that refers to itself (a tree) is shown one level deep.
+
+#### 9.3.8 Restoring a deleted document
+
+`POST /<route>/{id}/restore` undoes a soft delete, together with the lines that were deleted with the document. Lines deleted earlier stay deleted.
+
+* `rules.json` needs a `POST` rule for `"/<route>/{id}/restore"`; the `row_scope` is that of `DELETE`. The route needs `del.enable_method` and `del.type_delete: "soft"`.
+* It answers `404` when the record is not deleted, and `400` when a record it refers to is still deleted, or when it is a line of a locked document.
+* `version` goes up by one. Trigger and webhook event: `on_restore`, the place to undo what `on_delete` did. Audit action: `RESTORE`.
+* Rows removed by the `on_delete` actions of other entities do not come back, nor do cancelled approvals.
+* `deleted_at` of a document and of its lines must have the same type.
 
 ### 9.4 Reading Master‑Detail Records (`GET`)
 
@@ -1104,7 +1132,7 @@ Add an `"action_triggers"` (or `"triggers"`) array to `LOC_CONFIG/entity/<route>
 | Field | Type | Description |
 |-------|------|-------------|
 | `name` | `string` | Human-readable identifier for the trigger (appears in logs and audit trails). |
-| `event` | `string` | Lifecycle event to listen for: `"on_create"` (or `"create"` / `"insert"`), `"on_update"` (or `"update"`), `"on_delete"` (or `"delete"`), `"on_status_change"`, `"any"`. Names are case-insensitive and the `on_` prefix is optional; unknown names fail the startup config lint. |
+| `event` | `string` | Lifecycle event to listen for: `"on_create"` (or `"create"` / `"insert"`), `"on_update"` (or `"update"`), `"on_delete"` (or `"delete"`), `"on_restore"`, `"on_status_change"`, `"any"`. Names are case-insensitive and the `on_` prefix is optional; unknown names fail the startup config lint. |
 | `condition` | `object` | *(optional)* Filter specifying when the trigger activates. |
 | `condition.field` | `string` | Column name to monitor for changes (e.g. `"status"`). |
 | `condition.from` | `string` / `array` | Required previous value(s) (e.g. `"CONFIRMED"` or `["CONFIRMED", "APPROVED"]`). Supports `"*"` for any. |
@@ -2438,6 +2466,8 @@ curl -H "Authorization: Bearer $TOKEN" \
 | `details[]` child rows written via the parent `POST`/`PUT`/`PATCH` | `DETAIL_CREATE` / `DETAIL_UPDATE` / `DETAIL_DELETE` | per child row and tracked column, on the **child** entity | as above |
 | `action_triggers` `update` / `insert` / `insert_batch` / `create_via_route` on another entity | `TRIGGER_UPDATE` / `TRIGGER_CREATE` | per affected row and tracked column, on the **target** entity | as above; `reason = "<request reason> [trigger:<name>]"` or `"trigger:<name>"` |
 | FK `on_delete: cascade` / `set null` when the parent is deleted | `CASCADE_DELETE` / `CASCADE_UPDATE` | per affected child row and tracked column | as above |
+| Lines deleted with their document | `CASCADE_DELETE` | per line and tracked column | as above |
+| `POST /<route>/{id}/restore` | `RESTORE` | per tracked, non-null column of the record and of the lines that came back | `NULL` / value |
 | `POST /import/{route}` (CSV/XLSX) | `IMPORT` | per imported row and tracked, non-null column | `NULL` / new value |
 
 Indirect writes (the last four rows) are recorded only when the **affected** entity itself has `audit_trail.enabled`. They are found by mapping the physical table name to a registered entity, and use the same `actor_id`, `actor_custom` and `request_id` as the request that caused them. To see everything one user action did, filter on `request_id.eq=<id>`. Soft-deleted child rows are recorded as `*_DELETE`. When `details[]` uses `replace`, it physically deletes and re-inserts child rows, so it shows up as `DETAIL_DELETE` plus `DETAIL_CREATE` with new ids. Use `upsert` if you want updates recorded as `DETAIL_UPDATE`.
@@ -2778,6 +2808,7 @@ For a route `<route>` listed in `routes.json` (each method requires `enable_meth
 |---------------|----------------|-------------|
 | `GET /<route>?col.op=value` | `get` | Filtered read (automatically embeds child records if `details[]` configured). |
 | `GET /<route>/{id}` | `get` | Read one record by primary key; `404` when it does not exist. See [§9.4](#94-reading-masterdetail-records-get). |
+| `POST /<route>/{id}/restore` | `del` | Undo a soft delete, with the lines of the document. See [§9.3.8](#938-restoring-a-deleted-document). |
 | `GET /<route>/{id}/transitions` / `…/approvals` | `state_machine` | What the caller can do next, and the approval history. See [§11.3](#113-approvals-approval). |
 | `POST /<route>` | `post` | Create (multipart/form‑data; supports file uploads & atomic master‑detail items). Required fields use `*` suffix — see [§13](#required-fields--suffix). |
 | `PUT /<route>/{id}` | `put` | Update by id (synchronizes child detail records per `update_strategy`; executes `action_triggers`). |
@@ -3096,6 +3127,9 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | Import runs the full `POST` pipeline | Files must satisfy `post.columns`, field rules, unique indexes and `state_machine.initial`; triggers and webhooks now run for each row. `IMPORT_BATCH_SIZE` is gone. |
 | Export returns what `GET` returns | `get.where_clause` and `allowed_fields` now apply to files. |
 | Lines of a locked document are locked | Set `lock_with_parent: false` on a detail that must stay editable. |
+| Deleting a document deletes its `details[]` | `cascade_delete` was documented but did nothing. Set it to `false` where lines must stay. |
+| `details[].columns` also applies to `POST` | It limited `PUT` only. Add the columns that clients send when they create a document. |
+| Lines are returned with their own `details[]` | One more query per level. |
 | Embedded lines follow the child's `get.columns` and `GET` rules | Add columns, or `rules.json` entries, where a client needs more. |
 | A foreign key cannot point to a soft-deleted record | Restore the record or choose another. Unchanged references are not checked. |
 | All matching `allows` entries of `rules.json` count | Before, only the first entry of a method was read; check entries that were never reached. |

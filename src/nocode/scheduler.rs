@@ -1418,7 +1418,7 @@ async fn execute_single_action(
                 .map_err(|e| format!("create_via_route '{}': {}", route, e))?;
             outcome.updated_rows += 1;
             outcome.touched_routes.push(route.to_string());
-            outcome.touched_routes.extend(schema.details.iter().map(|d| d.target_table.clone()).filter(|t| !t.is_empty()));
+            outcome.touched_routes.extend(crate::registry::line_routes(schema));
             outcome.touched_routes.extend(created.touched_routes);
             if outcome.primary_route.is_none() {
                 outcome.primary_route = Some(route.to_string());

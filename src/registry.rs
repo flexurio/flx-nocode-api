@@ -110,18 +110,35 @@ pub fn route_of_table(table: &str) -> Option<(String, Arc<TableSchema>)> {
         .map(|(route, schema)| (route.clone(), schema.clone()))
 }
 
-/// Other routes whose `details[]` show rows of `route`'s table.
+/// Other routes whose `details[]`, or theirs, show rows of `route`'s table.
 pub fn routes_embedding(route: &str) -> Vec<String> {
     let registry = current();
-    let table = registry.schema(route).map_or_else(|| route.to_string(), |s| s.table.clone());
-    registry
-        .schemas
-        .iter()
-        .filter(|(name, s)| {
-            name.as_str() != route && s.details.iter().any(|d| d.target_table.eq_ignore_ascii_case(&table))
-        })
-        .map(|(name, _)| name.clone())
-        .collect()
+    let mut tables = vec![registry.schema(route).map_or_else(|| route.to_string(), |s| s.table.clone())];
+    let mut found: Vec<String> = Vec::new();
+    while let Some(table) = tables.pop() {
+        for (name, schema) in registry.schemas.iter() {
+            if name != route && !found.contains(name) && schema.details.iter().any(|d| d.target_table.eq_ignore_ascii_case(&table)) {
+                found.push(name.clone());
+                tables.push(schema.table.clone());
+            }
+        }
+    }
+    found
+}
+
+/// Routes of the lines of `schema`, and of their lines.
+pub fn line_routes(schema: &TableSchema) -> Vec<String> {
+    let mut tables: Vec<String> = schema.details.iter().map(|d| d.target_table.clone()).collect();
+    let mut found: Vec<String> = Vec::new();
+    while let Some(table) = tables.pop() {
+        if let Some((route, child)) = route_of_table(&table)
+            && !found.contains(&route)
+        {
+            found.push(route);
+            tables.extend(child.details.iter().map(|d| d.target_table.clone()));
+        }
+    }
+    found
 }
 
 /// Does a registered `table` have soft-deleted rows to leave out?

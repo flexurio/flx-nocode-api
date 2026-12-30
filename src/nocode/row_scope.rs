@@ -247,19 +247,40 @@ pub fn outside(what: &str) -> String {
 pub struct WriteScope {
     pub own: Option<Scope>,
     lines: HashMap<String, Scope>,
+    /// The lines of the lines of each detail.
+    below: HashMap<String, WriteScope>,
 }
+
+static UNLIMITED: once_cell::sync::Lazy<WriteScope> = once_cell::sync::Lazy::new(WriteScope::default);
 
 impl WriteScope {
     pub fn of(state: &AppState, schema: &TableSchema, claims: Option<&Claims>, endpoints: &[(&str, &str)]) -> WriteScope {
-        let mut lines = HashMap::new();
+        let mut path = vec![schema.table.clone()];
+        WriteScope { own: Scope::of(schema, claims, endpoints), ..Self::of_lines(state, schema, claims, &mut path) }
+    }
+
+    fn of_lines(state: &AppState, schema: &TableSchema, claims: Option<&Claims>, path: &mut Vec<String>) -> WriteScope {
+        let mut out = WriteScope::default();
         for detail in &schema.details {
-            if let Some((route, child)) = crate::registry::route_of_table(&detail.target_table)
-                && let Some(scope) = lines_scope(state, &route, &child, claims)
-            {
-                lines.insert(detail.field.clone(), scope);
+            let Some((route, child)) = crate::registry::route_of_table(&detail.target_table) else { continue };
+            if let Some(scope) = lines_scope(state, &route, &child, claims) {
+                out.lines.insert(detail.field.clone(), scope);
+            }
+            if !path.contains(&child.table) {
+                path.push(child.table.clone());
+                let below = Self::of_lines(state, &child, claims, path);
+                path.pop();
+                if !below.lines.is_empty() || !below.below.is_empty() {
+                    out.below.insert(detail.field.clone(), below);
+                }
             }
         }
-        WriteScope { own: Scope::of(schema, claims, endpoints), lines }
+        out
+    }
+
+    /// Scopes of the lines that belong to the lines of `field`.
+    pub fn below(&self, field: &str) -> &WriteScope {
+        self.below.get(field).unwrap_or(&UNLIMITED)
     }
 
     pub fn fill(&self, body: &mut Value) {

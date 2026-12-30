@@ -20,6 +20,8 @@ pub struct PreparedDetailBatch {
     pub columns: Vec<String>,
     pub fk_index: usize,
     pub rows: Vec<Vec<InsertValue>>,
+    /// `details[]` of each row; empty when the lines have none.
+    pub children: Vec<Vec<PreparedDetailBatch>>,
     pub response_items: Vec<serde_json::Map<String, Value>>,
 }
 
@@ -750,43 +752,20 @@ pub async fn insert_in_tx(
         })
         .collect();
 
-    // INSERT, with RETURNING id when supported
-    let (sql, params) = ds
-        .preview_insert_with_returning(&table_schema.table, &insert_fields, &["id"])
-        .or_else(|_| ds.preview_insert_with(&table_schema.table, &insert_fields))
-        .map_err(|e| format!("Error compiling AST INSERT: {}", e))?;
     if *crate::ISDEBUG {
-        log_output("QUERY", "POST(AST)", route, sql.clone(), true);
-        log_output_lazy("PARAMS", "POST(AST)", route, || format!("{:?}", params), true);
+        log_output_lazy("QUERY", "POST(AST)", route, || format!("INSERT INTO {}: {:?}", table_schema.table, insert_fields), true);
     }
-    let rows_returned = tx
-        .raw_sql(&sql, params)
-        .await
-        .map_err(|e| format!("Error executing insert: {}", e))?;
-
-    let mut inserted_id = match rows_returned.first() {
-        // "id" column, or the first one
-        Some(row) => row.get("id").or_else(|| row.get(0)).cloned().unwrap_or(Value::Null),
-        // Fallback to what we generated/passed
-        None => doc_map.get("id").cloned().unwrap_or(Value::Null),
-    };
-    // MySQL auto_increment (no RETURNING)
-    if inserted_id == Value::Null
-        && state.db_type == DbType::Mysql
-        && let Ok(id_rows) = tx.raw_sql("SELECT LAST_INSERT_ID() as id", vec![]).await
-        && let Some(row) = id_rows.first()
-    {
-        inserted_id = row.get("id").cloned().unwrap_or(Value::Null);
-    }
+    let inserted_id = insert_returning_key(state, tx, &ds, &table_schema.table, &insert_fields, "id", doc_map.get("id")).await?;
     if inserted_id != Value::Null && !doc_map.contains_key("id") {
         doc_map.insert("id".to_string(), inserted_id.clone());
     }
 
-    // Bulk insert prepared details
+    let lines = LineWriter { state, ds: &ds, route, audit_ctx };
     for batch in details {
         let field = batch.field.clone();
-        let items = insert_detail_batch(state, tx, &ds, batch, &inserted_id, route, audit_ctx).await?;
-        scope.check_lines(&mut *tx, state.db_type.as_str(), table_schema, &field, &inserted_id).await?;
+        let key = line_key(table_schema, &field, &doc_map, &inserted_id);
+        let items = insert_detail_batch(&lines, tx, batch, &key, scope.below(&field)).await?;
+        scope.check_lines(&mut *tx, state.db_type.as_str(), table_schema, &field, &key).await?;
         doc_map.insert(field, Value::Array(items));
     }
 
@@ -894,19 +873,118 @@ pub async fn insert_in_tx(
     Ok(InsertOutcome { data: doc_map, touched_routes })
 }
 
-/// Bulk insert one `details[]` batch under `header_id`; returns the items for the response.
-async fn insert_detail_batch(
+/// Insert one row. Returns its `key_column`: what the database made, or `given`.
+async fn insert_returning_key(
     state: &AppState,
     tx: &mut (dyn crate::storage::traits::TxStore + '_),
     ds: &SqlStore,
+    table: &str,
+    fields: &[(String, InsertValue)],
+    key_column: &str,
+    given: Option<&Value>,
+) -> Result<Value, String> {
+    let (sql, params) = ds
+        .preview_insert_with_returning(table, fields, &[key_column])
+        .or_else(|_| ds.preview_insert_with(table, fields))
+        .map_err(|e| format!("Error compiling AST INSERT: {}", e))?;
+    let rows = tx.raw_sql(&sql, params).await.map_err(|e| format!("Error executing insert: {}", e))?;
+    let key = match rows.first() {
+        Some(row) => row.get(key_column).or_else(|| row.get(0)).cloned().unwrap_or(Value::Null),
+        None => given.cloned().unwrap_or(Value::Null),
+    };
+    // MySQL auto_increment (no RETURNING)
+    if key.is_null()
+        && state.db_type == DbType::Mysql
+        && let Ok(rows) = tx.raw_sql("SELECT LAST_INSERT_ID() as id", vec![]).await
+        && let Some(row) = rows.first()
+    {
+        return Ok(row.get("id").cloned().unwrap_or(Value::Null));
+    }
+    Ok(key)
+}
+
+/// Value the lines of `field` refer to: `parent_key_column` of the record, or its id.
+fn line_key(schema: &TableSchema, field: &str, record: &serde_json::Map<String, Value>, id: &Value) -> Value {
+    let column = schema.details.iter().find(|d| d.field == field).and_then(|d| d.parent_key_column.as_deref());
+    column.filter(|c| !c.is_empty()).and_then(|c| record.get(c)).filter(|v| !v.is_null()).unwrap_or(id).clone()
+}
+
+/// What writing lines needs besides the lines.
+pub(super) struct LineWriter<'a> {
+    pub state: &'a AppState,
+    pub ds: &'a SqlStore,
+    pub route: &'a str,
+    pub audit_ctx: &'a crate::nocode::audit_trail::AuditContext<'a>,
+}
+
+fn param_value(value: &InsertValue) -> Option<Value> {
+    match value {
+        InsertValue::Param(DbParam::I64(n)) => Some(Value::from(*n)),
+        InsertValue::Param(DbParam::F64(n)) => Some(Value::from(*n)),
+        InsertValue::Param(DbParam::Bool(b)) => Some(Value::from(*b)),
+        InsertValue::Param(DbParam::Str(s)) => Some(Value::from(s.clone())),
+        _ => None,
+    }
+}
+
+/// Insert new lines: together, or one by one when they have lines of their own, which need the id
+/// of theirs. Returns the key and the nested lists of each row in the second case.
+pub(super) async fn insert_lines(
+    w: &LineWriter<'_>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    table: &str,
+    columns: &[String],
+    rows: Vec<Vec<InsertValue>>,
+    children: Vec<Vec<PreparedDetailBatch>>,
+    scope: &crate::nocode::row_scope::WriteScope,
+) -> Result<Vec<(Value, serde_json::Map<String, Value>)>, String> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let child = crate::registry::schema_of_table(table).filter(|_| children.iter().any(|c| !c.is_empty()));
+    let Some(child) = child else {
+        let (sql, params) =
+            w.ds.preview_insert_bulk(table, columns, &rows).map_err(|e| format!("Error building bulk insert for {}: {}", table, e))?;
+        if *crate::ISDEBUG {
+            log_output("QUERY", "POST DETAIL BULK", w.route, sql.clone(), true);
+            log_output_lazy("PARAMS", "POST DETAIL BULK", w.route, || format!("{:?}", params), true);
+        }
+        let sql = crate::database::state::rehydrate_placeholders(&sql, w.state.db_type.as_str());
+        tx.raw_sql(&sql, params).await.map_err(|e| format!("Error inserting detail items into {}: {}", table, e))?;
+        return Ok(Vec::new());
+    };
+    let key_column = child.primary_key.columns.first().map_or("id", String::as_str);
+    let mut out = Vec::with_capacity(rows.len());
+    for (row, batches) in rows.into_iter().zip(children) {
+        let fields: Vec<(String, InsertValue)> = columns.iter().cloned().zip(row).collect();
+        let mut record: serde_json::Map<String, Value> = fields.iter().filter_map(|(c, v)| Some((c.clone(), param_value(v)?))).collect();
+        let id = insert_returning_key(w.state, tx, w.ds, table, &fields, key_column, record.get(key_column)).await?;
+        record.insert(key_column.to_string(), id.clone());
+        let mut lists = serde_json::Map::new();
+        for batch in batches {
+            let field = batch.field.clone();
+            let key = line_key(&child, &field, &record, &id);
+            let items = Box::pin(insert_detail_batch(w, &mut *tx, batch, &key, scope.below(&field))).await?;
+            scope.check_lines(&mut *tx, w.state.db_type.as_str(), &child, &field, &key).await?;
+            lists.insert(field, Value::Array(items));
+        }
+        out.push((id, lists));
+    }
+    Ok(out)
+}
+
+/// Stamp the document's key into prepared lines and insert them. Returns them for the response.
+pub(super) async fn insert_detail_batch(
+    w: &LineWriter<'_>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     mut batch: PreparedDetailBatch,
     header_id: &Value,
-    route: &str,
-    audit_ctx: &crate::nocode::audit_trail::AuditContext<'_>,
+    scope: &crate::nocode::row_scope::WriteScope,
 ) -> Result<Vec<Value>, String> {
     if batch.rows.is_empty() {
-        return Ok(batch.response_items.into_iter().map(Value::Object).collect());
+        return Ok(Vec::new());
     }
+    let audit_ctx = w.audit_ctx;
     let fk_param = match header_id {
         Value::String(s) if batch.fk_type_data.to_lowercase().contains("int") => {
             s.parse::<i64>().map(DbParam::I64).unwrap_or_else(|_| DbParam::Str(s.clone()))
@@ -922,18 +1000,12 @@ async fn insert_detail_batch(
     for resp in &mut batch.response_items {
         resp.insert(batch.foreign_key_column.clone(), header_id.clone());
     }
-
-    let (bulk_sql, bulk_params) = ds
-        .preview_insert_bulk(&batch.target_table, &batch.columns, &batch.rows)
-        .map_err(|e| format!("Error building bulk insert for {}: {}", batch.target_table, e))?;
-    if *crate::ISDEBUG {
-        log_output("QUERY", "POST DETAIL BULK", route, bulk_sql.clone(), true);
-        log_output_lazy("PARAMS", "POST DETAIL BULK", route, || format!("{:?}", bulk_params), true);
+    let written = insert_lines(w, tx, &batch.target_table, &batch.columns, batch.rows, batch.children, scope).await?;
+    let key_column = crate::registry::schema_of_table(&batch.target_table).and_then(|s| s.primary_key.columns.first().cloned());
+    for (resp, (id, lists)) in batch.response_items.iter_mut().zip(written) {
+        resp.insert(key_column.clone().unwrap_or_else(|| "id".to_string()), id);
+        resp.extend(lists);
     }
-    let built_bulk = crate::database::state::rehydrate_placeholders(&bulk_sql, state.db_type.as_str());
-    tx.raw_sql(&built_bulk, bulk_params)
-        .await
-        .map_err(|e| format!("Error inserting detail items into {}: {}", batch.target_table, e))?;
 
     // CPOB audit trail for the detail entity (all rows are new).
     if let Some(t) = crate::nocode::audit_trail::audit_target_for_table(&batch.target_table) {
@@ -998,6 +1070,7 @@ mod tests {
                     InsertValue::Param(DbParam::F64(8000.0)),
                 ],
             ],
+            children: Vec::new(),
             response_items: vec![
                 serde_json::json!({ "material_id": 10, "qty_ordered": 500.0, "unit_price": 15000.0 })
                     .as_object()

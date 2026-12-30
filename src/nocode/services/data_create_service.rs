@@ -372,24 +372,12 @@ pub(super) fn prepare_insert(
     }
 
     // 5. Prepare Logic (Filter Columns, Encrypt, Build Insert Lists)
-    let skip_columns: HashSet<&str> = [
-        "created_at",
-        "created_by_id",
-        "updated_at",
-        "updated_by_id",
-        "deleted_at",
-        "deleted_by_id",
-    ]
-    .iter()
-    .copied()
-    .collect();
-
     let mut filtered_columns: Vec<&Column> = table_schema
         .columns
         .iter()
         .filter(|col| {
             !col.auto_increment
-                && !skip_columns.contains(col.name.as_str())
+                && !MAINTAINED_COLUMNS.contains(&col.name.as_str())
                 && (post_column_names.contains(col.name.as_str()) || !col.compute.is_empty())
         })
         .collect();
@@ -577,7 +565,31 @@ pub(super) fn prepare_insert(
         }
     }
 
-    // 6. In-Memory Pre-Processing of Details (BEFORE starting DB transaction)
+    // 6. Detail lines, before the transaction starts.
+    let prepared_details = prepare_details(state, table_schema, body, actor_id, &mut fk_checks)?;
+
+    Ok(data_create_repo::PreparedInsert {
+        insert_fields,
+        doc_map,
+        fk_checks,
+        generated,
+        details: prepared_details,
+    })
+}
+
+/// Columns the server fills by itself.
+const MAINTAINED_COLUMNS: [&str; 6] =
+    ["created_at", "created_by_id", "updated_at", "updated_by_id", "deleted_at", "deleted_by_id"];
+
+/// The `details[]` of `body`, and theirs, as rows to insert once the id of `body` is known.
+#[allow(clippy::collapsible_if)]
+pub(super) fn prepare_details(
+    state: &AppState,
+    table_schema: &TableSchema,
+    body: &Value,
+    actor_id: Option<&str>,
+    fk_checks: &mut Vec<(String, String, String, String, String)>,
+) -> Result<Vec<data_create_repo::PreparedDetailBatch>, WebResponse> {
     let mut prepared_details: Vec<data_create_repo::PreparedDetailBatch> = Vec::new();
 
     for detail in &table_schema.details {
@@ -592,10 +604,7 @@ pub(super) fn prepare_insert(
                 _ => return Err(err(format!("Field '{}' must be an array of objects", detail.field))),
             };
 
-            let registry = crate::registry::current();
-            let target_schema_opt = registry.schemas.get(&detail.target_table);
-
-            if let Some(detail_schema) = target_schema_opt {
+            if let Some(detail_schema) = crate::registry::schema_of_table(&detail.target_table) {
                 let detail_post_cols: HashSet<&str> = detail_schema
                     .post
                     .columns
@@ -603,13 +612,18 @@ pub(super) fn prepare_insert(
                     .map(|s| s.trim_end_matches('*'))
                     .collect();
 
+                let listed = |name: &str| {
+                    let mut names = detail.columns.iter().map(|s| s.trim().trim_end_matches('*')).filter(|s| !s.is_empty()).peekable();
+                    names.peek().is_none() || names.any(|n| n == name)
+                };
                 let mut detail_insert_cols: Vec<String> = detail_schema
                     .columns
                     .iter()
                     .filter(|c| {
+                        let name = c.name.as_str();
                         !c.auto_increment
-                            && !skip_columns.contains(c.name.as_str())
-                            && (detail_post_cols.is_empty() || detail_post_cols.contains(c.name.as_str()) || !c.compute.is_empty())
+                            && !MAINTAINED_COLUMNS.contains(&name)
+                            && (!c.compute.is_empty() || (detail_post_cols.is_empty() || detail_post_cols.contains(name)) && listed(name))
                     })
                     .map(|c| c.name.clone())
                     .collect();
@@ -646,6 +660,7 @@ pub(super) fn prepare_insert(
                 let mut detail_rows: Vec<Vec<InsertValue>> = Vec::with_capacity(items_arr.len());
                 let mut detail_response_items: Vec<serde_json::Map<String, Value>> =
                     Vec::with_capacity(items_arr.len());
+                let mut children = Vec::new();
 
                 for (idx, item) in items_arr.iter().enumerate() {
                     let item_obj = item.as_object().ok_or_else(|| {
@@ -817,6 +832,11 @@ pub(super) fn prepare_insert(
                         }
                     }
 
+                    if !detail_schema.details.is_empty() {
+                        let below = prepare_details(state, &detail_schema, item, actor_id, fk_checks)
+                            .map_err(|e| err(format!("Item #{} in '{}': {}", idx + 1, detail.field, e.message)))?;
+                        children.push(below);
+                    }
                     detail_rows.push(row_values);
                     detail_response_items.push(item_resp_map);
                 }
@@ -829,19 +849,14 @@ pub(super) fn prepare_insert(
                     columns: detail_insert_cols,
                     fk_index,
                     rows: detail_rows,
+                    children,
                     response_items: detail_response_items,
                 });
             }
         }
     }
 
-    Ok(data_create_repo::PreparedInsert {
-        insert_fields,
-        doc_map,
-        fk_checks,
-        generated,
-        details: prepared_details,
-    })
+    Ok(prepared_details)
 }
 
 /// A record created on behalf of a trigger (`create_via_route`).

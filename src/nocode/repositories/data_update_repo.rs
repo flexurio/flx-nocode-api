@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde_json::Value;
 use crate::AppState;
 use crate::model::{TableSchema, Column, Index};
@@ -6,6 +8,7 @@ use crate::storage::sql_store::{SqlStore, InsertValue, UniqueCheck};
 use crate::database::state::DbParam;
 use crate::log::log_output;
 use crate::nocode::pk_utils::{parse_pk_values, pk_filter};
+use crate::nocode::repositories::data_create_repo::{LineWriter, insert_lines};
 
 pub fn dbparam_from_value_and_type(val: &Value, meta: Option<&Column>) -> DbParam {
     if let Some(m) = meta {
@@ -114,6 +117,8 @@ pub struct PreparedDetailUpdateItem {
     pub set_fields: Vec<(String, InsertValue)>,
     /// Optional insert row used only when `pk_auto_increment == false` and the PK is not yet present.
     pub fallback_insert_row: Option<Vec<InsertValue>>,
+    /// Changes to the lines of this line.
+    pub children: Vec<PreparedDetailUpdateBatch>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,6 +140,8 @@ pub struct PreparedDetailUpdateBatch {
     pub insert_columns: Vec<String>,
     pub fk_index: usize,
     pub insert_rows: Vec<Vec<InsertValue>>,
+    /// `details[]` of each of `insert_rows`; empty when the lines have none.
+    pub insert_children: Vec<Vec<super::data_create_repo::PreparedDetailBatch>>,
     pub update_items: Vec<PreparedDetailUpdateItem>,
 }
 
@@ -157,20 +164,40 @@ fn json_val_to_pk_str(v: &Value) -> String {
     }
 }
 
+/// Bring the stored lines of one document to what the request sent. Returns the lines as stored,
+/// and by key the nested lists of the new ones.
 async fn sync_detail_batch_in_tx(
-    state: &AppState,
-    ds: &SqlStore,
-    tx: &mut dyn crate::storage::traits::TxStore,
+    cx: &DetailSync<'_>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     batch: &mut PreparedDetailUpdateBatch,
     parent_key_str: &str,
-    actor_id: Option<&str>,
-) -> Result<Vec<Value>, String> {
+    scope: &crate::nocode::row_scope::WriteScope,
+) -> Result<(Vec<Value>, HashMap<String, serde_json::Map<String, Value>>), String> {
+    let DetailSync { state, ds, actor_id, .. } = *cx;
+    let child = crate::registry::schema_of_table(&batch.target_table);
+    let removal = super::lines::Removal {
+        state,
+        ds,
+        actor_id: actor_id.unwrap_or(""),
+        audit_ctx: cx.env.audit,
+        origin: None,
+    };
+    let writer = LineWriter { state, ds, route: cx.route, audit_ctx: cx.env.audit };
+    let mut fresh = HashMap::new();
     let fk_pk_param = crate::nocode::pk_utils::dbparam_from_str_and_type(parent_key_str, &batch.fk_type_data);
     let fk_pk_qv = dbparam_to_qv(&fk_pk_param);
 
     match batch.strategy {
         DetailUpdateStrategy::Replace => {
-            // 1. Delete existing details for this parent
+            // 1. Delete existing details for this parent, and what hangs on them
+            if let Some(child) = child.as_ref().filter(|c| !c.details.is_empty()) {
+                let sql = format!("SELECT * FROM {} WHERE {} = ?", batch.target_table, batch.foreign_key_column);
+                let old = tx
+                    .raw_sql(&crate::database::state::rehydrate_placeholders(&sql, state.db_type.as_str()), vec![fk_pk_param.clone()])
+                    .await
+                    .map_err(|e| format!("Error reading existing detail items for {}: {}", batch.target_table, e))?;
+                super::lines::remove(&removal, &mut *tx, child, &old).await?;
+            }
             let del_filter = QF::Eq(batch.foreign_key_column.clone(), fk_pk_qv.clone());
             let (del_sql, del_params) = ds
                 .preview_delete(&batch.target_table, Some(&del_filter))
@@ -186,13 +213,9 @@ async fn sync_detail_batch_in_tx(
                         r[batch.fk_index] = InsertValue::Param(fk_pk_param.clone());
                     }
                 }
-                let (bulk_sql, bulk_params) = ds
-                    .preview_insert_bulk(&batch.target_table, &batch.insert_columns, &batch.insert_rows)
-                    .map_err(|e| format!("Error building bulk insert for {}: {}", batch.target_table, e))?;
-                let built_bulk = crate::database::state::rehydrate_placeholders(&bulk_sql, state.db_type.as_str());
-                tx.raw_sql(&built_bulk, bulk_params)
-                    .await
-                    .map_err(|e| format!("Error inserting detail items into {}: {}", batch.target_table, e))?;
+                let (rows, children) = (std::mem::take(&mut batch.insert_rows), std::mem::take(&mut batch.insert_children));
+                let written = insert_lines(&writer, &mut *tx, &batch.target_table, &batch.insert_columns, rows, children, scope).await?;
+                fresh.extend(written.into_iter().map(|(id, lists)| (json_val_to_pk_str(&id), lists)));
             }
         }
         DetailUpdateStrategy::Append => {
@@ -203,26 +226,22 @@ async fn sync_detail_batch_in_tx(
                         r[batch.fk_index] = InsertValue::Param(fk_pk_param.clone());
                     }
                 }
-                let (bulk_sql, bulk_params) = ds
-                    .preview_insert_bulk(&batch.target_table, &batch.insert_columns, &batch.insert_rows)
-                    .map_err(|e| format!("Error building bulk insert for {}: {}", batch.target_table, e))?;
-                let built_bulk = crate::database::state::rehydrate_placeholders(&bulk_sql, state.db_type.as_str());
-                tx.raw_sql(&built_bulk, bulk_params)
-                    .await
-                    .map_err(|e| format!("Error appending detail items into {}: {}", batch.target_table, e))?;
+                let (rows, children) = (std::mem::take(&mut batch.insert_rows), std::mem::take(&mut batch.insert_children));
+                let written = insert_lines(&writer, &mut *tx, &batch.target_table, &batch.insert_columns, rows, children, scope).await?;
+                fresh.extend(written.into_iter().map(|(id, lists)| (json_val_to_pk_str(&id), lists)));
             }
         }
         DetailUpdateStrategy::Upsert => {
             // 1. Fetch existing active child PKs belonging to this parent
             let select_existing_sql = if batch.has_deleted_at {
                 format!(
-                    "SELECT {} FROM {} WHERE {} = ? AND deleted_at IS NULL",
-                    batch.pk_column, batch.target_table, batch.foreign_key_column
+                    "SELECT * FROM {} WHERE {} = ? AND deleted_at IS NULL",
+                    batch.target_table, batch.foreign_key_column
                 )
             } else {
                 format!(
-                    "SELECT {} FROM {} WHERE {} = ?",
-                    batch.pk_column, batch.target_table, batch.foreign_key_column
+                    "SELECT * FROM {} WHERE {} = ?",
+                    batch.target_table, batch.foreign_key_column
                 )
             };
             let built_select = crate::database::state::rehydrate_placeholders(
@@ -237,7 +256,7 @@ async fn sync_detail_batch_in_tx(
             let mut existing_ids: Vec<(String, DbParam)> = Vec::with_capacity(existing_rows.len());
             let mut existing_id_set: std::collections::HashSet<String> =
                 std::collections::HashSet::with_capacity(existing_rows.len());
-            for row in existing_rows {
+            for row in &existing_rows {
                 if let Some(pk_val) = row.get(&batch.pk_column) {
                     let pk_str = json_val_to_pk_str(pk_val);
                     if !pk_str.is_empty() {
@@ -293,6 +312,10 @@ async fn sync_detail_batch_in_tx(
                     .collect();
 
                 if !missing_qvs.is_empty() {
+                    if let Some(child) = child.as_ref().filter(|c| !c.details.is_empty()) {
+                        let gone = existing_rows.iter().filter(|r| r.get(&batch.pk_column).is_some_and(|k| !kept_ids.contains(&json_val_to_pk_str(k))));
+                        super::lines::remove(&removal, &mut *tx, child, &gone.cloned().collect::<Vec<_>>()).await?;
+                    }
                     let mut parts = vec![
                         QF::In(batch.pk_column.clone(), missing_qvs),
                         QF::Eq(batch.foreign_key_column.clone(), fk_pk_qv.clone()),
@@ -336,6 +359,9 @@ async fn sync_detail_batch_in_tx(
 
             // 4. Bulk insert new rows (items without PK + non-autoincrement fallbacks)
             let mut all_inserts = std::mem::take(&mut batch.insert_rows);
+            let mut children = std::mem::take(&mut batch.insert_children);
+            // The lines of these rows are written with those of the stored ones.
+            children.resize(all_inserts.len() + extra_insert_rows.len(), Vec::new());
             all_inserts.extend(extra_insert_rows);
             if !all_inserts.is_empty() {
                 for r in &mut all_inserts {
@@ -343,13 +369,8 @@ async fn sync_detail_batch_in_tx(
                         r[batch.fk_index] = InsertValue::Param(fk_pk_param.clone());
                     }
                 }
-                let (bulk_sql, bulk_params) = ds
-                    .preview_insert_bulk(&batch.target_table, &batch.insert_columns, &all_inserts)
-                    .map_err(|e| format!("Error building bulk insert for {}: {}", batch.target_table, e))?;
-                let built_bulk = crate::database::state::rehydrate_placeholders(&bulk_sql, state.db_type.as_str());
-                tx.raw_sql(&built_bulk, bulk_params)
-                    .await
-                    .map_err(|e| format!("Error inserting new detail items into {}: {}", batch.target_table, e))?;
+                let written = insert_lines(&writer, &mut *tx, &batch.target_table, &batch.insert_columns, all_inserts, children, scope).await?;
+                fresh.extend(written.into_iter().map(|(id, lists)| (json_val_to_pk_str(&id), lists)));
             }
         }
     }
@@ -376,9 +397,98 @@ async fn sync_detail_batch_in_tx(
         &select_final_sql,
         state.db_type.as_str(),
     );
-    tx.raw_sql(&built_final, vec![fk_pk_param])
+    let rows = tx
+        .raw_sql(&built_final, vec![fk_pk_param])
         .await
-        .map_err(|e| format!("Error reading final detail items for {}: {}", batch.target_table, e))
+        .map_err(|e| format!("Error reading final detail items for {}: {}", batch.target_table, e))?;
+    Ok((rows, fresh))
+}
+
+/// What the lines of a document need besides the lines.
+#[derive(Clone, Copy)]
+struct DetailSync<'a> {
+    state: &'a AppState,
+    ds: &'a SqlStore,
+    env: &'a crate::nocode::computed::Env<'a>,
+    actor_id: Option<&'a str>,
+    route: &'a str,
+}
+
+/// Synchronise the lines of one record, and theirs. `document` is the record as stored. Returns
+/// the lists by field.
+async fn sync_details(
+    cx: &DetailSync<'_>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    schema: &TableSchema,
+    scope: &crate::nocode::row_scope::WriteScope,
+    document: &serde_json::Map<String, Value>,
+    record_id: &str,
+    batches: &mut [PreparedDetailUpdateBatch],
+) -> Result<serde_json::Map<String, Value>, String> {
+    use crate::nocode::audit_trail as audit;
+    let dialect = cx.state.db_type.as_str();
+    let mut lists = serde_json::Map::new();
+    for batch in batches.iter_mut().filter(|b| !b.target_table.is_empty() && !b.foreign_key_column.is_empty()) {
+        let Some(detail) = schema.details.iter().find(|d| d.field == batch.field) else { continue };
+        let parent_key = batch
+            .parent_key_column
+            .as_deref()
+            .filter(|c| !c.is_empty() && *c != "id")
+            .and_then(|c| document.get(c))
+            .map(json_val_to_pk_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| record_id.to_string());
+        let line_key = Value::String(parent_key.clone());
+        scope.check_lines(&mut *tx, dialect, schema, &batch.field, &line_key).await?;
+
+        // The lines before the change: for the audit trail, and because a locked line keeps its lines.
+        let audited = audit::audit_target_for_table(&batch.target_table);
+        let child = crate::registry::schema_of_table(&batch.target_table).filter(|c| !c.details.is_empty());
+        let locks = child.as_ref().is_some_and(|c| !c.locked_when.is_empty());
+        let before = if audited.is_some() || locks {
+            let sql = format!("SELECT * FROM {} WHERE {} = ?", batch.target_table, batch.foreign_key_column);
+            let key = crate::nocode::pk_utils::dbparam_from_str_and_type(&parent_key, &batch.fk_type_data);
+            tx.raw_sql(&crate::database::state::rehydrate_placeholders(&sql, dialect), vec![key])
+                .await
+                .map_err(|e| format!("Error recording audit trail: {}", e))?
+        } else {
+            Vec::new()
+        };
+
+        let (mut rows, mut fresh) = sync_detail_batch_in_tx(cx, &mut *tx, batch, &parent_key, scope.below(&batch.field)).await?;
+        let mut parent = document.clone();
+        parent.retain(|_, v| !v.is_array());
+        crate::nocode::computed::settle_lines(cx.env, &mut *tx, detail, &parent, &mut rows).await?;
+
+        if let Some(child) = &child {
+            let mut changes: HashMap<&str, &mut Vec<PreparedDetailUpdateBatch>> =
+                batch.update_items.iter_mut().filter(|i| !i.children.is_empty()).map(|i| (i.pk_raw.as_str(), &mut i.children)).collect();
+            for line in rows.iter_mut().filter_map(Value::as_object_mut) {
+                let key = line.get(&batch.pk_column).map(json_val_to_pk_str).unwrap_or_default();
+                if let Some(nested) = fresh.remove(&key) {
+                    line.extend(nested);
+                } else if let Some(below) = changes.remove(key.as_str()) {
+                    let same = |r: &&serde_json::Map<String, Value>| r.get(&batch.pk_column).map(json_val_to_pk_str).as_deref() == Some(key.as_str());
+                    if let Some(old) = before.iter().filter_map(Value::as_object).find(same) {
+                        lock_details(child, old, below)?;
+                    }
+                    let nested = Box::pin(sync_details(cx, &mut *tx, child, scope.below(&batch.field), line, &key, below)).await?;
+                    line.extend(nested);
+                }
+            }
+            crate::nocode::computed::finish_lines(cx.env, &mut *tx, detail, &mut rows).await?;
+        }
+        scope.check_lines(&mut *tx, dialect, schema, &batch.field, &line_key).await?;
+
+        if let Some(target) = &audited {
+            let written = audit::record_snapshot_diff_in_tx(&mut *tx, target, &before, &rows, audit::DETAIL_ACTIONS, cx.env.audit, true).await;
+            if let Err(e) = written {
+                return Err(if e.starts_with(audit::REASON_REQUIRED_PREFIX) { format!("{}{}", BAD_REQUEST_PREFIX, e) } else { e });
+            }
+        }
+        lists.insert(batch.field.clone(), Value::Array(rows));
+    }
+    Ok(lists)
 }
 
 pub(super) fn json_to_i64(v: &Value) -> Option<i64> {
@@ -1057,6 +1167,7 @@ pub async fn update_in_tx(
         depth,
         scope,
     } = req;
+    crate::nocode::pk_utils::check_key_types(table_schema, id_raw)?;
 
     // Fetch pre-update record state for triggers, state machine, and conditional evaluation
     let mut old_record: serde_json::Map<String, Value> = serde_json::Map::new();
@@ -1356,82 +1467,12 @@ pub async fn update_in_tx(
 
              // Sync Details inside transaction (replace / upsert / append)
              let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-             for batch in &mut prepared_details {
-                 if !batch.target_table.is_empty() && !batch.foreign_key_column.is_empty() {
-                     let parent_key_str = batch
-                         .parent_key_column
-                         .as_deref()
-                         .filter(|c| !c.is_empty() && *c != "id")
-                         .and_then(|col| {
-                             final_patch
-                                 .get(col)
-                                 .or_else(|| old_record.get(col))
-                                 .map(json_val_to_pk_str)
-                                 .filter(|s| !s.is_empty())
-                         })
-                         .unwrap_or_else(|| id_raw.to_string());
-
-                     let line_key = Value::String(parent_key_str.clone());
-                     scope.check_lines(&mut *tx, state.db_type.as_str(), table_schema, &batch.field, &line_key).await?;
-
-                     // CPOB audit trail for the detail entity: snapshot child rows
-                     // before the sync, diff against the final rows afterwards.
-                     let detail_audit = crate::nocode::audit_trail::audit_target_for_table(&batch.target_table);
-                     let detail_before = match &detail_audit {
-                         Some(t) => {
-                             let fk_val = crate::nocode::audit_trail::typed_key_value(&parent_key_str, &batch.fk_type_data);
-                             match crate::nocode::audit_trail::select_rows_where_eq(&mut *tx, t, &batch.foreign_key_column, &fk_val).await {
-                                 Ok(rows) => rows,
-                                 Err(e) => {
-                                     return Err(format!("Error recording audit trail: {}", e));
-                                 }
-                             }
-                         }
-                         None => Vec::new(),
-                     };
-
-                     match sync_detail_batch_in_tx(
-                         state,
-                         &ds,
-                         &mut *tx,
-                         batch,
-                         &parent_key_str,
-                         actor_id,
-                     )
-                     .await
-                     {
-                         Ok(mut final_rows) => {
-                             if let Some(detail) = table_schema.details.iter().find(|d| d.field == batch.field) {
-                                 let mut document = old_record.clone();
-                                 document.extend(final_patch.iter().filter(|(_, v)| !v.is_array()).map(|(k, v)| (k.clone(), v.clone())));
-                                 crate::nocode::computed::settle_lines(&compute_env, &mut *tx, detail, &document, &mut final_rows).await?;
-                             }
-                             scope.check_lines(&mut *tx, state.db_type.as_str(), table_schema, &batch.field, &line_key).await?;
-                             if let Some(t) = &detail_audit
-                                 && let Err(e) = crate::nocode::audit_trail::record_snapshot_diff_in_tx(
-                                     &mut *tx,
-                                     t,
-                                     &detail_before,
-                                     &final_rows,
-                                     crate::nocode::audit_trail::DETAIL_ACTIONS,
-                                     &audit_ctx,
-                                     true,
-                                 )
-                                 .await
-                             {
-                                 return Err(if e.starts_with(crate::nocode::audit_trail::REASON_REQUIRED_PREFIX) {
-                                     format!("{}{}", BAD_REQUEST_PREFIX, e)
-                                 } else {
-                                     e
-                                 });
-                             }
-                             final_patch.insert(batch.field.clone(), Value::Array(final_rows));
-                         }
-                         Err(e) => {
-                             return Err(e);
-                         }
-                     }
-                 }
+             if !prepared_details.is_empty() {
+                 let mut document = old_record.clone();
+                 document.extend(final_patch.iter().map(|(k, v)| (k.clone(), v.clone())));
+                 let cx = DetailSync { state, ds: &ds, env: &compute_env, actor_id, route };
+                 let lists = sync_details(&cx, &mut *tx, table_schema, &scope, &document, id_raw, &mut prepared_details).await?;
+                 final_patch.extend(lists);
              }
 
              // Computed columns that need the lines, `validations[]`, and the document this is a line of.
