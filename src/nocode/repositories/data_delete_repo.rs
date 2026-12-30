@@ -291,6 +291,11 @@ pub async fn perform_delete_sql(
                 }
                 effects.touched_routes.extend(rolled_up);
 
+                if let Err(e) = crate::nocode::approval::cancel(&mut *tx, table_schema, route, id_raw).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+
                 if !table_schema.webhooks.is_empty() {
                     let empty = serde_json::Map::new();
                     if let Err(e) = crate::nocode::outbox::enqueue_in_tx(

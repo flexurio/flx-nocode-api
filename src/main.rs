@@ -324,6 +324,15 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("ERROR: could not create flx_idempotency ({}); signed transitions and Idempotency-Key requests will fail", msg);
     }
 
+    // ── Approval tasks, answers and delegations ──────────────────────────────
+    for schema in flx_nocode_api::nocode::approval::table_schemas() {
+        let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &schema);
+        let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table(schema.table.clone(), &app_state, sql_t, sql_i).await;
+        if !ok {
+            eprintln!("ERROR: could not create {} ({}); transitions with an approval will fail", schema.table, msg);
+        }
+    }
+
     // ── CPOB Audit Trail table (flx_audit_trail) ────────────────────────────
     let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
     let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::audit_trail::table_schema());

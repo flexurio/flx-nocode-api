@@ -606,6 +606,8 @@ pub struct RouteUpdate<'a> {
     /// Apply the caller's `rules.json` access, `allowed_fields` and transition rights; otherwise
     /// the update runs with role `system`.
     pub as_caller: bool,
+    /// The approver whose answer moves the record (`nocode::approval`).
+    pub decision: Option<data_update_repo::TransitionCaller<'a>>,
     pub actor_id: Option<&'a str>,
     pub claims: Option<&'a Claims>,
     pub auth_token: Option<&'a str>,
@@ -626,11 +628,11 @@ pub async fn update_route_in_tx(
     if !table_schema.primary_key.columns.is_empty() {
         validate_pk_path(update.id, table_schema.primary_key.columns.len()).map_err(rejected)?;
     }
-    let mut caller = data_update_repo::TransitionCaller {
+    let mut caller = update.decision.unwrap_or(data_update_repo::TransitionCaller {
         role: Some(crate::nocode::scheduler::SYSTEM_ROLE),
         reason: update.audit_ctx.reason,
         ..Default::default()
-    };
+    });
     if update.as_caller {
         if !table_schema.put.enable_method {
             return Err(format!("Forbidden: PUT is disabled for '{}'", route));
@@ -847,6 +849,7 @@ pub async fn process_update_request(
         cs: actor_custom,
         signature: sig_header,
         reason: change_reason.as_deref(),
+        approved: false,
     };
 
     // Call Repository

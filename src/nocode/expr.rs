@@ -150,7 +150,7 @@ impl V {
         }
     }
 
-    fn truthy(&self) -> bool {
+    pub fn truthy(&self) -> bool {
         match self {
             V::Null => false,
             V::Bool(b) => *b,

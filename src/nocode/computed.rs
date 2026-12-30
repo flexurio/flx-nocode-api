@@ -370,7 +370,7 @@ fn type_of<'a>(schema: &'a TableSchema, column: &str) -> &'a str {
     schema.columns.iter().find(|c| c.name == column).map_or("", |c| c.type_data.as_str())
 }
 
-fn record_id(schema: &TableSchema, row: &Record) -> String {
+pub(crate) fn record_id(schema: &TableSchema, row: &Record) -> String {
     let text = |c: &String| match row.get(c) {
         Some(Value::String(s)) => s.clone(),
         Some(v) if !v.is_null() => v.to_string(),

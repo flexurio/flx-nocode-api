@@ -884,6 +884,12 @@ pub async fn insert_in_tx(
             .map_err(|e| format!("Error queueing webhook: {}", e))?;
     }
 
+    if crate::nocode::approval::is_used(table_schema) {
+        let id = crate::nocode::computed::record_id(table_schema, &doc_map);
+        let actor = claims.map(|c| c.id.as_str());
+        crate::nocode::approval::sync(state, &mut *tx, table_schema, route, &id, actor).await?;
+    }
+
     touched_routes.extend(effects.touched_routes);
     Ok(InsertOutcome { data: doc_map, touched_routes })
 }

@@ -1951,6 +1951,7 @@ fn execute_action<'a>(
                     route,
                     id: &id,
                     as_caller: action.as_caller == Some(true),
+                    decision: None,
                     actor_id: ctx
                         .actor_id
                         .filter(|s| !matches!(*s, "" | "0" | crate::nocode::scheduler::SYSTEM_ROLE)),

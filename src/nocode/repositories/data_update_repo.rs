@@ -470,6 +470,9 @@ pub struct TransitionCaller<'a> {
     pub signature: SignatureHeader<'a>,
     /// `X-Change-Reason` header, for `require_reason` transitions.
     pub reason: Option<&'a str>,
+    /// The approvers of the transition have agreed (`nocode::approval`): its own roles and
+    /// `actor_column` are not asked again.
+    pub approved: bool,
 }
 
 /// Change reason accepted for a `require_reason` transition.
@@ -580,76 +583,8 @@ pub fn check_transition_guards_detailed(
     };
     if let (Some(sm), Some(m)) = (&table_schema.state_machine, &transition) {
         let (trans, old_status_str, new_status_str) = (m.rule, m.from, m.to);
-        if !trans.roles.is_empty() {
-            let role = caller.role.unwrap_or("");
-            let is_role_ok = transition_role_allowed(&trans.roles, role);
-            if !is_role_ok {
-                // FORBIDDEN_PREFIX -> HTTP 403. (A message starting with
-                // "Unauthorized" is classified as 401 by ApiError, which
-                // clients treat as an expired session.)
-                return Err(format!(
-                    "{}state transition on '{}': role '{}' is not permitted to transition from '{}' to '{}'",
-                    FORBIDDEN_PREFIX, sm.field, role, old_status_str, new_status_str
-                ));
-            }
-        }
-
-        let claim_name = trans
-            .actor_claim
-            .as_deref()
-            .or(sm.actor_claim.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("id");
-
-        if let Some(actor_col) = trans
-            .actor_column
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let Some(caller_id) = resolve_caller_identity(&caller, claim_name) else {
-                return Err(format!(
-                    "{}state transition on '{}' from '{}' to '{}' requires caller claim '{}' to match column '{}', but caller identity is empty",
-                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, claim_name, actor_col
-                ));
-            };
-            let Some(record_actor) = old_record.get(actor_col).and_then(record_value_as_identity) else {
-                return Err(format!(
-                    "{}state transition on '{}' from '{}' to '{}' requires column '{}' to match caller, but '{}' is empty",
-                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, actor_col, actor_col
-                ));
-            };
-            if record_actor.as_str() != caller_id {
-                return Err(format!(
-                    "{}state transition on '{}' from '{}' to '{}' is restricted to the actor in column '{}'",
-                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, actor_col
-                ));
-            }
-        }
-
-        if !trans.not_same_as.is_empty() {
-            let Some(caller_id) = resolve_caller_identity(&caller, claim_name) else {
-                return Err(format!(
-                    "{}state transition on '{}' from '{}' to '{}' enforces separation of duties (not_same_as), but caller claim '{}' is empty",
-                    FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, claim_name
-                ));
-            };
-            for col in &trans.not_same_as {
-                let col = col.trim();
-                if col.is_empty() {
-                    continue;
-                }
-                if let Some(record_actor) = old_record.get(col).and_then(record_value_as_identity)
-                    && record_actor.eq_ignore_ascii_case(caller_id)
-                {
-                    return Err(format!(
-                        "{}state transition on '{}' from '{}' to '{}' violates separation of duties: caller cannot be the same as '{}'",
-                        FORBIDDEN_PREFIX, sm.field, old_status_str, new_status_str, col
-                    ));
-                }
-            }
-        }
+        check_transition_rights(sm, trans, &caller, old_record, patch, old_status_str)?;
+        let claim_name = actor_claim(sm, trans);
 
         if let Some(req_sig) = &trans.require_signature {
             let sig = match caller.signature {
@@ -779,6 +714,87 @@ pub fn check_transition_guards_detailed(
         applied_reason,
         guards,
     })
+}
+
+fn actor_claim<'a>(sm: &'a crate::model::StateMachine, rule: &'a crate::model::StateTransition) -> &'a str {
+    rule.actor_claim.as_deref().or(sm.actor_claim.as_deref()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("id")
+}
+
+/// May `caller` take `rule` on `record`: roles, `actor_column`, `not_same_as` and approval. The
+/// message of a refusal starts with [`FORBIDDEN_PREFIX`] (HTTP 403).
+pub fn check_transition_rights(
+    sm: &crate::model::StateMachine,
+    rule: &crate::model::StateTransition,
+    caller: &TransitionCaller<'_>,
+    record: &serde_json::Map<String, Value>,
+    patch: &serde_json::Map<String, Value>,
+    from: &str,
+) -> Result<(), String> {
+    if caller.approved {
+        return check_not_same_as(sm, rule, caller, record);
+    }
+    let what = format!("{}state transition on '{}'", FORBIDDEN_PREFIX, sm.field);
+    if let Some(approval) = &rule.approval {
+        // Neither the stored record nor the saved one may need a step.
+        let mut saved = record.clone();
+        saved.extend(patch.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut steps = crate::nocode::approval::applicable(approval, record);
+        steps.extend(crate::nocode::approval::applicable(approval, &saved));
+        if let Some((_, first)) = steps.iter().min_by_key(|(order, _)| *order) {
+            return Err(format!(
+                "{} from '{}' to '{}' needs an approval (first step: '{}'); answer it with POST /tasks/{{id}}",
+                what, from, rule.to, first.name
+            ));
+        }
+    }
+    let role = caller.role.unwrap_or("");
+    if !rule.roles.is_empty() && !transition_role_allowed(&rule.roles, role) {
+        return Err(format!("{}: role '{}' is not permitted to transition from '{}' to '{}'", what, role, from, rule.to));
+    }
+    let claim = actor_claim(sm, rule);
+    if let Some(actor_col) = configured_column(&rule.actor_column) {
+        let Some(caller_id) = resolve_caller_identity(caller, claim) else {
+            return Err(format!(
+                "{} from '{}' to '{}' requires caller claim '{}' to match column '{}', but caller identity is empty",
+                what, from, rule.to, claim, actor_col
+            ));
+        };
+        let Some(record_actor) = record.get(actor_col).and_then(record_value_as_identity) else {
+            return Err(format!(
+                "{} from '{}' to '{}' requires column '{}' to match caller, but '{}' is empty",
+                what, from, rule.to, actor_col, actor_col
+            ));
+        };
+        if record_actor.as_str() != caller_id {
+            return Err(format!("{} from '{}' to '{}' is restricted to the actor in column '{}'", what, from, rule.to, actor_col));
+        }
+    }
+    check_not_same_as(sm, rule, caller, record)
+}
+
+/// Separation of duties (`not_same_as`).
+pub fn check_not_same_as(
+    sm: &crate::model::StateMachine,
+    rule: &crate::model::StateTransition,
+    caller: &TransitionCaller<'_>,
+    record: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let mut columns = rule.not_same_as.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).peekable();
+    if columns.peek().is_none() {
+        return Ok(());
+    }
+    let from = record.get(&sm.field).and_then(Value::as_str).unwrap_or("");
+    let what = format!("{}state transition on '{}' from '{}' to '{}'", FORBIDDEN_PREFIX, sm.field, from, rule.to);
+    let claim = actor_claim(sm, rule);
+    let Some(caller_id) = resolve_caller_identity(caller, claim) else {
+        return Err(format!("{} enforces separation of duties (not_same_as), but caller claim '{}' is empty", what, claim));
+    };
+    for col in columns {
+        if record.get(col).and_then(record_value_as_identity).is_some_and(|actor| actor.eq_ignore_ascii_case(caller_id)) {
+            return Err(format!("{} violates separation of duties: caller cannot be the same as '{}'", what, col));
+        }
+    }
+    Ok(())
 }
 
 /// Transition requested by a patch.
@@ -932,7 +948,7 @@ fn lock_details(
 }
 
 /// A token issued for one record and target state signs nothing else.
-fn check_signature_scope(sig: &AppliedSignature, route: &str, id_raw: &str) -> Result<(), String> {
+pub(crate) fn check_signature_scope(sig: &AppliedSignature, route: &str, id_raw: &str) -> Result<(), String> {
     match &sig.scope {
         None if sig.bind_record => Err(format!(
             "{}Signature required (the token must name entity, record_id and to)",
@@ -947,7 +963,7 @@ fn check_signature_scope(sig: &AppliedSignature, route: &str, id_raw: &str) -> R
 
 /// Mark the signature token as used in the same transaction as the signed change. A second use,
 /// even a concurrent one on another replica, fails on the primary key.
-async fn consume_signature(
+pub(crate) async fn consume_signature(
     state: &AppState,
     tx: &mut (dyn crate::storage::traits::TxStore + '_),
     sig: &AppliedSignature,
@@ -1592,6 +1608,7 @@ pub async fn update_in_tx(
              }
 
              effects.touched_routes.extend(rolled_up);
+             crate::nocode::approval::sync(state, &mut *tx, table_schema, route, id_raw, actor_id).await?;
 
              // Written back by triggers (`then_set_parent`), audited there as TRIGGER_UPDATE.
              final_patch.extend(effects.parent_patch);

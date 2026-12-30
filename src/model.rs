@@ -453,6 +453,9 @@ pub struct StateTransition {
     /// Accepts an object or `true` (header only, no column).
     #[serde(default, deserialize_with = "de_require_reason", skip_serializing_if = "Option::is_none")]
     pub require_reason: Option<RequireReason>,
+    /// People who must agree before the record moves (see `nocode::approval`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::nocode::approval::Approval>,
 }
 
 /// `state_machine.transitions[].require_reason`.

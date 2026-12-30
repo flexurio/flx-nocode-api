@@ -867,15 +867,17 @@ impl DataStore for SqlStore {
         filter: Option<Filter>,
         patch: Value,
     ) -> anyhow::Result<u64> {
-        let (sql, params) = self.build_update(collection, filter.as_ref(), &patch)?;
-        let _ = self.inner.query_with_params(&sql, params).await?;
-        Ok(1)
+        let mut tx = self.begin_tx().await?;
+        let n = tx.update(collection, filter, patch).await?;
+        tx.commit().await?;
+        Ok(n)
     }
 
     async fn delete(&self, collection: &str, filter: Option<Filter>) -> anyhow::Result<u64> {
-        let (sql, params) = self.build_delete(collection, filter.as_ref())?;
-        let _ = self.inner.query_with_params(&sql, params).await?;
-        Ok(1)
+        let mut tx = self.begin_tx().await?;
+        let n = tx.delete(collection, filter).await?;
+        tx.commit().await?;
+        Ok(n)
     }
 
     async fn begin_tx(&self) -> anyhow::Result<Box<dyn TxStore>> {

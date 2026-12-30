@@ -1030,6 +1030,7 @@ async fn execute_single_action(
                         cs: None,
                         signature: crate::nocode::repositories::data_update_repo::SignatureHeader::Missing,
                         reason: Some(&run_reason),
+                        approved: false,
                     },
                 )
                 .map_err(|e| {
@@ -1183,6 +1184,9 @@ async fn execute_single_action(
                     .await
                     .map_err(|e| format!("failed to record audit trail for '{}': {}", route, e))?;
                 }
+
+                let key = crate::nocode::computed::record_id(schema, old);
+                crate::nocode::approval::sync(ctx.state, tx, schema, route, &key, Some(ctx.actor_id)).await?;
 
                 outcome.updated_rows += affected;
                 if !changed_any {

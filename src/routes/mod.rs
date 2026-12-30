@@ -585,6 +585,131 @@ async fn admin_run_schedule(
     }
 }
 
+// ── Approvals ─────────────────────────────────────────────────────────────────
+
+fn envelope(message: &str, total: usize, data: Value) -> HttpResponse {
+    HttpResponse::Ok().json(WebResponse { success: true, message: message.into(), total_data: total as i32, data })
+}
+
+/// The authenticated caller; `None` for an anonymous request (public route, `REQUIRE_AUTH=false`).
+fn caller_of(req: &HttpRequest) -> Option<crate::auth::Claims> {
+    use actix_web::HttpMessage;
+    req.extensions().get::<crate::auth::Claims>().cloned()
+}
+
+/// Tasks belong to people: without an identity there is nothing to list or answer.
+fn person_of(req: &HttpRequest) -> Result<crate::auth::Claims, Box<HttpResponse>> {
+    caller_of(req)
+        .filter(|c| !c.id.is_empty())
+        .ok_or_else(|| json_err(actix_web::http::StatusCode::UNAUTHORIZED, "Tasks need an authenticated caller").into())
+}
+
+async fn tasks_get(state: web::Data<AppState>, req: HttpRequest, query: web::Query<std::collections::HashMap<String, String>>) -> HttpResponse {
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    let number = |name: &str| query.get(name).and_then(|v| v.parse::<i64>().ok());
+    let limit = number("limit").unwrap_or(20).clamp(1, 100) as usize;
+    let entity = query.get("entity").map(String::as_str).filter(|s| !s.is_empty());
+    match crate::nocode::approval::inbox(&state, &claims, entity, number("after").unwrap_or(0), limit).await {
+        Ok((tasks, next)) => {
+            let total = tasks.len();
+            let mut res = envelope("Success", total, Value::Array(tasks));
+            if let Some(next) = next
+                && let Ok(v) = actix_web::http::header::HeaderValue::from_str(&next.to_string())
+            {
+                res.headers_mut().insert(actix_web::http::header::HeaderName::from_static("x-next-cursor"), v);
+            }
+            res
+        }
+        Err(e) => e.respond(),
+    }
+}
+
+async fn task_answer(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>, body: web::Json<crate::nocode::approval::Answer>) -> HttpResponse {
+    use crate::nocode::audit_trail;
+    use crate::nocode::repositories::data_update_repo::SignatureHeader;
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    let id = path.into_inner();
+    let (reason, request_id) = (audit_trail::extract_change_reason(&req), audit_trail::extract_request_id(&req));
+    let signature = audit_trail::extract_signature_token(&req).map(|t| crate::auth::verify_signature_token(&t));
+    let ctx = crate::nocode::approval::AnswerContext {
+        claims: &claims,
+        auth_token: req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
+        reason: reason.as_deref(),
+        request_id: request_id.as_deref(),
+        signature: match &signature {
+            None => SignatureHeader::Missing,
+            Some(Ok(sig)) => SignatureHeader::Valid(sig),
+            Some(Err(e)) => SignatureHeader::Invalid(e),
+        },
+    };
+    match crate::nocode::approval::answer(&state, id, &body, &ctx).await {
+        Ok(data) => {
+            crate::audit::write_audit(&crate::audit::AuditEntry {
+                at: chrono::Local::now().to_rfc3339(),
+                actor_id: claims.id.clone(),
+                action: "ANSWER",
+                route: "tasks",
+                id: Some(&id.to_string()),
+                ip: Some(crate::helpers::get_client_ip(&req).as_str()),
+            });
+            envelope("Answer recorded", 1, data)
+        }
+        Err(e) => e.respond(),
+    }
+}
+
+async fn delegations_get(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    match crate::nocode::approval::delegates(&state, &claims).await {
+        Ok(list) => envelope("Success", list.len(), Value::Array(list)),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn delegations_post(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::nocode::approval::NewDelegate>) -> HttpResponse {
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    match crate::nocode::approval::add_delegate(&state, &claims, &body).await {
+        Ok(row) => envelope("Delegation saved", 1, row),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn delegations_delete(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>) -> HttpResponse {
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    match crate::nocode::approval::revoke_delegate(&state, &claims, path.into_inner()).await {
+        Ok(()) => envelope("Delegation ended", 1, Value::Null),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn record_transitions(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let (route, id) = path.into_inner();
+    if let Err(r) = resolve(&state, &route) {
+        return *r;
+    }
+    match crate::nocode::approval::transitions(&state, caller_of(&req).as_ref(), &route, &id).await {
+        Ok(data) => envelope("Success", data["transitions"].as_array().map_or(0, Vec::len), data),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn record_approvals(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let (route, id) = path.into_inner();
+    if let Err(r) = resolve(&state, &route) {
+        return *r;
+    }
+    let claims = caller_of(&req);
+    if req.method() == actix_web::http::Method::POST
+        && let Err(e) = crate::nocode::approval::start(&state, claims.as_ref(), &route, &id).await
+    {
+        return e.respond();
+    }
+    match crate::nocode::approval::history(&state, claims.as_ref(), &route, &id).await {
+        Ok(rounds) => envelope("Success", rounds.len(), Value::Array(rounds)),
+        Err(e) => e.respond(),
+    }
+}
+
 // ── Public registration function ──────────────────────────────────────────────
 
 /// Register all routes — static (core) and dynamic (nocode) — on `cfg`.
@@ -707,6 +832,19 @@ pub fn configure_routes(
     );
     log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "audit_trail");
 
+    // ── Approval inbox. An entity named `tasks` keeps its own endpoint. ───────
+    for name in ["tasks", "approvals"] {
+        cfg.service(
+            web::scope(&format!("/{}", name))
+                .guard(actix_web::guard::fn_guard(move |_| registry::schema(name).is_none()))
+                .service(web::resource("").route(web::get().to(tasks_get)))
+                .service(web::resource("/delegations").route(web::get().to(delegations_get)).route(web::post().to(delegations_post)))
+                .service(web::resource("/delegations/{id}").route(web::delete().to(delegations_delete)))
+                .service(web::resource("/{id}").route(web::post().to(task_answer))),
+        );
+    }
+    log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "tasks | tasks/delegations");
+
     // ── Dynamic nocode routes (resolved per request from the registry) ────────
     // Specific prefixes first, then the two catch-alls.
     cfg.service(web::resource("/import/{route}").route(web::post().to(entity_import)));
@@ -719,6 +857,12 @@ pub fn configure_routes(
     cfg.service(web::resource("/generate/table/{route}").route(web::post().to(entity_generate_table)));
     cfg.service(web::resource("/generate/seed/{route}").route(web::post().to(entity_seed)));
     cfg.service(web::resource("/seed/{route}").route(web::post().to(entity_seed)));
+    cfg.service(web::resource("/{route}/{id}/transitions").route(web::get().to(record_transitions)));
+    cfg.service(
+        web::resource("/{route}/{id}/approvals")
+            .route(web::get().to(record_approvals))
+            .route(web::post().to(record_approvals)),
+    );
     cfg.service(
         web::resource("/{route}")
             .route(web::get().to(entity_get))

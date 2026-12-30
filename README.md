@@ -1876,6 +1876,58 @@ Any failure rolls back the whole transaction, so no other field from the same pa
 | Scheduler & `require_signature` | Cron jobs have no `X-Signature-Token`, so they can never execute a signed transition. |
 | Status written by `action_triggers` | Not checked: a trigger that sets the status of a record (`update`, `then_set_parent`) does not go through `state_machine`, so no `guard` runs. |
 
+### 11.3 Approvals (`approval`)
+
+A transition with `approval` is not taken by one person's `PUT`. The people named in its steps must agree first; the last answer moves the record.
+
+```json
+"transitions": [
+  { "from": "DRAFT", "to": "SUBMITTED", "roles": ["buyer"] },
+  { "from": "SUBMITTED", "to": "APPROVED", "not_same_as": ["created_by_id"],
+    "approval": {
+      "reject_to": "DRAFT",
+      "ignore_columns": ["notes"],
+      "steps": [
+        { "name": "head of department", "user_column": "head_id", "due_hours": 24 },
+        { "name": "finance", "roles": ["finance"], "when": "total > 10000000", "min": 2 },
+        { "name": "director", "roles": ["director"], "when": "total > 100000000" }
+      ]
+    } },
+  { "from": "SUBMITTED", "to": "DRAFT", "roles": ["buyer"], "require_reason": true }
+]
+```
+
+| Key | Meaning |
+|-----|---------|
+| `steps[].roles` / `user_column` | Who may answer: anyone with one of the roles, or the person whose id (`cs` with `"actor_claim": "cs"`) stands in this column. With both, either. |
+| `steps[].when` | [Expression](#14b-expression-language) over the columns of the record; the step is needed only where it holds. An empty column makes `total > 5` false, so make such columns required or use `coalesce`. |
+| `steps[].min` | Number of different people who must approve this step (default 1). |
+| `steps[].order` | Steps run one after another. Give several the same number to run them side by side. |
+| `steps[].due_hours` | Fills `due_at` of the task; select overdue tasks from `flx_approvals` in a schedule to send reminders. |
+| `reject_to` | State after a rejection. It needs a transition of its own, without `approval`, from the same state. |
+| `ignore_columns` | Columns and details that may change without starting again. |
+| `allow_same_person` | One person may answer several steps. By default everybody answers once. |
+
+**Endpoints**
+
+| Method & path | Purpose |
+|---------------|---------|
+| `GET /tasks?entity=&limit=&after=` | Open tasks the caller can answer, with their record. `X-Next-Cursor` holds the `after` of the next page. |
+| `POST /tasks/{id}` | `{ "decision": "approve" }` or `{ "decision": "reject", "note": "…" }`. A rejection needs a note. |
+| `GET /<route>/{id}/approvals` | All rounds of a record with their answers. |
+| `POST /<route>/{id}/approvals` | Open the tasks of a record that reached its state without the API (SQL, raw triggers, a new configuration). |
+| `GET /<route>/{id}/transitions` | Ways out of the current state: `allowed`, the `reason` if not, and what each one asks for (`missing_columns`, `require_reason`, `require_signature`, `approval`, `blocked_by`). |
+| `GET` / `POST /tasks/delegations`, `DELETE /tasks/delegations/{id}` | Let somebody else answer for you: `{ "delegate_id": 42, "until": "2027-01-31" }`, optionally `from`. |
+
+* Tasks open when the record enters the state, and belong to the content it had then. Any later change to the record or its lines starts the approval again. If the change is only noticed when somebody answers, the answer is refused with `409` and the code `document_changed`.
+* When no step applies, the transition is an ordinary one and its `roles` decide.
+* `roles` and `actor_column` of the transition are not asked from the approvers; `not_same_as`, `require_columns`, `require_signature` and `guard` hold as usual. With `require_signature` every approver signs. For a delegate, `not_same_as` holds for both people.
+* An approver needs `GET` access to the record, including its `row_scope`. `PUT` is not needed.
+* A delegation passes on the roles the person had when it was created, and ends at `until`.
+* The scheduler and `update_via_route` cannot take a transition that needs an approval.
+* A webhook with the event `on_approval` fires for every task that opens; `record.approval` describes it.
+* The tables are `flx_approvals`, `flx_approval_decisions` and `flx_approval_delegates`. If one of your entities is called `tasks`, use `/approvals` instead of `/tasks`.
+
 ---
 
 ## 11b. Scheduled jobs & time-based workflows (`schedules`)
@@ -2576,6 +2628,7 @@ For a route `<route>` listed in `routes.json` (each method requires `enable_meth
 |---------------|----------------|-------------|
 | `GET /<route>?col.op=value` | `get` | Filtered read (automatically embeds child records if `details[]` configured). |
 | `GET /<route>/{id}` | `get` | Read one record by primary key; `404` when it does not exist. See [§9.4](#94-reading-masterdetail-records-get). |
+| `GET /<route>/{id}/transitions` / `…/approvals` | `state_machine` | What the caller can do next, and the approval history. See [§11.3](#113-approvals-approval). |
 | `POST /<route>` | `post` | Create (multipart/form‑data; supports file uploads & atomic master‑detail items). Required fields use `*` suffix — see [§13](#required-fields--suffix). |
 | `PUT /<route>/{id}` | `put` | Update by id (synchronizes child detail records per `update_strategy`; executes `action_triggers`). |
 | `PATCH /<route>/{id}` | `put` | Partial update by id (updates only sent fields; executes `action_triggers` & writes audit trail). |
@@ -2600,6 +2653,7 @@ Core / system endpoints:
 | `POST /logout` | Revoke the current token. |
 | `POST /auth/verify-password` | Re-authenticate and obtain an `X-Signature-Token` for a signed transition. |
 | `POST /email/send` | Queue an e-mail (needs Redis and `EMAIL_CONSUMER_ENABLED`). |
+| `GET /tasks`, `POST /tasks/{id}` | Approval inbox and answers (see [§11.3](#113-approvals-approval)). |
 | `GET /audit_trail` | Query the structured audit trail (see [§11c](#11c-structured-audit-trail-audit_trail--get-audit_trail)). |
 | `GET /livez` / `GET /readyz` | Liveness (no dependencies) / readiness (database and Redis). |
 | `GET /healthz` | Health check: `{ "status": "ok", "db": "up\|down", "db_type": "…" }`. Returns `503` if the DB is unreachable. |

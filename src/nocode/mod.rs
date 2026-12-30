@@ -1,3 +1,4 @@
+pub mod approval;
 pub mod audit_trail;
 pub mod expr;
 pub mod foreign_key;

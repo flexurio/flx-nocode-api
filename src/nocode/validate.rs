@@ -263,7 +263,7 @@ pub const KNOWN_COLUMN_KEYS: &[&str] = &[
 /// Keys a `state_machine.transitions[]` object may contain (mirrors `model::StateTransition`).
 pub const KNOWN_TRANSITION_KEYS: &[&str] = &[
     "from", "to", "roles", "actor_column", "actor_claim", "not_same_as", "require_signature", "guard", "guards",
-    "require_columns", "require_reason",
+    "require_columns", "require_reason", "approval",
 ];
 
 /// Keys the `del` object may contain (mirrors `model::OperationDelete`).
@@ -704,8 +704,8 @@ fn lint_webhooks(report: &mut LintReport, route: &str, schema: &TableSchema) {
         if !(w.url.starts_with("http://") || w.url.starts_with("https://")) {
             report.error(route, format!("webhooks[{}].url '{}' must start with http:// or https://", i, w.url));
         }
-        if !matches!(w.event.as_str(), "on_create" | "on_update" | "on_delete" | "*") {
-            report.error(route, format!("webhooks[{}].event '{}' must be on_create, on_update, on_delete or *", i, w.event));
+        if !matches!(w.event.as_str(), "on_create" | "on_update" | "on_delete" | "on_approval" | "*") {
+            report.error(route, format!("webhooks[{}].event '{}' must be on_create, on_update, on_delete, on_approval or *", i, w.event));
         }
     }
 }
@@ -1244,7 +1244,7 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
             }
         }
     }
-    for e in crate::nocode::transition_guard::lint(schema) {
+    for e in crate::nocode::transition_guard::lint(schema).into_iter().chain(crate::nocode::approval::lint(schema)) {
         report.error(route, e);
     }
     for field in schema.del.allowed_when.keys() {
