@@ -81,6 +81,11 @@ jobs:
           IT_DB_TYPE: ${{ matrix.db }}
           IT_DB_URL: ${{ matrix.url }}
         run: cargo test --locked --test e2e_http -- --nocapture
+      - name: Run MySQL strict-mode regression tests
+        if: ${{ !cancelled() && matrix.db == 'mysql' }}
+        env:
+          FLX_TEST_MYSQL_URL: ${{ matrix.url }}
+        run: cargo test --locked --test mysql_strict_mode --test decimal_roundtrip -- --nocapture
 
   perf-smoke:
     name: k6 smoke (advisory until baseline is recorded)

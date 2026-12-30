@@ -1091,8 +1091,10 @@ async fn execute_single_action(
                     m
                 });
 
+                let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
                 // action_triggers on_update — same engine and audit as PUT.
                 if !schema.action_triggers.is_empty() {
+                    let env = crate::nocode::trigger_engine::RouteEnv::new(ctx.state, schema, None, 0);
                     let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
                         parent_table: table,
                         parent_pk: &pk_str,
@@ -1101,6 +1103,7 @@ async fn execute_single_action(
                         request_body: &request_body,
                         actor_id: Some(ctx.actor_id),
                         claims: None,
+                        env: Some(&env),
                     };
                     let executed = crate::nocode::trigger_engine::execute_triggers_audited(
                         ctx.state.db_type.clone(),
@@ -1116,7 +1119,13 @@ async fn execute_single_action(
                         outcome.triggers_executed += 1;
                         audit(ctx, "TRIGGER", &format!("{}:{}", route, trig_name), Some(&pk_str), None, json!({}));
                     }
+                    effects = env.into_effects();
                 }
+                outcome.touched_routes.append(&mut effects.touched_routes);
+                // Columns written back by `then_set_parent`: visible to webhooks and later actions,
+                // but already audited as TRIGGER_UPDATE.
+                let mut final_record = new_record.clone();
+                final_record.extend(effects.parent_patch);
 
                 // Entity webhooks subscribed to on_update.
                 if !schema.webhooks.is_empty() {
@@ -1127,7 +1136,7 @@ async fn execute_single_action(
                         "on_update",
                         &pk_str,
                         Some(ctx.actor_id),
-                        &new_record,
+                        &final_record,
                         Some(old),
                     )
                     .await
@@ -1155,7 +1164,7 @@ async fn execute_single_action(
                 outcome.updated_rows += affected;
                 if !changed_any {
                     outcome.last_old_record = Some(old.clone());
-                    outcome.last_new_record = new_record;
+                    outcome.last_new_record = final_record;
                     if outcome.primary_route.is_none() {
                         outcome.primary_route = Some(route.to_string());
                         outcome.primary_id = Some(pk_str.clone());

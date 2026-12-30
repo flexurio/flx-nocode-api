@@ -137,6 +137,13 @@ pub async fn invalidate_route(state: &AppState, route: &str) {
     crate::database::redis::bump_route_version(route, state.is_cachedb).await;
 }
 
+/// Invalidate every route written as a side effect of a request. Call after commit.
+pub async fn invalidate_routes(state: &AppState, routes: &[String]) {
+    for route in routes.iter().collect::<std::collections::BTreeSet<_>>() {
+        invalidate_route(state, route).await;
+    }
+}
+
 /// Simple cross-DB parameter type for binding values safely.
 #[derive(Debug, Clone)]
 pub enum DbParam {
@@ -201,7 +208,7 @@ pub trait DbTransaction: Send + Sync {
 /// Execute a parameterized SQL formula string within a generic TxStore transaction.
 /// This mirrors `execute_sql_formula_with_transaction` but targets the new storage abstraction.
 pub async fn execute_sql_formula_with_txstore(
-    tx: &mut Box<dyn crate::storage::traits::TxStore>,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
     sql: String,
     body: &serde_json::Value,
     route: &str,

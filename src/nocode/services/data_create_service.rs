@@ -181,6 +181,97 @@ pub async fn process_insert_request(
         };
     }
 
+    let prepared = prepare_insert(state, table_schema, route, &mut body, actor_id_opt.as_deref())?;
+
+    // 7. Execute Repository
+    let auth_token = req
+        .headers()
+        .get("Authorization")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string());
+
+    let change_reason = crate::nocode::audit_trail::extract_change_reason(req);
+    let request_id = crate::nocode::audit_trail::extract_request_id(req);
+    let actor_custom = claims_opt
+        .as_ref()
+        .map(|c| c.cs.as_str())
+        .filter(|s| !s.is_empty());
+    let audit_ctx = crate::nocode::audit_trail::AuditContext {
+        action: "POST",
+        actor_id: actor_id_opt.as_deref().unwrap_or("0"),
+        actor_custom,
+        reason: change_reason.as_deref(),
+        request_id: request_id.as_deref(),
+    };
+
+    let insert_req = data_create_repo::InsertRequest {
+        route,
+        auth_token: auth_token.as_deref(),
+        claims: claims_opt.as_ref(),
+        audit_ctx,
+        depth: 0,
+    };
+
+    // A `columns[].function` id is MAX(id)+1 read inside the transaction; on MySQL (REPEATABLE READ,
+    // non-locking read) two concurrent creates can compute the same number and the loser fails on the
+    // primary key. Retry with a fresh transaction (re-reading MAX) instead of answering 409.
+    let generated_id = !prepared.function_id_split.is_empty();
+    let mut attempt = 0u32;
+    let insert_result = loop {
+        attempt += 1;
+        let r = data_create_repo::perform_insert(state, table_schema, &body, prepared.clone(), &insert_req).await;
+        match &r {
+            Err(e) if attempt < 8
+                && ((generated_id && is_generated_id_collision(e, &table_schema.table)) || is_retryable_tx_failure(e)) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5 * attempt as u64)).await;
+                continue;
+            }
+            _ => break r,
+        }
+    };
+    match insert_result
+    {
+        Ok(outcome) => {
+            // Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
+            crate::database::state::invalidate_route(state, route).await;
+            crate::database::state::invalidate_routes(state, &outcome.touched_routes).await;
+
+            // Audit Log
+            if let Some(actor) = &actor_id_opt {
+                let ip_opt = get_client_ip(req);
+
+                crate::audit::write_audit(&crate::audit::AuditEntry {
+                    at: Local::now().to_rfc3339(),
+                    actor_id: actor.clone(),
+                    action: "POST",
+                    route,
+                    id: None,
+                    ip: Some(ip_opt.as_str()),
+                });
+            }
+
+            Ok(WebResponse {
+                success: true,
+                message: "Data inserted successfully".to_string(),
+                total_data: 1,
+                data: Value::Object(outcome.data),
+            })
+        }
+        Err(e) => Err(err(e)),
+    }
+}
+
+/// Validate `body` against the route's `post` rules and turn it into bound column values, FK checks
+/// and detail batches. Pure in-memory work: nothing here touches the database.
+#[allow(clippy::collapsible_if)]
+fn prepare_insert(
+    state: &AppState,
+    table_schema: &TableSchema,
+    route: &str,
+    body: &mut Value,
+    actor_id: Option<&str>,
+) -> Result<data_create_repo::PreparedInsert, WebResponse> {
     // 3. Validate Table Existence
     if table_schema.table.is_empty() {
         return Err(err(format!(
@@ -269,8 +360,6 @@ pub async fn process_insert_request(
         })
         .collect();
 
-    let mut insert_columns: Vec<&str> = filtered_columns.iter().map(|c| c.name.as_str()).collect();
-
     // explicit id check
     if let Some(col) = table_schema
         .columns
@@ -278,7 +367,6 @@ pub async fn process_insert_request(
         .find(|c| c.name == "id" && !c.auto_increment)
     {
         if !post_column_names.contains("id") {
-            insert_columns.push("id");
             filtered_columns.push(col);
         }
     }
@@ -308,7 +396,7 @@ pub async fn process_insert_request(
             if string_formula.contains('=') {
                 isformula = true;
                 let rhs = string_formula.replace(&format!("{}=", col.name), "");
-                let (frag, params) = build_formula_value_service(&rhs, &body);
+                let (frag, params) = build_formula_value_service(&rhs, body);
                 insert_fields.push((
                     col.name.clone(),
                     InsertValue::RawWithParams { sql: frag, params },
@@ -445,7 +533,7 @@ pub async fn process_insert_request(
     }
 
     // Inject created_by_id when actor is known and the column exists on the table.
-    if let Some(actor_id) = &actor_id_opt {
+    if let Some(actor_id) = actor_id {
         if let Some(col) = table_schema
             .columns
             .iter()
@@ -455,9 +543,6 @@ pub async fn process_insert_request(
                 let (insert_val, json_val) = audit_actor_value(col, actor_id);
                 doc_map.insert("created_by_id".into(), json_val);
                 insert_fields.push(("created_by_id".into(), insert_val));
-                if !insert_columns.contains(&"created_by_id") {
-                    insert_columns.push("created_by_id");
-                }
             }
         }
     }
@@ -509,7 +594,7 @@ pub async fn process_insert_request(
                     detail_insert_cols.push("created_at".to_string());
                 }
                 if created_by_col.is_some()
-                    && actor_id_opt.is_some()
+                    && actor_id.is_some()
                     && !detail_insert_cols.contains(&"created_by_id".to_string())
                 {
                     detail_insert_cols.push("created_by_id".to_string());
@@ -595,7 +680,7 @@ pub async fn process_insert_request(
                             continue;
                         }
                         if col_name == "created_by_id"
-                            && let (Some(col_def), Some(actor_id)) = (created_by_col, actor_id_opt.as_deref())
+                            && let (Some(col_def), Some(actor_id)) = (created_by_col, actor_id)
                         {
                             let (insert_val, json_val) = audit_actor_value(col_def, actor_id);
                             item_resp_map.insert(col_name.clone(), json_val);
@@ -726,90 +811,69 @@ pub async fn process_insert_request(
         }
     }
 
-    // 7. Execute Repository
-    let auth_token = req
-        .headers()
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
+    Ok(data_create_repo::PreparedInsert {
+        insert_fields,
+        doc_map,
+        fk_checks,
+        function_id_split,
+        details: prepared_details,
+    })
+}
 
-    let change_reason = crate::nocode::audit_trail::extract_change_reason(req);
-    let request_id = crate::nocode::audit_trail::extract_request_id(req);
-    let actor_custom = claims_opt
-        .as_ref()
-        .map(|c| c.cs.as_str())
-        .filter(|s| !s.is_empty());
-    let audit_ctx = crate::nocode::audit_trail::AuditContext {
-        action: "POST",
-        actor_id: actor_id_opt.as_deref().unwrap_or("0"),
-        actor_custom,
-        reason: change_reason.as_deref(),
-        request_id: request_id.as_deref(),
-    };
+/// A record created on behalf of a trigger (`create_via_route`).
+pub struct RouteCreate<'a> {
+    pub route: &'a str,
+    /// Apply the caller's `rules.json` access and `allowed_fields` for `POST /<route>`.
+    pub as_caller: bool,
+    pub actor_id: Option<&'a str>,
+    pub request: data_create_repo::InsertRequest<'a>,
+}
 
-    // A `columns[].function` id is MAX(id)+1 read inside the transaction; on MySQL (REPEATABLE READ,
-    // non-locking read) two concurrent creates can compute the same number and the loser fails on the
-    // primary key. Retry with a fresh transaction (re-reading MAX) instead of answering 409.
-    let generated_id = !function_id_split.is_empty();
-    let mut attempt = 0u32;
-    let insert_result = loop {
-        attempt += 1;
-        let r = data_create_repo::perform_insert(
-            state,
-            table_schema,
-            &body,
-            &insert_columns,
-            &filtered_columns,
-            insert_fields.clone(),
-            doc_map.clone(),
-            fk_checks.clone(),
-            function_id_split.clone(),
-            prepared_details.clone(),
-            route,
-            auth_token.clone(),
-            claims_opt.as_ref(),
-            audit_ctx.clone(),
-        )
-        .await;
-        match &r {
-            Err(e) if attempt < 8
-                && ((generated_id && is_generated_id_collision(e, &table_schema.table)) || is_retryable_tx_failure(e)) =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(5 * attempt as u64)).await;
-                continue;
-            }
-            _ => break r,
+/// Same rules as `POST /<route>`, inside a transaction the caller owns (and rolls back on `Err`).
+/// The returned record is the stored row, so DB defaults and columns stamped by the route's own
+/// `on_create` triggers are visible.
+pub async fn create_in_tx(
+    state: &AppState,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    table_schema: &TableSchema,
+    mut body: Value,
+    create: &RouteCreate<'_>,
+) -> Result<data_create_repo::InsertOutcome, String> {
+    let route = create.route;
+    if create.as_caller {
+        if !table_schema.post.enable_method {
+            return Err(format!("Forbidden: POST is disabled for '{}'", route));
         }
-    };
-    match insert_result
-    {
-        Ok((msg, _count, inserted_data)) => {
-            // Invalidate cached GET pages (L1 + L2) in O(1) via the route version.
-            crate::database::state::invalidate_route(state, route).await;
-
-            // Audit Log
-            if let Some(actor) = &actor_id_opt {
-                let ip_opt = get_client_ip(req);
-
-                crate::audit::write_audit(&crate::audit::AuditEntry {
-                    at: Local::now().to_rfc3339(),
-                    actor_id: actor.clone(),
-                    action: "POST",
-                    route,
-                    id: None,
-                    ip: Some(ip_opt.as_str()),
-                });
-            }
-
-            Ok(WebResponse {
-                success: true,
-                message: msg,
-                total_data: 1,
-                data: inserted_data,
-            })
+        if state.require_auth && !state.is_public_route(route) {
+            let claims = create
+                .request
+                .claims
+                .ok_or_else(|| format!("Forbidden: '{}' requires an authenticated caller", route))?;
+            crate::auth::check_create_access(claims, route, &body).map_err(|e| format!("Forbidden: {}", e))?;
         }
-        Err(e) => Err(err(e)),
     }
+    if let Some(map) = body.as_object_mut() {
+        enforce_initial_state(table_schema, map)?;
+    }
+    let prepared = prepare_insert(state, table_schema, route, &mut body, create.actor_id).map_err(|e| e.message)?;
+    let mut outcome = data_create_repo::insert_in_tx(state, &mut *tx, table_schema, &body, prepared, &create.request).await?;
+
+    let Some(id) = outcome.data.get("id").filter(|v| !v.is_null()).cloned() else { return Ok(outcome) };
+    let id_type = table_schema.columns.iter().find(|c| c.name == "id").map(|c| c.type_data.as_str()).unwrap_or("");
+    let sql = crate::database::state::rehydrate_placeholders(
+        &format!("SELECT * FROM {} WHERE id = ?", table_schema.table),
+        state.db_type.as_str(),
+    );
+    let rows = tx
+        .raw_sql(&sql, vec![crate::nocode::pk_utils::dbparam_from_value_and_type(&id, id_type)])
+        .await
+        .map_err(|e| format!("Error reading created record: {}", e))?;
+    if let Some(Value::Object(row)) = rows.into_iter().next() {
+        // Encrypted columns keep the plaintext, as in the POST response.
+        let encrypted = |k: &str| table_schema.columns.iter().any(|c| c.encrypt && c.name == k);
+        outcome.data.extend(row.into_iter().filter(|(k, _)| !encrypted(k)));
+    }
+    Ok(outcome)
 }
 
 // Validation helper (duplicated from repo/helper logic because it needs body access)

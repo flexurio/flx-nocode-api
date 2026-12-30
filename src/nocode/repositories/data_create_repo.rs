@@ -1,6 +1,4 @@
-use actix_web::web;
 use serde_json::Value;
-use std::sync::Arc;
 
 use crate::AppState;
 use crate::database::state::DbParam;
@@ -27,7 +25,7 @@ pub struct PreparedDetailBatch {
 /// Batch validate foreign keys in a single query for better performance (optimization)
 /// This replaces N sequential DB queries with 1 UNION ALL query
 pub async fn validate_foreign_keys_batch(
-    state: &web::Data<AppState>,
+    state: &AppState,
     // Run inside the write transaction when given (SQL backends): the check and
     // the INSERT then see the same snapshot and no round-trip is spent on a
     // separate pooled connection.
@@ -135,7 +133,7 @@ pub async fn validate_foreign_keys_batch(
 
 /// Batch unique constraint validation to avoid N+1 queries
 async fn validate_unique_constraints_batch(
-    state: &web::Data<AppState>,
+    state: &AppState,
     tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
     table: &str,
     indexes: &[Index],
@@ -420,10 +418,10 @@ async fn fetch_next_number_from_endpoint(
 /// that shares the given prefix and incrementing its numeric suffix (`MAX(id)+1`).
 ///
 /// `len_id` is the width of the numeric suffix (e.g. `000ID` -> 3). For SQL backends the lookup
-/// runs inside the open transaction (`tx_opt`) so concurrent inserts stay consistent.
+/// runs inside the open transaction (`tx`) so concurrent inserts stay consistent.
 async fn query_next_number_from_max(
-    state: &web::Data<AppState>,
-    tx_opt: &mut Option<Box<dyn crate::storage::traits::TxStore>>,
+    state: &AppState,
+    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
     table: &str,
     id_prefix: &str,
     len_id: usize,
@@ -450,8 +448,7 @@ async fn query_next_number_from_max(
             _ => "0".to_string(),
         }
     } else {
-        let tx = tx_opt
-            .as_mut()
+        let tx = tx
             .ok_or_else(|| "Transaction not available for ID generation".to_string())?;
         match tx.query(&q_max).await {
             Ok(rows) if !rows.is_empty() => rows[0]
@@ -471,561 +468,488 @@ async fn query_next_number_from_max(
     Ok(current_num + 1)
 }
 
-// Suppress too_many_arguments as refactoring this signature affects many calls
-// Suppress too_many_arguments as refactoring this signature affects many calls
-#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
-pub async fn perform_insert(
-    state: &web::Data<AppState>,
-    table_schema: &Arc<TableSchema>,
+/// Column values, FK checks and detail batches of one record, computed in memory
+/// before any transaction is touched.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedInsert {
+    pub insert_fields: Vec<(String, InsertValue)>,
+    pub doc_map: serde_json::Map<String, Value>,
+    pub fk_checks: Vec<(String, String, String, String, String)>,
+    pub function_id_split: Vec<String>,
+    pub details: Vec<PreparedDetailBatch>,
+}
+
+/// Who is creating the record and through which route.
+#[derive(Clone)]
+pub struct InsertRequest<'a> {
+    pub route: &'a str,
+    pub auth_token: Option<&'a str>,
+    pub claims: Option<&'a crate::auth::Claims>,
+    pub audit_ctx: crate::nocode::audit_trail::AuditContext<'a>,
+    /// Nesting level of `create_via_route` (0 = the HTTP request itself).
+    pub depth: usize,
+}
+
+/// Result of an insert.
+#[derive(Debug, Default)]
+pub struct InsertOutcome {
+    /// The created record (generated id, details, trigger write-backs).
+    pub data: serde_json::Map<String, Value>,
+    /// Other routes written by its triggers; their caches must be invalidated after commit.
+    pub touched_routes: Vec<String>,
+}
+
+fn record_id_string(doc: &serde_json::Map<String, Value>) -> String {
+    match doc.get("id") {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    }
+}
+
+/// Build the custom id described by the `id` column's `function` tokens, taking the running
+/// number from `function_endpoint`, `flx_sequences` (SQL) or MAX(id)+1 (MongoDB, `tx` = None).
+async fn generate_custom_id(
+    state: &AppState,
+    tx: Option<&mut (dyn crate::storage::traits::TxStore + '_)>,
+    table_schema: &TableSchema,
     body: &Value,
-    _insert_columns: &[&str],
-    _filtered_columns: &[&Column],
-    mut insert_fields: Vec<(String, InsertValue)>,
-    mut doc_map: serde_json::Map<String, Value>,
-    fk_checks: Vec<(String, String, String, String, String)>,
-    function_id_split: Vec<String>,
-    mut prepared_details: Vec<PreparedDetailBatch>,
-    route: &str,
-    auth_token: Option<String>,
-    claims: Option<&crate::auth::Claims>,
-    audit_ctx: crate::nocode::audit_trail::AuditContext<'_>,
-) -> Result<(String, i64, Value), String> {
-    // Begin the transaction first (SQL backends): FK/unique validation, id
-    // generation and the INSERT all run on the same connection and snapshot.
-    let mut tx_opt: Option<Box<dyn crate::storage::traits::TxStore>> = None;
-    if state.db_type != DbType::Mongodb {
-        match state.store.begin_tx().await {
-            Ok(t) => tx_opt = Some(t),
-            Err(err) => return Err(format!("Error starting transaction: {}", err)),
+    function_id_split: &[String],
+    auth_token: Option<&str>,
+) -> Result<String, String> {
+    // Resolve optional sequence endpoint configured on the id column. When set, the
+    // numeric `ID` token is fetched from this endpoint instead of MAX(id)+1.
+    let id_col = table_schema.columns.iter().find(|c| c.name == "id");
+    let seq_endpoint = id_col
+        .map(|c| c.function_endpoint.clone())
+        .filter(|s| !s.trim().is_empty());
+    let function_endpoint_path = id_col
+        .map(|c| c.function_endpoint_path.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "data".to_string());
+
+    // Build parts without leading slash; join with '/'
+    let mut parts: Vec<String> = Vec::new();
+    // Position and width of the running number, e.g. 000ID/CC/2026/06 -> 0, 3
+    let mut loc_id: usize = 0;
+    let mut len_id: usize = 0;
+
+    for (i_urut, token) in function_id_split.iter().enumerate() {
+        if token == "%Y" {
+            parts.push(chrono::Utc::now().format("%Y").to_string());
+        } else if token == "%m" {
+            parts.push(chrono::Utc::now().format("%m").to_string());
+        } else if token == "%d" {
+            parts.push(chrono::Utc::now().format("%d").to_string());
+        } else if token == "%mROMAWI" {
+            let m = chrono::Utc::now().format("%m").to_string();
+            let roman = match m.as_str() {
+                "01" => "I",
+                "02" => "II",
+                "03" => "III",
+                "04" => "IV",
+                "05" => "V",
+                "06" => "VI",
+                "07" => "VII",
+                "08" => "VIII",
+                "09" => "IX",
+                "10" => "X",
+                "11" => "XI",
+                "12" => "XII",
+                _ => "",
+            };
+            parts.push(roman.to_string());
+        } else if token.contains("ID") {
+            loc_id = i_urut;
+            // Numeric suffix with zero-padding based on token, e.g. 000ID -> width 3
+            len_id = token.replace("ID", "").len();
+        } else if token.starts_with('{') && token.ends_with('}') {
+            // Placeholder, likely {request.field}
+            let key = token.trim_start_matches('{').trim_end_matches('}');
+            if let Some(stripped) = key.strip_prefix("request.") {
+                let val = body
+                    .get(stripped)
+                    .map(|v| v.to_string().replace('"', "").replace("null", ""))
+                    .unwrap_or_default();
+                if !val.is_empty() {
+                    parts.push(val);
+                }
+            }
+        } else if !token.is_empty() {
+            // literal segment
+            parts.push(token.clone());
         }
     }
 
-    // Batch validate all foreign keys in one query (inside the transaction).
-    if let Err(e) = validate_foreign_keys_batch(state, tx_opt.as_deref_mut(), &fk_checks).await {
-        if let Some(tx) = tx_opt { let _ = tx.rollback().await; }
-        return Err(e);
-    }
+    let id_prefix = parts.join("/"); // e.g. CC/2026/06
+    let table = table_schema.table.as_str();
+    let next_num: i64 = if let Some(function_endpoint) = &seq_endpoint {
+        // Get the running number from the configured endpoint (no fallback).
+        fetch_next_number_from_endpoint(function_endpoint, &function_endpoint_path, &id_prefix, body, auth_token).await?
+    } else if let Some(tx) = tx {
+        // Atomic counter in flx_sequences (row-locked UPDATE). The first use
+        // of a prefix is seeded from the legacy MAX(id) so numbering continues.
+        let scope = crate::nocode::sequences::id_scope(table, &id_prefix);
+        match crate::nocode::sequences::try_increment(&mut *tx, &scope)
+            .await
+            .map_err(|e| format!("Sequence error: {}", e))?
+        {
+            Some(v) => v,
+            None => {
+                let legacy_next = query_next_number_from_max(state, Some(&mut *tx), table, &id_prefix, len_id).await?;
+                crate::nocode::sequences::seed_and_take(&mut *tx, state.db_type.as_str(), &scope, legacy_next - 1)
+                    .await
+                    .map_err(|e| format!("Sequence error: {}", e))?
+            }
+        }
+    } else {
+        // MongoDB: no transaction, legacy MAX+1 lookup.
+        query_next_number_from_max(state, None, table, &id_prefix, len_id).await?
+    };
 
-    // Batch validate unique constraints when all indexed columns are present.
-    // The database unique index remains the final guard (a concurrent insert
-    // between this check and the INSERT surfaces as a 409 via error mapping).
-    if let Err(e) = validate_unique_constraints_batch(
+    parts.insert(loc_id.min(parts.len()), format!("{:0width$}", next_num, width = len_id));
+    Ok(parts.join("/"))
+}
+
+/// Create one record in its own transaction (`POST /<route>`).
+pub async fn perform_insert(
+    state: &AppState,
+    table_schema: &TableSchema,
+    body: &Value,
+    prepared: PreparedInsert,
+    req: &InsertRequest<'_>,
+) -> Result<InsertOutcome, String> {
+    if state.db_type == DbType::Mongodb {
+        return insert_mongo(state, table_schema, body, prepared, req).await;
+    }
+    let mut tx = state
+        .store
+        .begin_tx()
+        .await
+        .map_err(|e| format!("Error starting transaction: {}", e))?;
+    match insert_in_tx(state, &mut *tx, table_schema, body, prepared, req).await {
+        Ok(outcome) => {
+            tx.commit()
+                .await
+                .map_err(|e| format!("Error committing transaction: {}", e))?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+async fn insert_mongo(
+    state: &AppState,
+    table_schema: &TableSchema,
+    body: &Value,
+    prepared: PreparedInsert,
+    req: &InsertRequest<'_>,
+) -> Result<InsertOutcome, String> {
+    let PreparedInsert { mut doc_map, fk_checks, function_id_split, details, .. } = prepared;
+    validate_foreign_keys_batch(state, None, &fk_checks).await?;
+    validate_unique_constraints_batch(
         state,
-        tx_opt.as_deref_mut(),
+        None,
         &table_schema.table,
         &table_schema.indexes,
         &table_schema.columns,
         body,
     )
-    .await
-    {
-        if let Some(tx) = tx_opt { let _ = tx.rollback().await; }
-        return Err(e);
+    .await?;
+    if !function_id_split.is_empty() {
+        let id = generate_custom_id(state, None, table_schema, body, &function_id_split, req.auth_token).await?;
+        doc_map.insert("id".to_string(), Value::String(id));
     }
 
-    // Handle Custom ID Generation if needed
+    let returned_val = state
+        .store
+        .insert(&table_schema.table, Value::Object(doc_map.clone()))
+        .await
+        .map_err(|e| format!("Error NCO-POST (mongo): {}", e))?;
+    if returned_val != Value::Null && !doc_map.contains_key("id") {
+        doc_map.insert("id".to_string(), returned_val);
+    }
+    let header_id = doc_map.get("id").cloned().unwrap_or(Value::Null);
+
+    for mut batch in details {
+        for resp in &mut batch.response_items {
+            resp.insert(batch.foreign_key_column.clone(), header_id.clone());
+            state
+                .store
+                .insert(&batch.target_table, Value::Object(resp.clone()))
+                .await
+                .map_err(|e| format!("Error inserting detail (mongo): {}", e))?;
+        }
+        doc_map.insert(
+            batch.field,
+            Value::Array(batch.response_items.into_iter().map(Value::Object).collect()),
+        );
+    }
+    Ok(InsertOutcome { data: doc_map, touched_routes: Vec::new() })
+}
+
+/// The whole SQL create pipeline of a route inside a transaction the caller owns: FK / unique
+/// checks, custom id, `validate_data`, pre/post-process, `details[]`, `on_create` triggers,
+/// webhooks and audit trail. Never commits or rolls back: on `Err` the caller must roll back.
+pub async fn insert_in_tx(
+    state: &AppState,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    table_schema: &TableSchema,
+    body: &Value,
+    prepared: PreparedInsert,
+    req: &InsertRequest<'_>,
+) -> Result<InsertOutcome, String> {
+    let PreparedInsert { mut insert_fields, mut doc_map, fk_checks, function_id_split, details } = prepared;
+    let InsertRequest { route, auth_token, claims, audit_ctx, depth } = req;
+    let (route, auth_token, claims) = (*route, *auth_token, *claims);
+
+    // Batch validate all foreign keys in one query (inside the transaction).
+    validate_foreign_keys_batch(state, Some(&mut *tx), &fk_checks).await?;
+
+    // Batch validate unique constraints when all indexed columns are present.
+    // The database unique index remains the final guard (a concurrent insert
+    // between this check and the INSERT surfaces as a 409 via error mapping).
+    validate_unique_constraints_batch(
+        state,
+        Some(&mut *tx),
+        &table_schema.table,
+        &table_schema.indexes,
+        &table_schema.columns,
+        body,
+    )
+    .await?;
+
     if !function_id_split.is_empty() {
-        // Resolve optional sequence endpoint configured on the id column. When set, the
-        // numeric `ID` token is fetched from this endpoint instead of MAX(id)+1.
-        let id_col = table_schema.columns.iter().find(|c| c.name == "id");
-        let seq_endpoint = id_col
-            .map(|c| c.function_endpoint.clone())
-            .filter(|s| !s.trim().is_empty());
-        let function_endpoint_path = id_col
-            .map(|c| c.function_endpoint_path.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "data".to_string());
-
-        // Build parts without leading slash; join with '/'
-        let mut parts: Vec<String> = Vec::new();
-        // lokasi urutan ID ada dimana
-        let mut loc_id: usize = 0;
-        let mut len_id: usize = 0;
-
-        // 000ID/CC/2026/06
-        // part = ['CC', '2026', '06']
-
-        for (i_urut, token) in function_id_split.iter().enumerate() {
-            if token == "%Y" {
-                parts.push(chrono::Utc::now().format("%Y").to_string());
-            } else if token == "%m" {
-                parts.push(chrono::Utc::now().format("%m").to_string());
-            } else if token == "%d" {
-                parts.push(chrono::Utc::now().format("%d").to_string());
-            } else if token == "%mROMAWI" {
-                let m = chrono::Utc::now().format("%m").to_string();
-                let roman = match m.as_str() {
-                    "01" => "I",
-                    "02" => "II",
-                    "03" => "III",
-                    "04" => "IV",
-                    "05" => "V",
-                    "06" => "VI",
-                    "07" => "VII",
-                    "08" => "VIII",
-                    "09" => "IX",
-                    "10" => "X",
-                    "11" => "XI",
-                    "12" => "XII",
-                    _ => "",
-                };
-                parts.push(roman.to_string());
-            } else if token.contains("ID") {
-                loc_id = i_urut;
-                // Numeric suffix with zero-padding based on token, e.g. 000ID -> width 3
-                let s_append = token.replace("ID", "");
-                len_id = s_append.len();
-            } else if token.starts_with('{') && token.ends_with('}') {
-                // Placeholder, likely {request.field}
-                let key = token.trim_start_matches('{').trim_end_matches('}');
-                if let Some(stripped) = key.strip_prefix("request.") {
-                    let val = body
-                        .get(stripped)
-                        .map(|v| v.to_string().replace('"', "").replace("null", ""))
-                        .unwrap_or_default();
-                    if !val.is_empty() {
-                        parts.push(val);
-                    }
-                }
-            } else if !token.is_empty() {
-                // literal segment
-                parts.push(token.clone());
-            }
-        }
-
-        let id_prefix = parts.join("/");
-        // id_prefix = CC/2026/06
-        let next_num: i64 = if let Some(function_endpoint) = &seq_endpoint {
-            // Get the running number from the configured endpoint (no fallback).
-            // 0009/CC/2026/06
-            fetch_next_number_from_endpoint(
-                function_endpoint,
-                &function_endpoint_path,
-                &id_prefix,
-                body,
-                auth_token.as_deref(),
-            )
-            .await?
-        } else if let Some(tx) = tx_opt.as_mut() {
-            // Atomic counter in flx_sequences (row-locked UPDATE). The first use
-            // of a prefix is seeded from the legacy MAX(id) so numbering continues.
-            let scope = crate::nocode::sequences::id_scope(&table_schema.table, &id_prefix);
-            match crate::nocode::sequences::try_increment(&mut **tx, &scope).await {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    let legacy_next =
-                        query_next_number_from_max(state, &mut tx_opt, &table_schema.table, &id_prefix, len_id).await?;
-                    let tx = tx_opt.as_mut().ok_or_else(|| "Transaction not available".to_string())?;
-                    crate::nocode::sequences::seed_and_take(&mut **tx, state.db_type.as_str(), &scope, legacy_next - 1)
-                        .await
-                        .map_err(|e| format!("Sequence error: {}", e))?
-                }
-                Err(e) => {
-                    if let Some(tx) = tx_opt { let _ = tx.rollback().await; }
-                    return Err(format!("Sequence error: {}", e));
-                }
-            }
-        } else {
-            // MongoDB: no transaction, legacy MAX+1 lookup.
-            query_next_number_from_max(state, &mut tx_opt, &table_schema.table, &id_prefix, len_id)
-                .await?
-        };
-
-        let next_str = format!("{:0width$}", next_num, width = len_id);
-        // sisipkan next_str ke parts index loc_id
-        if loc_id != usize::MAX {
-            parts.insert(loc_id, next_str);
-        }
-
-        let id = parts.join("/");
-        // after building from tokens, bind id into params and AST fields
-        doc_map.insert("id".to_string(), serde_json::json!(id.clone()));
+        let id = generate_custom_id(state, Some(&mut *tx), table_schema, body, &function_id_split, auth_token).await?;
+        doc_map.insert("id".to_string(), Value::String(id.clone()));
         insert_fields.push(("id".to_string(), InsertValue::Param(DbParam::Str(id))));
     }
 
-    // For MongoDB, directly insert JSON doc without SQL; for SQL, compile INSERT
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
 
-    if state.db_type == DbType::Mongodb {
-        let doc_json = Value::Object(doc_map.clone());
-        match state.store.insert(&table_schema.table, doc_json).await {
-            Ok(returned_val) => {
-                let mut final_doc = doc_map;
-                if returned_val != Value::Null && !final_doc.contains_key("id") {
-                    final_doc.insert("id".to_string(), returned_val.clone());
-                }
-                let header_id = final_doc.get("id").cloned().unwrap_or(Value::Null);
+    // VALIDATE_DATA (API based)
+    if table_schema.post.validate_data.starts_with("API:") {
+        crate::nocode::validate::validate_api_formula(&table_schema.post.validate_data, body, auth_token, claims).await?;
+    }
 
-                // Insert details in MongoDB
-                for batch in &mut prepared_details {
-                    for resp in &mut batch.response_items {
-                        resp.insert(batch.foreign_key_column.clone(), header_id.clone());
-                        let detail_json = Value::Object(resp.clone());
-                        let _ = state
-                            .store
-                            .insert(&batch.target_table, detail_json)
-                            .await
-                            .map_err(|e| format!("Error inserting detail (mongo): {}", e))?;
-                    }
-                    final_doc.insert(
-                        batch.field.clone(),
-                        Value::Array(
-                            batch
-                                .response_items
-                                .iter()
-                                .cloned()
-                                .map(Value::Object)
-                                .collect(),
-                        ),
-                    );
-                }
-
-                Ok((
-                    "Data inserted successfully".to_string(),
-                    1,
-                    Value::Object(final_doc),
-                ))
-            }
-            Err(e) => Err(format!("Error NCO-POST (mongo): {}", e)),
-        }
-    } else {
-        // Try to include RETURNING id when supported
-        let returning_cols: Vec<&str> = vec!["id"]; // core id fetch
-        let attempt =
-            ds.preview_insert_with_returning(&table_schema.table, &insert_fields, &returning_cols);
-
-        let mut tx = match tx_opt {
-            Some(t) => t,
-            None => return Err("Transaction not available for insert".to_string()),
+    // VALIDATE_DATA (SQL based)
+    if table_schema.post.validate_data.contains("SQL:") {
+        let (built_sql, params) = crate::database::state::build_sql_and_params_from_formula_with_claims(
+            &table_schema.post.validate_data,
+            body,
+            claims,
+        )
+        .map_err(|e| format!("Error building validation SQL: {}", e))?;
+        let rows = tx
+            .raw_sql(&built_sql, params)
+            .await
+            .map_err(|e| format!("Error validating data: {}", e))?;
+        let Some(row) = rows.first() else {
+            return Err("Validation data from table is empty. Please contact your administrator".to_string());
         };
-
-        // Execute VALIDATE_DATA (API based) if exists
-        if table_schema.post.validate_data.starts_with("API:") {
-            if let Err(e) = crate::nocode::validate::validate_api_formula(
-                &table_schema.post.validate_data,
-                body,
-                auth_token.as_deref(),
-                claims,
-            )
-            .await
-            {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
-        }
-
-        // Execute VALIDATE_DATA (SQL based) if exists
-        if table_schema.post.validate_data.contains("SQL:") {
-            match crate::database::state::build_sql_and_params_from_formula_with_claims(
-                &table_schema.post.validate_data,
-                body,
-                claims,
-            ) {
-                Ok((built_sql, params)) => match tx.raw_sql(&built_sql, params).await {
-                    Ok(row) => {
-                        if !row.is_empty() {
-                            let is_valid = crate::helpers::validation_row_is_truthy(&row[0]).unwrap_or(false);
-                            if !is_valid {
-                                let _ = tx.rollback().await;
-                                return Err("Validation data from table is not valid. Please contact your administrator".to_string());
-                            }
-                        } else {
-                            let _ = tx.rollback().await;
-                            return Err("Validation data from table is empty. Please contact your administrator".to_string());
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.rollback().await;
-                        return Err(format!("Error validating data: {}", e));
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    return Err(format!("Error building validation SQL: {}", e));
-                }
-            }
-        }
-
-        // PRE-PROCESS (SQL based)
-        if table_schema.post.pre_process.contains("SQL:") {
-            if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(
-                &mut tx,
-                table_schema.post.pre_process.clone(),
-                body,
-                route,
-                claims,
-            )
-            .await
-            {
-                let _ = tx.rollback().await;
-                return Err(format!("Error in pre-process: {}", err));
-            }
-        }
-
-        // EXECUTE INSERT
-        match attempt.or_else(|_| ds.preview_insert_with(&table_schema.table, &insert_fields)) {
-            Ok((sql, params)) => {
-                if *crate::ISDEBUG {
-                    log_output("QUERY", "POST(AST)", route, sql.clone(), true);
-                    log_output_lazy("PARAMS", "POST(AST)", route, || format!("{:?}", params), true);
-                }
-
-                match tx.raw_sql(&sql, params).await {
-                    Ok(rows_returned) => {
-                        let mut inserted_id = if !rows_returned.is_empty() {
-                            // Try to get "id" column
-                            rows_returned[0]
-                                .get("id")
-                                .cloned()
-                                .or_else(|| rows_returned[0].get(0).cloned()) // Or first column
-                                .unwrap_or(Value::Null)
-                        } else {
-                            // Fallback to what we generated/passed
-                            doc_map.get("id").cloned().unwrap_or(Value::Null)
-                        };
-
-                        // For MySQL auto_increment if id is not yet retrieved
-                        if inserted_id == Value::Null && state.db_type == DbType::Mysql {
-                            if let Ok(id_rows) = tx.raw_sql("SELECT LAST_INSERT_ID() as id", vec![]).await {
-                                if !id_rows.is_empty() {
-                                    inserted_id = id_rows[0].get("id").cloned().unwrap_or(Value::Null);
-                                }
-                            }
-                        }
-
-                        if inserted_id != Value::Null && !doc_map.contains_key("id") {
-                            doc_map.insert("id".to_string(), inserted_id.clone());
-                        }
-
-                        // Bulk insert prepared details inside active transaction
-                        for batch in &mut prepared_details {
-                            if !batch.rows.is_empty() {
-                                let fk_param = if let Some(n) = inserted_id.as_i64() {
-                                    DbParam::I64(n)
-                                } else if let Some(s) = inserted_id.as_str() {
-                                    if batch.fk_type_data.to_lowercase().contains("int") {
-                                        if let Ok(n) = s.parse::<i64>() {
-                                            DbParam::I64(n)
-                                        } else {
-                                            DbParam::Str(s.to_string())
-                                        }
-                                    } else {
-                                        DbParam::Str(s.to_string())
-                                    }
-                                } else {
-                                    DbParam::Str(inserted_id.to_string())
-                                };
-
-                                for r in &mut batch.rows {
-                                    if batch.fk_index < r.len() {
-                                        r[batch.fk_index] = InsertValue::Param(fk_param.clone());
-                                    }
-                                }
-
-                                for resp in &mut batch.response_items {
-                                    resp.insert(batch.foreign_key_column.clone(), inserted_id.clone());
-                                }
-
-                                let (bulk_sql, bulk_params) = ds
-                                    .preview_insert_bulk(&batch.target_table, &batch.columns, &batch.rows)
-                                    .map_err(|e| format!("Error building bulk insert for {}: {}", batch.target_table, e))?;
-
-                                if *crate::ISDEBUG {
-                                    log_output("QUERY", "POST DETAIL BULK", route, bulk_sql.clone(), true);
-                                    log_output_lazy("PARAMS", "POST DETAIL BULK", route, || format!("{:?}", bulk_params), true);
-                                }
-
-                                let built_bulk = crate::database::state::rehydrate_placeholders(&bulk_sql, state.db_type.as_str());
-                                if let Err(e) = tx.raw_sql(&built_bulk, bulk_params).await {
-                                    let _ = tx.rollback().await;
-                                    return Err(format!("Error inserting detail items into {}: {}", batch.target_table, e));
-                                }
-
-                                // CPOB audit trail for the detail entity (all rows are new).
-                                if let Some(t) = crate::nocode::audit_trail::audit_target_for_table(&batch.target_table) {
-                                    let fk_val = match &inserted_id {
-                                        Value::String(s) => crate::nocode::audit_trail::typed_key_value(s, &batch.fk_type_data),
-                                        other => other.clone(),
-                                    };
-                                    let res = match crate::nocode::audit_trail::select_rows_where_eq(&mut *tx, &t, &batch.foreign_key_column, &fk_val).await {
-                                        Ok(after) => crate::nocode::audit_trail::record_snapshot_diff_in_tx(
-                                            &mut *tx,
-                                            &t,
-                                            &[],
-                                            &after,
-                                            crate::nocode::audit_trail::DETAIL_ACTIONS,
-                                            &audit_ctx,
-                                            false,
-                                        )
-                                        .await
-                                        .map(|_| ()),
-                                        Err(e) => Err(format!("Error recording audit trail: {}", e)),
-                                    };
-                                    if let Err(e) = res {
-                                        let _ = tx.rollback().await;
-                                        return Err(e);
-                                    }
-                                }
-                            }
-
-                            // Embed detail items into response doc_map
-                            doc_map.insert(
-                                batch.field.clone(),
-                                Value::Array(
-                                    batch
-                                        .response_items
-                                        .iter()
-                                        .cloned()
-                                        .map(Value::Object)
-                                        .collect(),
-                                ),
-                            );
-                        }
-
-                        // Construct merged body containing doc_map (which includes generated id and fields)
-                        let merged_body = {
-                            let mut map = match body {
-                                Value::Object(m) => m.clone(),
-                                _ => serde_json::Map::new(),
-                            };
-                            for (k, v) in &doc_map {
-                                map.insert(k.clone(), v.clone());
-                            }
-                            // Map id_new to id if id_new is not explicitly provided in the request
-                            if !map.contains_key("id_new") {
-                                if let Some(id_val) = map.get("id") {
-                                    map.insert("id_new".to_string(), id_val.clone());
-                                }
-                            }
-                            Value::Object(map)
-                        };
-
-                        // POST-PROCESS (SQL based)
-                        if table_schema.post.post_process.contains("SQL:") {
-                            if let Err(err) =
-                                crate::database::state::execute_sql_formula_with_txstore(
-                                    &mut tx,
-                                    table_schema.post.post_process.clone(),
-                                    &merged_body,
-                                    route,
-                                    claims,
-                                )
-                                .await
-                            {
-                                let _ = tx.rollback().await;
-                                return Err(format!("Error in post-process: {}", err));
-                            }
-                        }
-
-                        // Execute Action Triggers for on_create
-                        if !table_schema.action_triggers.is_empty() {
-                            let id_str = doc_map
-                                .get("id")
-                                .map(|v| match v {
-                                    Value::String(s) => s.clone(),
-                                    Value::Number(n) => n.to_string(),
-                                    _ => v.to_string(),
-                                })
-                                .unwrap_or_default();
-
-                            let empty_old = serde_json::Map::new();
-                            let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
-                                parent_table: &table_schema.table,
-                                parent_pk: &id_str,
-                                old_record: &empty_old,
-                                new_record: &doc_map,
-                                request_body: body,
-                                actor_id: claims.map(|c| c.id.as_str()).filter(|s| !s.is_empty()),
-                                claims,
-                            };
-
-                            match crate::nocode::trigger_engine::execute_triggers_audited(
-                                state.db_type.clone(),
-                                &mut *tx,
-                                table_schema,
-                                &trigger_ctx,
-                                "on_create",
-                                &crate::nocode::trigger_engine::TriggerAudit::from_ctx(&audit_ctx),
-                            )
-                            .await
-                            {
-                                Ok(executed) => {
-                                    for trig_name in executed {
-                                        crate::audit::write_audit(&crate::audit::AuditEntry {
-                                            at: chrono::Local::now().to_rfc3339(),
-                                            actor_id: "system".to_string(),
-                                            action: "TRIGGER_CREATE",
-                                            route: &format!("{}:{}", route, trig_name),
-                                            id: Some(&id_str),
-                                            ip: None,
-                                        });
-                                    }
-                                }
-                                Err(err) => {
-                                    let _ = tx.rollback().await;
-                                    return Err(format!("Action trigger on_create failed: {}", err));
-                                }
-                            }
-                        }
-
-                        // Transactional outbox: webhook rows commit together with the record.
-                        if !table_schema.webhooks.is_empty() {
-                            let id_str = doc_map
-                                .get("id")
-                                .map(|v| match v { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => v.to_string() })
-                                .unwrap_or_default();
-                            let actor = body.get("__actor_id__").and_then(|v| v.as_str()).map(|s| s.to_string());
-                            if let Err(e) = crate::nocode::outbox::enqueue_in_tx(
-                                &mut *tx, table_schema, route, "on_create", &id_str, actor.as_deref(), &doc_map, None,
-                            ).await {
-                                let _ = tx.rollback().await;
-                                return Err(format!("Error queueing webhook: {}", e));
-                            }
-                        }
-
-                        // CPOB structured audit trail (POST) committed atomically with the insert.
-                        if crate::nocode::audit_trail::is_enabled(table_schema) {
-                            let id_str = doc_map
-                                .get("id")
-                                .map(|v| match v { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => v.to_string() })
-                                .unwrap_or_default();
-                            if let Err(e) = crate::nocode::audit_trail::record_create_in_tx(
-                                &mut *tx,
-                                table_schema,
-                                route,
-                                &id_str,
-                                &doc_map,
-                                &audit_ctx,
-                            )
-                            .await
-                            {
-                                let _ = tx.rollback().await;
-                                return Err(format!("Error recording audit trail: {}", e));
-                            }
-                        }
-
-                        if let Err(e) = tx.commit().await {
-                            return Err(format!("Error committing transaction: {}", e));
-                        }
-
-                        Ok((
-                            "Data inserted successfully".to_string(),
-                            1,
-                            Value::Object(doc_map),
-                        ))
-                    }
-                    Err(e) => {
-                        let _ = tx.rollback().await;
-                        Err(format!("Error executing insert: {}", e))
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = tx.rollback().await;
-                Err(format!("Error compiling AST INSERT: {}", e))
-            }
+        if !crate::helpers::validation_row_is_truthy(row).unwrap_or(false) {
+            return Err("Validation data from table is not valid. Please contact your administrator".to_string());
         }
     }
+
+    // PRE-PROCESS (SQL based)
+    if table_schema.post.pre_process.contains("SQL:") {
+        crate::database::state::execute_sql_formula_with_txstore(
+            &mut *tx,
+            table_schema.post.pre_process.clone(),
+            body,
+            route,
+            claims,
+        )
+        .await
+        .map_err(|e| format!("Error in pre-process: {}", e))?;
+    }
+
+    // INSERT, with RETURNING id when supported
+    let (sql, params) = ds
+        .preview_insert_with_returning(&table_schema.table, &insert_fields, &["id"])
+        .or_else(|_| ds.preview_insert_with(&table_schema.table, &insert_fields))
+        .map_err(|e| format!("Error compiling AST INSERT: {}", e))?;
+    if *crate::ISDEBUG {
+        log_output("QUERY", "POST(AST)", route, sql.clone(), true);
+        log_output_lazy("PARAMS", "POST(AST)", route, || format!("{:?}", params), true);
+    }
+    let rows_returned = tx
+        .raw_sql(&sql, params)
+        .await
+        .map_err(|e| format!("Error executing insert: {}", e))?;
+
+    let mut inserted_id = match rows_returned.first() {
+        // "id" column, or the first one
+        Some(row) => row.get("id").or_else(|| row.get(0)).cloned().unwrap_or(Value::Null),
+        // Fallback to what we generated/passed
+        None => doc_map.get("id").cloned().unwrap_or(Value::Null),
+    };
+    // MySQL auto_increment (no RETURNING)
+    if inserted_id == Value::Null
+        && state.db_type == DbType::Mysql
+        && let Ok(id_rows) = tx.raw_sql("SELECT LAST_INSERT_ID() as id", vec![]).await
+        && let Some(row) = id_rows.first()
+    {
+        inserted_id = row.get("id").cloned().unwrap_or(Value::Null);
+    }
+    if inserted_id != Value::Null && !doc_map.contains_key("id") {
+        doc_map.insert("id".to_string(), inserted_id.clone());
+    }
+
+    // Bulk insert prepared details
+    for batch in details {
+        let field = batch.field.clone();
+        let items = insert_detail_batch(state, tx, &ds, batch, &inserted_id, route, audit_ctx).await?;
+        doc_map.insert(field, Value::Array(items));
+    }
+
+    // POST-PROCESS (SQL based): request body overlaid with the stored values
+    if table_schema.post.post_process.contains("SQL:") {
+        let mut merged = body.as_object().cloned().unwrap_or_default();
+        merged.extend(doc_map.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // Map id_new to id if id_new is not explicitly provided in the request
+        if !merged.contains_key("id_new")
+            && let Some(id_val) = merged.get("id").cloned()
+        {
+            merged.insert("id_new".to_string(), id_val);
+        }
+        crate::database::state::execute_sql_formula_with_txstore(
+            &mut *tx,
+            table_schema.post.post_process.clone(),
+            &Value::Object(merged),
+            route,
+            claims,
+        )
+        .await
+        .map_err(|e| format!("Error in post-process: {}", e))?;
+    }
+
+    let id_str = record_id_string(&doc_map);
+    let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
+
+    // Action triggers for on_create
+    if !table_schema.action_triggers.is_empty() {
+        let empty_old = serde_json::Map::new();
+        let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, *depth);
+        let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
+            parent_table: &table_schema.table,
+            parent_pk: &id_str,
+            old_record: &empty_old,
+            new_record: &doc_map,
+            request_body: body,
+            actor_id: claims.map(|c| c.id.as_str()).filter(|s| !s.is_empty()),
+            claims,
+            env: Some(&env),
+        };
+        let executed = crate::nocode::trigger_engine::execute_triggers_audited(
+            state.db_type.clone(),
+            &mut *tx,
+            table_schema,
+            &trigger_ctx,
+            "on_create",
+            &crate::nocode::trigger_engine::TriggerAudit::from_ctx(audit_ctx),
+        )
+        .await
+        .map_err(|e| crate::nocode::trigger_engine::wrap_error("Action trigger on_create failed", &e))?;
+        for trig_name in executed {
+            crate::audit::write_audit(&crate::audit::AuditEntry {
+                at: chrono::Local::now().to_rfc3339(),
+                actor_id: "system".to_string(),
+                action: "TRIGGER_CREATE",
+                route: &format!("{}:{}", route, trig_name),
+                id: Some(&id_str),
+                ip: None,
+            });
+        }
+        effects = env.into_effects();
+    }
+
+    // CPOB structured audit trail (POST). Trigger write-backs already have their own rows.
+    if crate::nocode::audit_trail::is_enabled(table_schema) {
+        crate::nocode::audit_trail::record_create_in_tx(&mut *tx, table_schema, route, &id_str, &doc_map, audit_ctx)
+            .await
+            .map_err(|e| format!("Error recording audit trail: {}", e))?;
+    }
+
+    doc_map.extend(effects.parent_patch);
+
+    // Transactional outbox: webhook rows commit together with the record.
+    if !table_schema.webhooks.is_empty() {
+        let actor = body.get("__actor_id__").and_then(|v| v.as_str());
+        crate::nocode::outbox::enqueue_in_tx(&mut *tx, table_schema, route, "on_create", &id_str, actor, &doc_map, None)
+            .await
+            .map_err(|e| format!("Error queueing webhook: {}", e))?;
+    }
+
+    Ok(InsertOutcome { data: doc_map, touched_routes: effects.touched_routes })
+}
+
+/// Bulk insert one `details[]` batch under `header_id`; returns the items for the response.
+async fn insert_detail_batch(
+    state: &AppState,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    ds: &SqlStore,
+    mut batch: PreparedDetailBatch,
+    header_id: &Value,
+    route: &str,
+    audit_ctx: &crate::nocode::audit_trail::AuditContext<'_>,
+) -> Result<Vec<Value>, String> {
+    if batch.rows.is_empty() {
+        return Ok(batch.response_items.into_iter().map(Value::Object).collect());
+    }
+    let fk_param = match header_id {
+        Value::String(s) if batch.fk_type_data.to_lowercase().contains("int") => {
+            s.parse::<i64>().map(DbParam::I64).unwrap_or_else(|_| DbParam::Str(s.clone()))
+        }
+        Value::String(s) => DbParam::Str(s.clone()),
+        other => other.as_i64().map(DbParam::I64).unwrap_or_else(|| DbParam::Str(other.to_string())),
+    };
+    for r in &mut batch.rows {
+        if let Some(slot) = r.get_mut(batch.fk_index) {
+            *slot = InsertValue::Param(fk_param.clone());
+        }
+    }
+    for resp in &mut batch.response_items {
+        resp.insert(batch.foreign_key_column.clone(), header_id.clone());
+    }
+
+    let (bulk_sql, bulk_params) = ds
+        .preview_insert_bulk(&batch.target_table, &batch.columns, &batch.rows)
+        .map_err(|e| format!("Error building bulk insert for {}: {}", batch.target_table, e))?;
+    if *crate::ISDEBUG {
+        log_output("QUERY", "POST DETAIL BULK", route, bulk_sql.clone(), true);
+        log_output_lazy("PARAMS", "POST DETAIL BULK", route, || format!("{:?}", bulk_params), true);
+    }
+    let built_bulk = crate::database::state::rehydrate_placeholders(&bulk_sql, state.db_type.as_str());
+    tx.raw_sql(&built_bulk, bulk_params)
+        .await
+        .map_err(|e| format!("Error inserting detail items into {}: {}", batch.target_table, e))?;
+
+    // CPOB audit trail for the detail entity (all rows are new).
+    if let Some(t) = crate::nocode::audit_trail::audit_target_for_table(&batch.target_table) {
+        let fk_val = match header_id {
+            Value::String(s) => crate::nocode::audit_trail::typed_key_value(s, &batch.fk_type_data),
+            other => other.clone(),
+        };
+        let after = crate::nocode::audit_trail::select_rows_where_eq(&mut *tx, &t, &batch.foreign_key_column, &fk_val)
+            .await
+            .map_err(|e| format!("Error recording audit trail: {}", e))?;
+        crate::nocode::audit_trail::record_snapshot_diff_in_tx(
+            &mut *tx,
+            &t,
+            &[],
+            &after,
+            crate::nocode::audit_trail::DETAIL_ACTIONS,
+            audit_ctx,
+            false,
+        )
+        .await?;
+    }
+    Ok(batch.response_items.into_iter().map(Value::Object).collect())
 }
 
 #[cfg(test)]

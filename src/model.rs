@@ -259,7 +259,7 @@ pub struct TriggerCondition {
 pub struct TriggerAction {
     #[serde(default)]
     pub name: Option<String>,
-    /// Action type: "iterate_detail", "update", "insert", "insert_batch", "sql"
+    /// Action type: "iterate_detail", "update", "insert", "insert_batch", "create_via_route", "sql"
     #[serde(default, rename = "type")]
     pub action_type: String,
     /// Target table
@@ -310,6 +310,18 @@ pub struct TriggerAction {
     /// Whether lookup is optional (if false/omitted, failure returns error and aborts tx)
     #[serde(default)]
     pub optional: Option<bool>,
+    /// Route whose POST pipeline creates the record (for type "create_via_route")
+    #[serde(default)]
+    pub route: Option<String>,
+    /// Request body template for `route`, may contain `details[]` arrays
+    #[serde(default)]
+    pub body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Also apply the caller's rules.json access / allowed_fields for `POST /<route>`
+    #[serde(default)]
+    pub as_caller: Option<bool>,
+    /// Columns written back to the triggering record (e.g. { "capa_no": "{capa.id}" })
+    #[serde(default)]
+    pub then_set_parent: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]

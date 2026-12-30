@@ -121,6 +121,7 @@ pub async fn process_delete_request(
             is_soft,
             if auth_required { Some(&claims) } else { None },
             audit_ctx,
+            req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
         ).await?;
     }
 

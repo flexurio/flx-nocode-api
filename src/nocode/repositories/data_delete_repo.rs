@@ -20,6 +20,7 @@ pub async fn perform_delete_sql(
     is_soft: bool,
     claims: Option<&crate::auth::Claims>,
     audit_ctx: crate::nocode::audit_trail::AuditContext<'_>,
+    auth_token: Option<&str>,
 ) -> Result<(), String> {
     
     let (exec_sql, exec_params) = if is_soft {
@@ -134,7 +135,7 @@ pub async fn perform_delete_sql(
     }
 
     // PRE-PROCESS
-    if table_schema.del.pre_process.contains("SQL:") && let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut tx, table_schema.del.pre_process.clone(), &body, route, claims).await {
+    if table_schema.del.pre_process.contains("SQL:") && let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.del.pre_process.clone(), &body, route, claims).await {
         let _ = tx.rollback().await;
         return Err(format!("Error in pre-process: {}", err));
     }
@@ -172,14 +173,16 @@ pub async fn perform_delete_sql(
 
             if is_fk_ok {
                 // POST-PROCESS
-                if table_schema.del.post_process.contains("SQL:") && let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut tx, table_schema.del.post_process.clone(), &body, route, claims).await {
+                if table_schema.del.post_process.contains("SQL:") && let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.del.post_process.clone(), &body, route, claims).await {
                     let _ = tx.rollback().await;
                     return Err(format!("Error in post-process: {}", err));
                 }
 
                 // Execute Action Triggers for on_delete
+                let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
                 if !table_schema.action_triggers.is_empty() {
                     let empty_new = serde_json::Map::new();
+                    let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, 0);
                     let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
                         parent_table: &table_schema.table,
                         parent_pk: id_raw,
@@ -188,6 +191,7 @@ pub async fn perform_delete_sql(
                         request_body: &body,
                         actor_id: Some(actor_id),
                         claims,
+                        env: Some(&env),
                     };
 
                     match crate::nocode::trigger_engine::execute_triggers_audited(
@@ -212,9 +216,10 @@ pub async fn perform_delete_sql(
                         }
                         Err(err) => {
                             let _ = tx.rollback().await;
-                            return Err(format!("Action trigger on_delete failed: {}", err));
+                            return Err(crate::nocode::trigger_engine::wrap_error("Action trigger on_delete failed", &err));
                         }
                     }
+                    effects = env.into_effects();
                 }
 
                 if !table_schema.webhooks.is_empty() {
@@ -244,6 +249,7 @@ pub async fn perform_delete_sql(
                 }
 
                 tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
+                crate::database::state::invalidate_routes(state, &effects.touched_routes).await;
                 Ok(())
             } else {
                 let _ = tx.rollback().await;

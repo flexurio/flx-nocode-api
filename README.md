@@ -974,7 +974,44 @@ Add an `"action_triggers"` (or `"triggers"`) array to `LOC_CONFIG/entity/<route>
 | `update` | `target_table`, `filter`, `set`, `validate`, `atomic` | Updates records in `target_table`. Supports dynamic arithmetic (`set`), boundary validations (`validate.min`), and row-level locking (`atomic: true`). |
 | `insert` | `target_table`, `values` (or `fields`) | Inserts a new single row into `target_table` with dynamic placeholder resolution, type coercion, and formula calculations. |
 | `insert_batch` | `target_table`, `rows[]`, `validate` | Bulk-inserts multiple rows within the transaction (e.g. balanced GL journal vouchers). Supports `validate.assert_balanced` for double-entry ledger verification. |
+| `create_via_route` | `route`, `body`, `as`, `then_set_parent`, `as_caller` | Creates a record through another route's `POST` rules in the same transaction. See [below](#create-a-document-in-another-route-create_via_route). |
 | `sql` | `statement`, `params[]` | Parameterized raw SQL escape hatch. Placeholders (`{:?}`, `?`, `$1`, `@p1`) are automatically rehydrated per database dialect. |
+
+#### Create a Document in Another Route (`create_via_route`)
+`insert` writes a raw row. When the target is a document with rules of its own, use `create_via_route`: the record goes through the same code as `POST /<route>`, inside the transaction of the request that fired the trigger. If any step fails, the triggering change is rolled back too.
+
+```json
+{
+  "name": "minta_capa",
+  "event": "on_status_change",
+  "condition": { "field": "status", "from": "INVESTIGATION", "to": "CAPA_REQUESTED" },
+  "actions": [
+    {
+      "type": "create_via_route",
+      "route": "plant_capas",
+      "body": {
+        "site_id": "{parent.site_id}",
+        "problem": "{parent.problem}",
+        "sources": [{ "source_type": "DEVIATION_MANAGEMENT", "source_record_no": "{parent.id}" }]
+      },
+      "as": "capa",
+      "then_set_parent": { "capa_no": "{capa.id}" }
+    }
+  ]
+}
+```
+
+| Attribute | Description |
+|-----------|-------------|
+| `route` | Route name from `routes.json` (not the table name). |
+| `body` | Request body template, including `details[]` arrays. A string that is exactly one reference (`"{parent.qty}"`) keeps its JSON type, and `null` stays `null`. |
+| `as` | Name under which later actions of the same trigger read the created record: `{capa.id}`, `{capa.status}`. Defaults to the route name. The record is re-read after its own `on_create` triggers, so stamped columns are included. |
+| `then_set_parent` | Columns written back to the record that fired the trigger. They are included in the response and in the `on_update` webhook, and later actions see them as `{parent.<column>}`. |
+| `as_caller` | Default `false`: the step belongs to the configuration, so the caller does not need `POST` permission on the target. With `true`, the caller's `rules.json` access and `allowed_fields` for `POST /<route>` apply, and `post.enable_method` must be on; a refusal returns `403`. |
+
+* **What runs**: required fields and column rules, the `function` id (same `flx_sequences` counter as `POST`, so no duplicates or gaps), `state_machine.initial`, foreign keys, unique indexes, `validate_data`, `pre_process` / `post_process`, `details[]`, `on_create` triggers, webhooks and `audit_trail`.
+* **Audit**: the new record is logged as `TRIGGER_CREATE` and the write-back as `TRIGGER_UPDATE`, with the caller as actor.
+* **Limits**: at most 5 nested creates, to stop trigger loops. In cron schedules it works through the entity's `on_update` triggers, not as a direct `schedules[].actions[]` type.
 
 #### Concurrency & Atomic Row-Locking (`atomic: true`)
 High-volume ERP environments face race condition risks during inventory deductions and account balance updates (e.g. concurrent checkout requests attempting to fulfill orders against the same remaining stock).
@@ -2051,7 +2088,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 | `PUT`/`PATCH` transition with `require_signature` | `SIGN` | one row (always, even when `audit_trail.enabled` is false) on the state field | old / new status; `reason = "<meaning>"` or `"<meaning> \| <X-Change-Reason>"` |
 | `schedules` update action | `SCHEDULE` | one per changed tracked column | old / new; `reason = "schedule:<name>"` |
 | `details[]` child rows written via the parent `POST`/`PUT`/`PATCH` | `DETAIL_CREATE` / `DETAIL_UPDATE` / `DETAIL_DELETE` | per child row and tracked column, on the **child** entity | as above |
-| `action_triggers` `update` / `insert` / `insert_batch` on another entity | `TRIGGER_UPDATE` / `TRIGGER_CREATE` | per affected row and tracked column, on the **target** entity | as above; `reason = "<request reason> [trigger:<name>]"` or `"trigger:<name>"` |
+| `action_triggers` `update` / `insert` / `insert_batch` / `create_via_route` on another entity | `TRIGGER_UPDATE` / `TRIGGER_CREATE` | per affected row and tracked column, on the **target** entity | as above; `reason = "<request reason> [trigger:<name>]"` or `"trigger:<name>"` |
 | FK `on_delete: cascade` / `set null` when the parent is deleted | `CASCADE_DELETE` / `CASCADE_UPDATE` | per affected child row and tracked column | as above |
 | `POST /import/{route}` (CSV/XLSX) | `IMPORT` | per imported row and tracked, non-null column | `NULL` / new value |
 
@@ -2069,7 +2106,7 @@ Indirect writes (the last four rows) are recorded only when the **affected** ent
 ### 11c.4 Current limitations
 
 - **SQL backends only**: on MongoDB the table is not created and `GET /audit_trail` returns `501`.
-- **`action_triggers` `type: "sql"`** (free-form SQL statements) and `pre_process`/`post_process` `SQL:` formulas are **not** audited, because their effect cannot be determined generically. For GxP-relevant entities, use the `update` / `insert` / `insert_batch` actions instead.
+- **`action_triggers` `type: "sql"`** (free-form SQL statements) and `pre_process`/`post_process` `SQL:` formulas are **not** audited, because their effect cannot be determined generically. For GxP-relevant entities, use the `update` / `insert` / `insert_batch` / `create_via_route` actions instead.
 - `require_reason_when` applies to `PUT`/`PATCH` (including child rows changed through them); `POST`/`DELETE`/`IMPORT` record a reason when sent but never require one.
 - **Electronic signatures**:
   - The server fills `by_column` / `at_column` / `meaning_column` only during the signed transition. A normal `PATCH` without a status change can still write those columns, unless the row is covered by `locked_when`. Protect them with `locked_when` (for example, lock from the signed state onward).

@@ -1044,6 +1044,21 @@ pub fn enforce_allowed_fields(
     }
 }
 
+/// Access and `allowed_fields` check for a create on `route` that does not come from
+/// `POST /<route>` itself (trigger `create_via_route` with `as_caller`).
+pub fn check_create_access(claims: &Claims, route: &str, body: &Value) -> Result<(), String> {
+    if claims.cs == "converter_token" {
+        return Ok(());
+    }
+    let rules = load_rules();
+    let path = format!("/{}", route);
+    evaluate_access(&rules, claims, &path, "POST")?;
+    match allowed_fields_in(&rules, claims, &path, "POST") {
+        Some(allowed) => enforce_fields_on(&allowed, body),
+        None => Ok(()),
+    }
+}
+
 /// Read-side projection over an already-resolved restriction.
 pub fn retain_fields_on(allowed: &[String], data: &mut Value) {
     let keep = |key: &str| is_always_allowed(key) || allowed.iter().any(|f| f == key);

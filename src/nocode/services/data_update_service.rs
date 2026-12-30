@@ -595,7 +595,12 @@ pub async fn process_update_request(
                             } else {
                                 str_val.clone()
                             };
-                            let param = dbparam_from_str_and_type(&value_for_db, &col_def.type_data);
+                            // '' on a nullable date/time or numeric column clears it (same as null).
+                            let param = if value_for_db.is_empty() && crate::nocode::pk_utils::empty_binds_null(col_def) {
+                                DbParam::Null
+                            } else {
+                                dbparam_from_str_and_type(&value_for_db, &col_def.type_data)
+                            };
                             set_fields.push((col_name.clone(), InsertValue::Param(param)));
                         }
 

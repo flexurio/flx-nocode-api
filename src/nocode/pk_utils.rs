@@ -363,6 +363,16 @@ mod tests {
     }
 }
 
+/// True when `''` is meaningless for `col` and must be bound as NULL: a nullable date/time,
+/// numeric or boolean column. MySQL strict mode rejects `''` there (1292 / 1366 / 1265).
+/// Text columns, where `''` is a real value, and NOT NULL columns are left alone.
+pub fn empty_binds_null(col: &crate::model::Column) -> bool {
+    let td = col.type_data.trim().to_ascii_lowercase();
+    let temporal = td.starts_with("date") || td.starts_with("time") || td.contains("timestamp");
+    let numeric = ["int", "float", "double", "decimal", "numeric", "money", "real"].iter().any(|t| td.contains(t));
+    col.nullable && (temporal || numeric || is_bool_type(&td))
+}
+
 /// MySQL DATE/DATETIME/TIMESTAMP reject RFC 3339 text such as `2026-11-17T07:00:00Z` (error 1292),
 /// which is exactly what the engine itself returns for those columns on read. A client that reads a
 /// record and sends a value back must not fail, so on MySQL temporal columns the RFC 3339 form
@@ -396,6 +406,27 @@ pub fn mysql_temporal_text(s: &str, type_data: &str, is_mysql: bool) -> String {
         return s[0..10].to_string();
     }
     format!("{} {}:{}", &s[0..10], &s[11..16], secs)
+}
+
+#[cfg(test)]
+mod empty_binds_null_tests {
+    use super::empty_binds_null;
+    use crate::model::Column;
+
+    fn col(type_data: &str, nullable: bool) -> Column {
+        Column { type_data: type_data.to_string(), nullable, ..Default::default() }
+    }
+
+    #[test]
+    fn only_nullable_non_text_columns() {
+        for t in ["date", "DATETIME(6)", "timestamp", "time", "decimal(15,4)", "int", "double", "tinyint(1)", "boolean"] {
+            assert!(empty_binds_null(&col(t, true)), "{t}");
+            assert!(!empty_binds_null(&col(t, false)), "NOT NULL {t}");
+        }
+        for t in ["varchar(20)", "text", "char(1)", "json"] {
+            assert!(!empty_binds_null(&col(t, true)), "{t}");
+        }
+    }
 }
 
 #[cfg(test)]

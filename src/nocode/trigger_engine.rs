@@ -18,7 +18,7 @@ use crate::storage::traits::TxStore;
 
 /// Context data available during trigger execution.
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TriggerContext<'a> {
     pub parent_table: &'a str,
     pub parent_pk: &'a str,
@@ -27,6 +27,72 @@ pub struct TriggerContext<'a> {
     pub request_body: &'a Value,
     pub actor_id: Option<&'a str>,
     pub claims: Option<&'a crate::auth::Claims>,
+    /// Needed by `create_via_route`; `None` disables that action.
+    pub env: Option<&'a RouteEnv<'a>>,
+}
+
+/// Deepest allowed chain of `create_via_route` actions (A creates B, B's trigger creates C, ...).
+const MAX_ROUTE_DEPTH: usize = 5;
+
+/// What `create_via_route` needs beyond the record itself, plus the effects its caller must apply.
+pub struct RouteEnv<'a> {
+    state: &'a crate::AppState,
+    parent_schema: &'a TableSchema,
+    auth_token: Option<&'a str>,
+    depth: usize,
+    effects: std::sync::Mutex<TriggerEffects>,
+}
+
+/// Side effects of a trigger run that the request which fired it has to finish.
+#[derive(Debug, Default)]
+pub struct TriggerEffects {
+    /// Columns already written to the parent row by `then_set_parent` (merge into response / webhook).
+    pub parent_patch: Map<String, Value>,
+    /// Routes that received new records (invalidate their cache after commit).
+    pub touched_routes: Vec<String>,
+}
+
+impl<'a> RouteEnv<'a> {
+    pub fn new(
+        state: &'a crate::AppState,
+        parent_schema: &'a TableSchema,
+        auth_token: Option<&'a str>,
+        depth: usize,
+    ) -> Self {
+        Self { state, parent_schema, auth_token, depth, effects: Default::default() }
+    }
+
+    fn effects(&self) -> std::sync::MutexGuard<'_, TriggerEffects> {
+        self.effects.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn into_effects(self) -> TriggerEffects {
+        self.effects.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Prefix `err` with `context`, keeping a leading "Forbidden: " in front so it still maps to 403.
+pub fn wrap_error(context: &str, err: &str) -> String {
+    match err.strip_prefix(crate::nocode::repositories::data_update_repo::FORBIDDEN_PREFIX) {
+        Some(rest) => format!(
+            "{}{}: {}",
+            crate::nocode::repositories::data_update_repo::FORBIDDEN_PREFIX,
+            context,
+            rest
+        ),
+        None => format!("{}: {}", context, err),
+    }
+}
+
+/// `{parent.<path>}`: value written back by `then_set_parent`, else new record, else old record.
+fn resolve_parent(ctx: &TriggerContext, path: &str) -> Option<Value> {
+    if let Some(env) = ctx.env
+        && let Some(v) = env.effects().parent_patch.get(path)
+    {
+        return Some(v.clone());
+    }
+    resolve_nested_json(&Value::Object(ctx.new_record.clone()), path)
+        .or_else(|| resolve_nested_json(&Value::Object(ctx.old_record.clone()), path))
 }
 
 /// Check whether a trigger condition is met based on old and new record states.
@@ -186,6 +252,11 @@ async fn trigger_insert_row(
     runtime: &TriggerRuntime,
 ) -> Result<(), String> {
     let audit_t = crate::nocode::audit_trail::audit_target_for_table(target_table);
+    let params: Vec<DbParam> = cols
+        .iter()
+        .zip(params)
+        .map(|(col, param)| null_if_empty(target_table, col, param))
+        .collect();
     let placeholders = vec!["?"; cols.len()].join(", ");
     let col_list = cols.join(", ");
     let insert_sql = match (&audit_t, db_type) {
@@ -358,26 +429,14 @@ pub fn resolve_numeric_var(
     }
 
     // 4. Check parent record (new_record fallback old_record)
-    if let Some(prop) = clean.strip_prefix("parent.") {
-        let parent_obj = Value::Object(ctx.new_record.clone());
-        if let Some(val) = resolve_nested_json(&parent_obj, prop) {
-            if let Some(n) = val.as_f64() {
-                return Some(n);
-            }
-            if let Some(s) = val.as_str()
-                && let Ok(n) = s.trim().parse::<f64>() {
-                    return Some(n);
-                }
+    if let Some(prop) = clean.strip_prefix("parent.")
+        && let Some(val) = resolve_parent(ctx, prop)
+    {
+        if let Some(n) = val.as_f64() {
+            return Some(n);
         }
-        let old_obj = Value::Object(ctx.old_record.clone());
-        if let Some(val) = resolve_nested_json(&old_obj, prop) {
-            if let Some(n) = val.as_f64() {
-                return Some(n);
-            }
-            if let Some(s) = val.as_str()
-                && let Ok(n) = s.trim().parse::<f64>() {
-                    return Some(n);
-                }
+        if let Some(n) = val.as_str().and_then(|s| s.trim().parse::<f64>().ok()) {
+            return Some(n);
         }
     }
     let parent_obj = Value::Object(ctx.new_record.clone());
@@ -843,12 +902,7 @@ fn resolve_single_token(
 
     // 5. Resolving parent / item / acc / lookup / request references
     if let Some(prop) = expr.strip_prefix("parent.") {
-        let parent_obj = Value::Object(ctx.new_record.clone());
-        if let Some(v) = resolve_nested_json(&parent_obj, prop) {
-            return json_val_to_str(&v);
-        }
-        let old_obj = Value::Object(ctx.old_record.clone());
-        if let Some(v) = resolve_nested_json(&old_obj, prop) {
+        if let Some(v) = resolve_parent(ctx, prop) {
             return json_val_to_str(&v);
         }
     } else if let Some(prop) = expr.strip_prefix("item.") {
@@ -1074,6 +1128,198 @@ fn resolve_template_dbparam(
     let resolved = interpolate_string_full(tmpl, ctx, runtime_opt, item_opt);
     let param = coerce_dbparam(&resolved);
     Ok((resolved, param))
+}
+
+/// Resolve one string of a `create_via_route` body to JSON. A string that is exactly one reference
+/// (`"{parent.qty}"`, `"{request.lines}"`) keeps the JSON type of its source, `null` included, and
+/// an unknown reference is `null`; anything else is interpolated as text.
+fn resolve_template_value(
+    tmpl: &str,
+    ctx: &TriggerContext,
+    runtime: &TriggerRuntime,
+    item_opt: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    if let Some(res) = resolve_exact_user_param(tmpl, ctx.claims) {
+        return Ok(match res? {
+            DbParam::Str(s) => Value::String(s),
+            DbParam::I64(n) => Value::from(n),
+            DbParam::F64(f) => Value::from(f),
+            DbParam::Bool(b) => Value::Bool(b),
+            DbParam::Null => Value::Null,
+        });
+    }
+    let reference = tmpl
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .map(str::trim)
+        .filter(|s| !s.contains(['{', '}', '|', ':']));
+    if let Some(expr) = reference {
+        let in_item = |path: &str| item_opt.and_then(|m| resolve_nested_json(&Value::Object(m.clone()), path));
+        let in_lookups = |path: &str| {
+            let (alias, rest) = path.split_once('.').unwrap_or((path, ""));
+            runtime.lookups.get(alias).and_then(|v| resolve_nested_json(v, rest))
+        };
+        if let Some(path) = expr.strip_prefix("parent.") {
+            return Ok(resolve_parent(ctx, path).unwrap_or(Value::Null));
+        }
+        if let Some(path) = expr.strip_prefix("item.") {
+            return Ok(in_item(path).unwrap_or(Value::Null));
+        }
+        if let Some(path) = expr.strip_prefix("request.") {
+            return Ok(resolve_nested_json(ctx.request_body, path).unwrap_or(Value::Null));
+        }
+        if let Some(path) = expr.strip_prefix("lookup.") {
+            return Ok(in_lookups(path).unwrap_or(Value::Null));
+        }
+        if let Some(v) = in_item(expr).or_else(|| in_lookups(expr)) {
+            return Ok(v);
+        }
+    }
+    Ok(Value::String(interpolate_string_full(tmpl, ctx, Some(runtime), item_opt)))
+}
+
+/// [`resolve_template_value`] applied to every string inside `tmpl` (objects and arrays included).
+fn resolve_template_json(
+    tmpl: &Value,
+    ctx: &TriggerContext,
+    runtime: &TriggerRuntime,
+    item_opt: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    match tmpl {
+        Value::String(s) => resolve_template_value(s, ctx, runtime, item_opt),
+        Value::Array(items) => items
+            .iter()
+            .map(|v| resolve_template_json(v, ctx, runtime, item_opt))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), resolve_template_json(v, ctx, runtime, item_opt)?)))
+            .collect::<Result<Map<_, _>, String>>()
+            .map(Value::Object),
+        other => Ok(other.clone()),
+    }
+}
+
+/// `(key, string)` of every string inside `value`, for `{seq:}` pre-generation.
+fn collect_strings<'v>(key: &'v str, value: &'v Value, out: &mut Vec<(&'v str, &'v str)>) {
+    match value {
+        Value::String(s) => out.push((key, s)),
+        Value::Array(items) => items.iter().for_each(|v| collect_strings(key, v, out)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| collect_strings(k, v, out)),
+        _ => {}
+    }
+}
+
+/// `then_set_parent`: write columns back to the record that fired the trigger. Values are bound as
+/// they are (no arithmetic, unlike `update`), so a number such as `2026/12/001` stays text.
+async fn set_parent_columns(
+    tx: &mut (dyn TxStore + '_),
+    set: &Map<String, Value>,
+    ctx: &TriggerContext<'_>,
+    runtime: &TriggerRuntime,
+    env: &RouteEnv<'_>,
+    item_opt: Option<&Map<String, Value>>,
+) -> Result<(), String> {
+    use crate::nocode::pk_utils::{dbparam_from_value_and_type, empty_binds_null, json_value_from_value_and_type, mysql_temporal_text};
+
+    let schema = env.parent_schema;
+    let table = schema.table.as_str();
+    let mut patch = Map::new();
+    let mut assignments = Vec::with_capacity(set.len());
+    let mut params = Vec::with_capacity(set.len() + 1);
+    for (name, tmpl) in set {
+        let col = schema
+            .columns
+            .iter()
+            .find(|c| c.name == *name)
+            .ok_or_else(|| format!("then_set_parent: '{}' is not a column of '{}'", name, table))?;
+        let mut value = resolve_template_json(tmpl, ctx, runtime, item_opt)?;
+        if let Value::String(s) = &value {
+            value = if s.trim().is_empty() && empty_binds_null(col) {
+                Value::Null
+            } else {
+                Value::String(mysql_temporal_text(s, &col.type_data, env.state.db_type == DbType::Mysql))
+            };
+        }
+        let stored = match &value {
+            Value::String(s) if col.encrypt && !s.is_empty() && !crate::crypt::is_encrypted_string(s) => {
+                Value::String(crate::crypt::encrypt(env.state.encrypt_key.clone(), s.clone()))
+            }
+            _ => value.clone(),
+        };
+        assignments.push(format!("{} = ?", name));
+        params.push(dbparam_from_value_and_type(&stored, &col.type_data));
+        patch.insert(name.clone(), value);
+    }
+    if patch.is_empty() {
+        return Ok(());
+    }
+
+    let default_pk = ["id".to_string()];
+    let pk_cols: &[String] =
+        if schema.primary_key.columns.is_empty() { &default_pk } else { &schema.primary_key.columns };
+    let mut key = Map::new();
+    let mut conditions = Vec::with_capacity(pk_cols.len());
+    for pk in pk_cols {
+        let type_data = schema.columns.iter().find(|c| c.name == *pk).map(|c| c.type_data.as_str()).unwrap_or("");
+        let raw = ctx
+            .old_record
+            .get(pk)
+            .or_else(|| ctx.new_record.get(pk))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or_else(|| (pk_cols.len() == 1).then(|| Value::String(ctx.parent_pk.to_string())))
+            .ok_or_else(|| format!("then_set_parent: primary key '{}' of '{}' is unknown", pk, table))?;
+        let value = json_value_from_value_and_type(&raw, type_data);
+        conditions.push(format!("{} = ?", pk));
+        params.push(dbparam_from_value_and_type(&value, type_data));
+        key.insert(pk.clone(), value);
+    }
+
+    let audit_t = crate::nocode::audit_trail::audit_target_for_table(table);
+    let key = [Value::Object(key)];
+    let before = match &audit_t {
+        Some(t) => crate::nocode::audit_trail::reselect_by_pks(tx, t, &key)
+            .await
+            .map_err(|e| format!("Error recording audit trail: {}", e))?,
+        None => Vec::new(),
+    };
+    let sql = crate::database::state::rehydrate_placeholders(
+        &format!("UPDATE {} SET {} WHERE {}", table, assignments.join(", "), conditions.join(" AND ")),
+        env.state.db_type.as_str(),
+    );
+    let affected = tx
+        .raw_execute(&sql, params)
+        .await
+        .map_err(|e| format!("Failed to update '{}': {}", table, e))?;
+    if affected == 0 {
+        return Err(format!("then_set_parent: record '{}' not found in '{}'", ctx.parent_pk, table));
+    }
+    if let Some(t) = &audit_t {
+        let after = crate::nocode::audit_trail::reselect_by_pks(tx, t, &key)
+            .await
+            .map_err(|e| format!("Error recording audit trail: {}", e))?;
+        audit_trigger_snapshot(tx, t, &before, &after, ctx, runtime).await?;
+    }
+    env.effects().parent_patch.extend(patch);
+    Ok(())
+}
+
+/// An empty value (e.g. `{parent.x}` where x is NULL) written to a nullable date/time, numeric
+/// or boolean column becomes NULL. Tables without a registered schema keep `param` as is.
+fn null_if_empty(table: &str, col: &str, param: DbParam) -> DbParam {
+    if !matches!(&param, DbParam::Str(s) if s.trim().is_empty()) {
+        return param;
+    }
+    let registry = crate::registry::current();
+    let binds_null = registry
+        .schemas
+        .get(table)
+        .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
+        .is_some_and(crate::nocode::pk_utils::empty_binds_null);
+    if binds_null { DbParam::Null } else { param }
 }
 
 /// Coerce a resolved string into the most appropriate DbParam type.
@@ -1395,12 +1641,9 @@ pub async fn execute_triggers_audited<'a>(
 
         // Execute sequential actions
         for action in &trigger.actions {
-            execute_action(db_type.clone(), tx, action, ctx, &mut runtime, None).await.map_err(|err| {
-                format!(
-                    "Trigger '{}' action failed: {}",
-                    trigger.name, err
-                )
-            })?;
+            execute_action(db_type.clone(), tx, action, ctx, &mut runtime, None)
+                .await
+                .map_err(|err| wrap_error(&format!("Trigger '{}' action failed", trigger.name), &err))?;
         }
 
         executed_triggers.push(trigger.name.clone());
@@ -1767,7 +2010,7 @@ fn execute_action<'a>(
                                 continue;
                             }
                             // Otherwise, treat as dynamic string / boolean / null / scalar
-                            update_params.push(coerce_dbparam(trimmed));
+                            update_params.push(null_if_empty(target_table, col, coerce_dbparam(trimmed)));
                         }
                         _ => return Err(format!("Set expression for '{}' must be a string, number, or boolean", col)),
                     }
@@ -1939,7 +2182,91 @@ fn execute_action<'a>(
                 Ok(item_opt)
             }
 
-            // ── 7. Raw/Parameterized SQL ─────────────────────────────────────────
+            // ── 7. Create through another route's POST pipeline ──────────────────
+            "create_via_route" => {
+                let env = ctx
+                    .env
+                    .ok_or_else(|| "Action 'create_via_route' is not available here".to_string())?;
+                let route = action
+                    .route
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(|| "Action 'create_via_route' requires 'route'".to_string())?;
+                let template = action
+                    .body
+                    .as_ref()
+                    .ok_or_else(|| format!("Action 'create_via_route' on '{}' requires 'body'", route))?;
+                if env.depth >= MAX_ROUTE_DEPTH {
+                    return Err(format!(
+                        "create_via_route '{}': more than {} nested creates (trigger loop?)",
+                        route, MAX_ROUTE_DEPTH
+                    ));
+                }
+                let schema = crate::registry::schema(route)
+                    .ok_or_else(|| format!("create_via_route: route '{}' is not loaded", route))?;
+
+                let mut strings = Vec::new();
+                for (col, val) in template {
+                    collect_strings(col, val, &mut strings);
+                }
+                for (col, text) in strings {
+                    ensure_sequences(tx, runtime, text, &schema.table, col).await?;
+                }
+                let mut body = Map::with_capacity(template.len());
+                for (col, val) in template {
+                    body.insert(col.clone(), resolve_template_json(val, ctx, runtime, item_opt.as_ref())?);
+                }
+
+                let reason = trigger_audit_reason(runtime);
+                let create = crate::nocode::services::data_create_service::RouteCreate {
+                    route,
+                    as_caller: action.as_caller == Some(true),
+                    // "0" / "system" are audit labels for "no user", not values for created_by_id.
+                    actor_id: ctx
+                        .actor_id
+                        .filter(|s| !matches!(*s, "" | "0" | crate::nocode::scheduler::SYSTEM_ROLE)),
+                    request: crate::nocode::repositories::data_create_repo::InsertRequest {
+                        route,
+                        auth_token: env.auth_token,
+                        claims: ctx.claims,
+                        audit_ctx: crate::nocode::audit_trail::AuditContext {
+                            action: crate::nocode::audit_trail::TRIGGER_ACTIONS.create,
+                            actor_id: ctx.actor_id.filter(|s| !s.is_empty()).unwrap_or("0"),
+                            actor_custom: runtime.audit.actor_custom.as_deref(),
+                            reason: Some(reason.as_str()),
+                            request_id: runtime.audit.request_id.as_deref(),
+                        },
+                        depth: env.depth + 1,
+                    },
+                };
+                let created = crate::nocode::services::data_create_service::create_in_tx(
+                    env.state,
+                    tx,
+                    &schema,
+                    Value::Object(body),
+                    &create,
+                )
+                .await
+                .map_err(|e| wrap_error(&format!("create_via_route '{}'", route), &e))?;
+
+                {
+                    let mut effects = env.effects();
+                    effects.touched_routes.push(route.to_string());
+                    effects.touched_routes.extend(
+                        schema.details.iter().map(|d| d.target_table.clone()).filter(|t| !t.is_empty()),
+                    );
+                    effects.touched_routes.extend(created.touched_routes);
+                }
+                let alias = action.alias.as_deref().filter(|s| !s.is_empty()).unwrap_or(route);
+                runtime.lookups.insert(alias.to_string(), Value::Object(created.data));
+
+                if let Some(set) = &action.then_set_parent {
+                    set_parent_columns(tx, set, ctx, runtime, env, item_opt.as_ref()).await?;
+                }
+                Ok(item_opt)
+            }
+
+            // ── 8. Raw/Parameterized SQL ─────────────────────────────────────────
             "sql" => {
                 let stmt = action
                     .statement
@@ -2025,6 +2352,7 @@ mod tests {
             request_body: &req_body,
             actor_id: Some("1"),
             claims: None,
+            env: None,
         };
 
         let mut item = Map::new();
@@ -2049,6 +2377,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         let mut item = Map::new();
@@ -2285,6 +2614,7 @@ mod tests {
             request_body: &req_body,
             actor_id: Some("1"),
             claims: None,
+            env: None,
         };
 
         let mut mock_tx = MockTxStore {
@@ -2382,6 +2712,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         // Insufficient stock: lot 12 has only 2 items in stock, but order item requires 5
@@ -2445,6 +2776,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         let mut mock_tx = MockTxStore {
@@ -2507,6 +2839,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         let mut mock_tx = MockTxStore {
@@ -2570,6 +2903,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         let mut item = Map::new();
@@ -2616,6 +2950,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         let mut item = Map::new();
@@ -2743,6 +3078,7 @@ mod tests {
             request_body: &req_body,
             actor_id: Some("1"),
             claims: None,
+            env: None,
         };
 
         let mut mock_tx = MockTxStore {
@@ -2833,6 +3169,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         let mut mock_tx = MockTxStore {
@@ -2950,6 +3287,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         let mut mock_tx = MockTxStore {
@@ -3041,6 +3379,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         let mut mock_tx = MockTxStore {
@@ -3113,6 +3452,7 @@ mod tests {
             request_body: &req_body,
             actor_id: None,
             claims: None,
+            env: None,
         };
 
         // 1. Run with MSSQL
@@ -3161,6 +3501,7 @@ mod tests {
             request_body: &req_body,
             actor_id: Some("42"),
             claims: Some(&claims),
+            env: None,
         };
 
         let rendered = interpolate_string_full(
@@ -3216,6 +3557,7 @@ mod tests {
             request_body: &req_body,
             actor_id: Some("42"),
             claims: Some(&claims),
+            env: None,
         };
 
         let is_pic = interpolate_string_full(
@@ -3283,6 +3625,7 @@ mod tests {
             request_body: &req_body,
             actor_id: Some("42"),
             claims: Some(&claims),
+            env: None,
         };
 
         let mut mock_tx = MockTxStore {

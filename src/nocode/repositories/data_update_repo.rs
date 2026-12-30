@@ -1140,7 +1140,7 @@ pub async fn perform_update(
 
         // Pre-Process
         if table_schema.put.pre_process.contains("SQL:") {
-            if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut tx, table_schema.put.pre_process.clone(), formula_body.as_ref(), route, claims).await {
+            if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.put.pre_process.clone(), formula_body.as_ref(), route, claims).await {
                 let _ = tx.rollback().await;
                 return Err(format!("Error in pre-process: {}", err));
             }
@@ -1269,12 +1269,14 @@ pub async fn perform_update(
                  }
 
                  // Execute Action Triggers
+                 let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
                  if !table_schema.action_triggers.is_empty() {
                      let mut new_record = old_record.clone();
                      for (k, v) in &final_patch {
                          new_record.insert(k.clone(), v.clone());
                      }
 
+                     let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token.as_deref(), 0);
                      let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
                          parent_table: &table_schema.table,
                          parent_pk: id_raw,
@@ -1283,6 +1285,7 @@ pub async fn perform_update(
                          request_body: formula_body.as_ref(),
                          actor_id,
                          claims,
+                         env: Some(&env),
                      };
 
                      match crate::nocode::trigger_engine::execute_triggers_audited(
@@ -1307,15 +1310,16 @@ pub async fn perform_update(
                          }
                          Err(err) => {
                              let _ = tx.rollback().await;
-                             return Err(format!("Action trigger failed: {}", err));
+                             return Err(crate::nocode::trigger_engine::wrap_error("Action trigger failed", &err));
                          }
                      }
+                     effects = env.into_effects();
                  }
 
                  // Post-Process (legacy SQL formula)
                  if table_schema.put.post_process.contains("SQL:") {
                      if let Err(err) = crate::database::state::execute_sql_formula_with_txstore(
-                         &mut tx,
+                         &mut *tx,
                          table_schema.put.post_process.clone(),
                          formula_body.as_ref(),
                          route,
@@ -1331,6 +1335,7 @@ pub async fn perform_update(
                      for (k, v) in &final_patch {
                          new_record.insert(k.clone(), v.clone());
                      }
+                     new_record.extend(effects.parent_patch.clone());
                      if let Err(e) = crate::nocode::outbox::enqueue_in_tx(
                          &mut *tx, table_schema, route, "on_update", id_raw, actor_id, &new_record, Some(&old_record),
                      ).await {
@@ -1401,6 +1406,10 @@ pub async fn perform_update(
                  tx.commit()
                      .await
                      .map_err(|e| format!("Error committing transaction: {}", e))?;
+
+                 crate::database::state::invalidate_routes(state, &effects.touched_routes).await;
+                 // Written back by triggers (`then_set_parent`), audited there as TRIGGER_UPDATE.
+                 final_patch.extend(effects.parent_patch);
 
                  // Single-use signature token: revoke `jti` after the signed transition commits.
                  if let Some((ref sig, _)) = applied_signature_with_at {

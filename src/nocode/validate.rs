@@ -455,8 +455,53 @@ fn lint_trigger_actions(
                 );
             }
         }
+        if action.action_type.eq_ignore_ascii_case("create_via_route") {
+            lint_create_via_route(ctx, report, route, &format!("action_triggers '{}' action '{}'", trigger_name, label), action);
+        }
         if let Some(nested) = &action.actions {
             lint_trigger_actions(ctx, report, route, trigger_name, nested);
+        }
+    }
+}
+
+fn lint_create_via_route(
+    ctx: &LintCtx<'_>,
+    report: &mut LintReport,
+    route: &str,
+    what: &str,
+    action: &crate::model::TriggerAction,
+) {
+    let target_route = action.route.as_deref().unwrap_or("");
+    let Some(target) = ctx.schemas.get(target_route) else {
+        report.error(route, format!("{} route '{}' is not a loaded route (routes.json)", what, target_route));
+        return;
+    };
+    match &action.body {
+        None => report.error(route, format!("{} requires 'body'", what)),
+        Some(body) => {
+            for key in body.keys() {
+                if !LintCtx::has_column(target, key)
+                    && !target.details.iter().any(|d| d.field == *key)
+                    && !is_request_input(target, key)
+                {
+                    report.warn(
+                        route,
+                        format!("{} body key '{}' is neither a column nor a details field of '{}'", what, key, target_route),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(alias) = action.alias.as_deref()
+        && matches!(alias, "parent" | "item" | "lookup" | "request" | "user" | "acc" | "accumulated")
+    {
+        report.error(route, format!("{} alias '{}' is a reserved name", what, alias));
+    }
+    if let (Some(set), Some(parent)) = (&action.then_set_parent, ctx.schemas.get(route)) {
+        for col in set.keys() {
+            if !LintCtx::has_column(parent, col) {
+                report.error(route, format!("{} then_set_parent '{}' is not a column of this entity", what, col));
+            }
         }
     }
 }
@@ -1685,6 +1730,33 @@ mod lint_tests {
         let rep = lint_schemas(&m, &["sales_order".to_string(), "sales_order_item".to_string()]);
         assert!(rep.errors.is_empty(), "{:?}", rep.errors);
         assert!(rep.warnings.iter().any(|w| w.contains("target_table 'ledger'")), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn create_via_route_is_linted() {
+        let lint = |action: Value| {
+            let (mut schemas, routes) = two();
+            let mut so = order_json();
+            so["action_triggers"] = json!([{ "name": "t", "event": "on_update", "actions": [action] }]);
+            let route = routes.iter().find(|r| schemas[*r].table == so["table"].as_str().unwrap()).unwrap().clone();
+            schemas.insert(route, schema(so));
+            lint_schemas(&schemas, &routes)
+        };
+        let (schemas, routes) = two();
+        let target = routes.iter().find(|r| schemas[*r].table == item_json()["table"].as_str().unwrap()).unwrap();
+
+        let ok = lint(json!({ "type": "create_via_route", "route": target, "as": "x", "body": {}, "then_set_parent": { "status": "{x.id}" } }));
+        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+
+        for (bad, message) in [
+            (json!({ "type": "create_via_route", "route": "nope", "body": {} }), "is not a loaded route"),
+            (json!({ "type": "create_via_route", "route": target }), "requires 'body'"),
+            (json!({ "type": "create_via_route", "route": target, "body": {}, "as": "parent" }), "reserved name"),
+            (json!({ "type": "create_via_route", "route": target, "body": {}, "then_set_parent": { "nope": "1" } }), "then_set_parent 'nope'"),
+        ] {
+            let r = lint(bad);
+            assert!(r.errors.iter().any(|e| e.contains(message)), "{}: {:?}", message, r.errors);
+        }
     }
 
     #[test]
