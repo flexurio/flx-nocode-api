@@ -240,10 +240,11 @@ cp .env.example .env
 |----------|-------------|
 | `CUSTOME_JWT_QUERY` | SQL run at login to enrich the JWT `cs` claim. Use `{:?}` as the user‑id placeholder, e.g. `SELECT email FROM flx_users WHERE id = {:?}`. (`CUSTOM_JWT_QUERY` is also accepted.) The first row is used: its `cs` column if present, otherwise the first column; keep the column textual to preserve leading zeros. The query runs once at boot for the `admin` user and logs a warning if it fails or returns nothing. |
 | `IDEMPOTENCY_TTL_HOURS` | How long an `Idempotency-Key` is remembered (default `24`). See [§25.5b](#255b-safe-retries-idempotency-key). |
-| `WHITE_LIST_IP` | Comma‑separated IPs / CIDR ranges that bypass JWT validation. They never count as admin (`/admin/*`, `/seed`). Do not list your reverse proxy's address. |
+| `WHITE_LIST_IP` | Comma‑separated IPs / CIDR ranges that bypass JWT validation. They never count as admin (`/admin/*`, `/seed`). For programs, an [API key](#api-keys) is safer. Do not list your reverse proxy's address. |
 | `TRUST_PROXY_HEADERS` | `true` to take the client address from `X-Forwarded-For` / `X-Real-IP`. Default `false`: the address of the TCP connection is used. Set it only when every request passes through your proxy. |
 | `TRUSTED_PROXIES` | IPs / CIDR ranges of your proxies. The client address is the last `X-Forwarded-For` hop that is not one of them. |
 | `ADMIN_ROLES` | Roles that may call `/admin/*` and `/seed`. Default `admin,Super Admin,Administrator`. |
+| `API_KEY_SYNC_SECS` | How often each process reads the [API keys](#api-keys) again (default `30`). |
 | `ALLOW_REGISTER` | `true` to open `POST /register`. Default `false` (`403`). |
 | `OUTBOUND_HTTP_TIMEOUT_SECS` | Timeout of calls to `function_endpoint` and external validations. Redirects are not followed. |
 | `CONVERTER_JWT_SECRET` | HMAC secret to verify externally‑issued JWTs (converter‑token mode). |
@@ -478,6 +479,7 @@ A complete purchasing example (supplier, product, purchase order with approval, 
 ```
 
 * `routes` — entities to expose. Each must have a matching `entity/<name>.json`.
+* `oidc` — OpenID Connect providers whose tokens are accepted ([§16](#single-sign-on-oidc)).
 * `route_publics` — routes reachable without a JWT. A plain name opens `GET` only; list `methods` to open others. `/login` is always public.
 
 ### Adding a new route
@@ -2849,6 +2851,7 @@ Core / system endpoints:
 | `POST /admin/schedules/<name>/run` | Run a schedule now (admin; `409` if it is already running). |
 | `POST /mcp` | MCP Streamable HTTP endpoint (see [§18](#18-mcp-server-model-context-protocol)). |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | MCP Protected Resource Metadata (RFC 9728), public. |
+| `GET` / `POST /admin/api-keys`, `DELETE /admin/api-keys/{id}` | API keys for programs (admin). See [§16](#api-keys). |
 | `GET /static/...` | Static files from `LOC_STATIC` (directory listing in debug mode). |
 
 ---
@@ -2898,7 +2901,55 @@ The same filter, without `except_roles`, can stand on one `allows[]` entry of `r
 * `TRACE` and the stored-procedure `PATCH /<route>` cannot be limited and are refused (`403`) to scoped callers. `GET /audit_trail` asks them for `entity` and `record_id`.
 * Your own SQL (`SQL:` hooks, guards, schedules, raw trigger actions) is not filtered.
 
+### API keys
+
+For programs: a shop, a scale, another system. An administrator creates a key:
+
+```bash
+curl -X POST http://localhost:8080/admin/api-keys -H "Authorization: Bearer <admin jwt>" -H "Content-Type: application/json" \
+  -d '{ "name": "Web shop", "roles": ["sales"], "user_id": 77, "claims": { "branch_id": 3 }, "allowed_ips": ["203.0.113.0/24"], "expires": 365 }'
+```
+
+The answer holds the `key` (`flxk_…`). It is shown this once; only its hash is stored. The program sends it as `X-API-Key: flxk_…` or `Authorization: Bearer flxk_…`.
+
+* The key has exactly the `roles` you give it, so `rules.json` and `row_scope` decide what it may do, as for a person. Give it a role of its own rather than an administrator role.
+* `user_id` is what `created_by_id` and `{user.id}` say (default: you). `claims` can be read as `{user.<claim>}`.
+* `expires` is a number of days or a time (RFC 3339). Without it, the key is valid until you revoke it. `allowed_ips` limits the addresses it can be used from.
+* `GET /admin/api-keys` lists the keys with their last use, and `DELETE /admin/api-keys/{id}` revokes one. Other replicas follow at once with Redis, otherwise within `API_KEY_SYNC_SECS` (default 30).
+
+### Single sign-on (`oidc`)
+
+Accept the tokens of Keycloak, Microsoft Entra, Google, Auth0 or another OpenID Connect provider. Name it in `routes.json`:
+
+```json
+"oidc": [{
+  "issuer": "https://id.example.com/realms/erp",
+  "audience": "erp-api",
+  "claims": { "roles": "realm_access.roles" },
+  "roles": { "erp-sales": "sales", "erp-admins": "admin" }
+}]
+```
+
+The client signs in at the provider and sends the token it gets as `Authorization: Bearer …`. The signature is checked with the keys the provider publishes; new keys are picked up without a restart. `/login` keeps working beside it.
+
+| Key | Meaning |
+|---|---|
+| `issuer` | Exactly the `iss` of the tokens. `https://`, except on localhost. |
+| `audience` | The `aud` meant for this API, one or a list. Required: other applications of the same provider get tokens too. |
+| `link` | `email` (default): the caller is the enabled `flx_users` account with the token's e-mail, with that account's roles and `CUSTOM_JWT_QUERY` claims. There must be such an account; none is created. `none`: the token alone says who it is. |
+| `roles` | Role of the provider → role here, added to those of the account. Roles that are not listed give nothing. |
+| `default_roles` | Roles of everyone who signs in through this provider. |
+| `claims` | Where to find `id` (default `sub`), `name`, `email`, `roles` and `custom` (the `cs` claim), as dotted paths. |
+| `jwks_url` | The keys, if the provider has no `/.well-known/openid-configuration`. |
+
+* All claims of the token can be read as `{user.<claim>}`, e.g. in `row_scope`.
+* With `link: "email"`, use only providers where people cannot choose any e-mail address themselves. A token that says `email_verified: false` is refused. For Microsoft Entra, use the issuer of your own tenant.
+* Changes to an account (roles, `enabled`) take effect within a minute.
+* Electronic signatures ask for the password in `flx_users`; an account without one cannot sign.
+
 ### Converter‑token mode (external IdP)
+
+For one provider with a fixed key and claims in Flexurio's own form. Prefer [`oidc`](#single-sign-on-oidc) for anything new.
 
 When `routes.json` defines a non‑default `converter_token` mapping, JWTs are issued by an external identity provider and Flexurio **verifies their signature** using the `CONVERTER_JWT_*` variables ([§5](#5-environment-variables-env)). This is fail‑closed: with no verification key configured, converter‑token requests are rejected (unless `CONVERTER_JWT_INSECURE_SKIP_VERIFY=true`).
 

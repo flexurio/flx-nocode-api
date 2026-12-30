@@ -141,6 +141,11 @@ pub fn validate_token(
     req: &actix_web::HttpRequest,
     state: &web::Data<AppState>,
 ) -> Result<Claims, Box<HttpResponse>> {
+    // Before everything else: a key says who calls, an address or a disabled login does not.
+    if let Some(answer) = crate::api_keys::authenticate(req) {
+        return answer.map_err(|e| Box::new(HttpResponse::Unauthorized().json(e)));
+    }
+
     // Fast path: whitelisted machine-to-machine callers
     if is_ip_whitelisted(req, &state.whitelist_ips) {
         return Ok(Claims::default());
@@ -711,6 +716,18 @@ pub async fn check_custom_jwt_query(state: &AppState) {
     }
 }
 
+/// What `CUSTOM_JWT_QUERY` adds for a user: `cs` and the further claims.
+pub(crate) async fn custom_claims(state: &AppState, id_user: &str) -> (String, Map<String, Value>) {
+    let Some(sql) = custom_jwt_query() else { return Default::default() };
+    match run_custom_jwt_query(state, &sql, id_user).await {
+        // This value marks tokens of an external issuer, which `rules.json` does not restrict.
+        Ok((cs, _)) if cs == "converter_token" => eprintln!("CUSTOM_JWT_QUERY returned the reserved value 'converter_token'"),
+        Ok(row) => return row,
+        Err(e) => eprintln!("Error executing custom JWT query: {}", e),
+    }
+    Default::default()
+}
+
 // Handler untuk login dan generate token
 pub async fn create_token(
     id_user: String,
@@ -723,15 +740,7 @@ pub async fn create_token(
         .expect("valid timestamp")
         .timestamp() as usize;
 
-    let mut custom = (String::new(), Map::new());
-    if let Some(sql) = custom_jwt_query() {
-        match run_custom_jwt_query(&state, &sql, &id_user).await {
-            // This value marks tokens of an external issuer, which `rules.json` does not restrict.
-            Ok((cs, _)) if cs == "converter_token" => eprintln!("CUSTOM_JWT_QUERY returned the reserved value 'converter_token'"),
-            Ok(row) => custom = row,
-            Err(e) => eprintln!("Error executing custom JWT query: {}", e),
-        }
-    }
+    let custom = custom_claims(&state, &id_user).await;
 
     let claims = Claims {
         jti: Some(new_jti()),
@@ -884,6 +893,10 @@ pub fn get_user_info_from_token(
     use actix_web::HttpMessage;
     if let Some(claims) = req.extensions().get::<Claims>() {
         return Ok(claims.clone());
+    }
+
+    if let Some(answer) = crate::api_keys::authenticate(req) {
+        return answer.map_err(|_| false);
     }
 
     if is_ip_whitelisted(req, &state.whitelist_ips) {

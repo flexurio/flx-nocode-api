@@ -61,7 +61,7 @@ pub fn run_config_lint() -> anyhow::Result<()> {
     }
     report.merge(crate::nocode::validate::lint_rules(&crate::config::boot_config().rules, &crate::config::boot_config().schemas));
     report.merge(crate::nocode::validate::lint_schedules(&crate::config::boot_config().schedules, &crate::config::boot_config().schemas));
-
+    report.errors.extend(crate::oidc::lint(&crate::config::boot_config().config.oidc));
     report.merge(crate::nocode::validate::lint_email_templates(&crate::config::CONFIG_LOCATION, &SCHEMAS.0, &crate::config::boot_config().schedules));
 
     for w in &report.warnings {

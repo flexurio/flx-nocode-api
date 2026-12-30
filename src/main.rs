@@ -348,6 +348,15 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("ERROR: could not create flx_config_history ({}); /admin/config cannot save", msg);
     }
 
+    // ── API keys ─────────────────────────────────────────────────────────────
+    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::api_keys::table_schema());
+    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table(flx_nocode_api::api_keys::TABLE.into(), &app_state, sql_t, sql_i).await;
+    if ok {
+        flx_nocode_api::api_keys::start(app_state.clone()).await;
+    } else {
+        eprintln!("ERROR: could not create flx_api_keys ({}); API keys will not work", msg);
+    }
+
     // ── CUSTOM_JWT_QUERY sanity check (after table generation) ───────────────
     if require_auth {
         flx_nocode_api::auth::check_custom_jwt_query(&app_state).await;

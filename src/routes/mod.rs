@@ -725,6 +725,50 @@ async fn config_rollback(state: web::Data<AppState>, req: HttpRequest, body: web
     answer_config(result)
 }
 
+// ── API keys ──────────────────────────────────────────────────────────────────
+
+async fn api_key_list(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    match crate::api_keys::list(&state).await {
+        Ok(keys) => envelope("Success", keys.len(), Value::Array(keys)),
+        Err(e) => e.respond(),
+    }
+}
+
+fn audit_key(req: &HttpRequest, actor: String, action: &str, id: &str) {
+    crate::audit::write_audit(&crate::audit::AuditEntry {
+        at: chrono::Local::now().to_rfc3339(),
+        actor_id: actor,
+        action,
+        route: crate::api_keys::TABLE,
+        id: Some(id),
+        ip: Some(crate::helpers::get_client_ip(req).as_str()),
+    });
+}
+
+async fn api_key_create(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::api_keys::NewKey>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    match crate::api_keys::create(&state, body.into_inner(), &actor).await {
+        Ok(key) => {
+            audit_key(&req, actor, "API_KEY_CREATE", &key["id"].to_string());
+            envelope("Success", 1, key)
+        }
+        Err(e) => e.respond(),
+    }
+}
+
+async fn api_key_revoke(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    let id = path.into_inner();
+    match crate::api_keys::revoke(&state, id).await {
+        Ok(()) => {
+            audit_key(&req, actor, "API_KEY_REVOKE", &id.to_string());
+            envelope("API key revoked", 1, Value::Null)
+        }
+        Err(e) => e.respond(),
+    }
+}
+
 // ── Metadata ──────────────────────────────────────────────────────────────────
 
 async fn meta_list(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
@@ -966,6 +1010,8 @@ pub fn configure_routes(
     cfg.service(web::resource("/admin/config/history/{id}").route(web::get().to(config_change)));
     cfg.service(web::resource("/admin/config/rollback").route(web::post().to(config_rollback)));
     cfg.service(web::resource("/admin/config/doc/{document:.+}").route(web::get().to(config_document)));
+    cfg.service(web::resource("/admin/api-keys").route(web::get().to(api_key_list)).route(web::post().to(api_key_create)));
+    cfg.service(web::resource("/admin/api-keys/{id}").route(web::delete().to(api_key_revoke)));
     cfg.service(web::resource("/admin/outbox").route(web::get().to(admin_outbox_list)));
     cfg.service(web::resource("/admin/outbox/replay").route(web::post().to(admin_outbox_replay)));
     cfg.service(web::resource("/admin/outbox/{id}").route(web::get().to(admin_outbox_get)));

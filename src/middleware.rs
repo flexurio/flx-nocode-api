@@ -148,6 +148,22 @@ pub struct AuthMiddlewareImpl<S> { service: Rc<S> }
 
 const AUTH_WHITELIST: [&str; 6] = ["/login", "/register", "/healthz", "/livez", "/readyz", "/token/refresh"];
 
+fn refuse(req: ServiceRequest, resp: HttpResponse) -> ServiceResponse<BoxBody> {
+    #[allow(unused_mut)]
+    let mut resp = resp.map_into_boxed_body();
+    // MCP spec: a 401 from the MCP endpoint carries a
+    // WWW-Authenticate challenge pointing at the resource metadata.
+    #[cfg(feature = "mcp")]
+    if resp.status() == actix_web::http::StatusCode::UNAUTHORIZED && crate::mcp::MCP_CONFIG.is_mcp_path(req.path()) {
+        let presented = req.headers().contains_key(actix_web::http::header::AUTHORIZATION);
+        let challenge = crate::mcp::auth::www_authenticate(&crate::mcp::MCP_CONFIG, presented);
+        if let Ok(v) = actix_web::http::header::HeaderValue::from_str(&challenge) {
+            resp.headers_mut().insert(actix_web::http::header::WWW_AUTHENTICATE, v);
+        }
+    }
+    req.into_response(resp)
+}
+
 impl<S> Service<ServiceRequest> for AuthMiddlewareImpl<S>
 where
     S: Service<ServiceRequest, Response = ServiceResponse<BoxBody>, Error = Error> + 'static,
@@ -188,6 +204,22 @@ where
             let fut = self.service.call(req);
             return Box::pin(fut);
         }
+        // Tokens of an OpenID Connect provider: their keys may have to be fetched.
+        if let Some(state) = req.app_data::<web::Data<AppState>>().filter(|s| s.require_auth).cloned()
+            && let Some(presented) = crate::oidc::presented(req.request())
+        {
+            let service = self.service.clone();
+            return Box::pin(async move {
+                match crate::oidc::authenticate(&state, presented).await {
+                    Ok(claims) => {
+                        use actix_web::HttpMessage;
+                        req.extensions_mut().insert(claims);
+                        service.call(req).await
+                    }
+                    Err(e) => Ok(refuse(req, HttpResponse::Unauthorized().json(e))),
+                }
+            });
+        }
         // Validate token
         if let Some(app_state) = req.app_data::<web::Data<AppState>>() {
             #[allow(clippy::needless_borrow)]
@@ -199,22 +231,8 @@ where
                     Box::pin(fut)
                 }
                 Err(err_resp) => {
-                    #[allow(unused_mut)]
-                    let mut resp = err_resp.map_into_boxed_body();
-                    // MCP spec: a 401 from the MCP endpoint carries a
-                    // WWW-Authenticate challenge pointing at the resource metadata.
-                    #[cfg(feature = "mcp")]
-                    if resp.status() == actix_web::http::StatusCode::UNAUTHORIZED
-                        && crate::mcp::MCP_CONFIG.is_mcp_path(req.path())
-                    {
-                        let presented = req.headers().contains_key(actix_web::http::header::AUTHORIZATION);
-                        let challenge = crate::mcp::auth::www_authenticate(&crate::mcp::MCP_CONFIG, presented);
-                        if let Ok(v) = actix_web::http::header::HeaderValue::from_str(&challenge) {
-                            resp.headers_mut().insert(actix_web::http::header::WWW_AUTHENTICATE, v);
-                        }
-                    }
-                    let (parts, _pl) = req.into_parts();
-                    Box::pin(async move { Ok(ServiceResponse::new(parts, resp)) })
+                    let refused = refuse(req, *err_resp);
+                    Box::pin(async move { Ok(refused) })
                 }
             }
         } else {

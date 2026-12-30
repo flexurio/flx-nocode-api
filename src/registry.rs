@@ -38,6 +38,7 @@ pub struct Registry {
     pub fingerprints: HashMap<String, u64>,
     /// Merged declarative cron schedules (hot-reloaded with the registry).
     pub schedules: Arc<Vec<ScheduleDef>>,
+    pub oidc: Vec<crate::oidc::Provider>,
 }
 
 impl Registry {
@@ -53,6 +54,7 @@ impl Registry {
             rules: Arc::new(crate::auth::parse_rules_value(&loaded.rules)),
             fingerprints: loaded.fingerprints.clone(),
             schedules: Arc::new(loaded.schedules.clone()),
+            oidc: loaded.config.oidc.clone(),
         }
     }
 
@@ -176,6 +178,7 @@ pub fn check(loaded: &LoadedConfig, dir: &str) -> Result<Vec<String>, String> {
         }
         report.merge(crate::nocode::validate::lint_rules(&loaded.rules, &loaded.schemas));
         report.merge(crate::nocode::validate::lint_schedules(&loaded.schedules, &loaded.schemas));
+        report.errors.extend(crate::oidc::lint(&loaded.config.oidc));
         report.merge(crate::nocode::validate::lint_email_templates(dir, &loaded.schemas, &loaded.schedules));
         if !report.errors.is_empty() && mode == crate::startup::LintMode::Strict {
             return Err(format!("configuration lint failed ({} error(s)): {}", report.errors.len(), report.errors.join(" | ")));

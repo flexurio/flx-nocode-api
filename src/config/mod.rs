@@ -65,6 +65,7 @@ impl Default for LoadedConfig {
                 route_publics: vec![],
                 converter_token: crate::auth::ClaimsConverter::default(),
                 schedules: vec![],
+                oidc: vec![],
             },
             schemas: HashMap::new(),
             ref_foreign_keys: vec![],

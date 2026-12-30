@@ -4,6 +4,7 @@
 //! lives here so benchmarks (`benches/`) and integration tests (`tests/`) can
 //! exercise the query compiler, planner and services directly.
 
+pub mod api_keys;
 pub mod audit;
 pub mod auth;
 pub mod cli;
@@ -21,6 +22,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod model;
 pub mod nocode;
+pub mod oidc;
 pub mod rate_limit;
 pub mod registry;
 pub mod routes;

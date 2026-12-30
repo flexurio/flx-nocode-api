@@ -66,6 +66,9 @@ pub struct Config {
     pub converter_token: ClaimsConverter,
     #[serde(default)]
     pub schedules: Vec<ScheduleDef>,
+    /// OpenID Connect providers whose tokens are accepted.
+    #[serde(default)]
+    pub oidc: Vec<crate::oidc::Provider>,
 }
 
 pub struct ParamJoin {

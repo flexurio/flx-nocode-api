@@ -127,10 +127,7 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
     };
     let q_user = QQ::from("flx_users")
         .select(["id", "name", pass_expr]) // columns needed for auth
-        .r#where(QF::And(vec![
-            QF::Eq("email".into(), QV::Str(email.to_string())),
-            QF::Eq("enabled".into(), QV::Bool(true)),
-        ]))
+        .r#where(active_user(QF::Eq("email".into(), QV::Str(email.to_string()))))
         .limit(1);
     if *crate::ISDEBUG {
         let (sql_dbg, _params_dbg) = ds.preview_sql(&q_user);
@@ -330,6 +327,17 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         })
 }
 
+/// `filter`, without the soft-deleted rows of `table`.
+fn not_deleted(table: &str, filter: QF) -> QF {
+    let soft = crate::registry::schema_of_table(table).is_some_and(|s| s.columns.iter().any(|c| c.name == "deleted_at"));
+    if soft { QF::And(vec![filter, QF::IsNull("deleted_at".into())]) } else { filter }
+}
+
+/// The accounts that `filter` selects and that may be used: enabled and not deleted.
+pub(crate) fn active_user(filter: QF) -> QF {
+    not_deleted("flx_users", QF::And(vec![filter, QF::Eq("enabled".into(), QV::Bool(true))]))
+}
+
 /// Comma-separated `<flx_roles.endpoint>/<flx_roles.role>` entries of a user, as
 /// embedded in the JWT `rl` claim (e.g. `"plant_qa_manager/1,flx_roles/127"`).
 /// Every name-based check (`transitions[].roles`, `{user.roles}`, `{user.has_role:x}`,
@@ -344,7 +352,7 @@ pub async fn roles_for_user(state: &AppState, id_user_str: &str) -> String {
     };
     let q_roles = QQ::from("flx_roles")
         .select(["endpoint", "role"])
-        .r#where(QF::Eq("id_users".into(), id_roles_filter));
+        .r#where(not_deleted("flx_roles", QF::Eq("id_users".into(), id_roles_filter)));
     let roles_rows = state.store.query(&q_roles).await.unwrap_or_default();
 
     let mut result = String::with_capacity(roles_rows.len() * 20);
@@ -422,10 +430,7 @@ pub async fn refresh_token(state: web::Data<AppState>, req: actix_web::HttpReque
     // The user must still exist and be enabled.
     let q_user = QQ::from("flx_users")
         .select(["id", "name"])
-        .r#where(QF::And(vec![
-            QF::Eq("id".into(), if let Ok(n) = claims.id.parse::<i64>() { QV::I64(n) } else { QV::Str(claims.id.clone()) }),
-            QF::Eq("enabled".into(), QV::Bool(true)),
-        ]))
+        .r#where(active_user(QF::Eq("id".into(), if let Ok(n) = claims.id.parse::<i64>() { QV::I64(n) } else { QV::Str(claims.id.clone()) })))
         .limit(1);
     let rows = match state.store.query(&q_user).await {
         Ok(r) => r,
@@ -606,10 +611,7 @@ pub async fn verify_password(
     };
     let q_user = QQ::from("flx_users")
         .select(["id", pass_expr])
-        .r#where(QF::And(vec![
-            QF::Eq("id".into(), id_val),
-            QF::Eq("enabled".into(), QV::Bool(true)),
-        ]))
+        .r#where(active_user(QF::Eq("id".into(), id_val)))
         .limit(1);
 
     let rows = match state.store.query(&q_user).await {

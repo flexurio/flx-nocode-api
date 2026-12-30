@@ -128,10 +128,7 @@ async fn claims_from_email(
 ) -> anyhow::Result<(Claims, String)> {
     let q_user = QQ::from("flx_users")
         .select(["id", "name"])
-        .r#where(QF::And(vec![
-            QF::Eq("email".into(), QV::Str(email.to_string())),
-            QF::Eq("enabled".into(), QV::Bool(true)),
-        ]))
+        .r#where(crate::core::active_user(QF::Eq("email".into(), QV::Str(email.to_string()))))
         .limit(1);
     let rows = state
         .store
@@ -151,26 +148,7 @@ async fn claims_from_email(
         .unwrap_or(email)
         .to_string();
 
-    let id_filter = id
-        .parse::<i64>()
-        .map(QV::I64)
-        .unwrap_or_else(|_| QV::Str(id.clone()));
-    let q_roles = QQ::from("flx_roles")
-        .select(["role"])
-        .r#where(QF::Eq("id_users".into(), id_filter));
-    let roles = state
-        .store
-        .query(&q_roles)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|r| match r.get("role") {
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(Value::Number(n)) => Some(n.to_string()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join(",");
+    let roles = crate::core::roles_for_user(state, &id).await;
 
     let token = create_token(id, name, state.clone(), roles).await;
     if token.is_empty() {

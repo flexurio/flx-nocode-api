@@ -47,6 +47,15 @@ pub fn announce_config(state: &AppState) {
     send(state, "*", CONFIG, None);
 }
 
+const KEYS: &str = "api_keys";
+
+/// API keys changed; the other replicas read them again.
+pub fn announce_keys(state: &AppState) {
+    if state.is_cachedb {
+        send(state, "*", KEYS, None);
+    }
+}
+
 /// Announce a committed change to the streams of every replica.
 pub fn publish(state: &AppState, entity: &str, action: &str, id: Option<&str>) {
     if *MAX_OPEN > 0 {
@@ -67,7 +76,9 @@ fn send(state: &AppState, entity: &str, action: &str, id: Option<&str>) {
             let _ = tokio::time::timeout(Duration::from_secs(2), send).await;
         });
     }
-    let _ = BUS.send(Arc::new(change));
+    if action != KEYS {
+        let _ = BUS.send(Arc::new(change));
+    }
 }
 
 /// Receive the changes made on other replicas.
@@ -89,6 +100,12 @@ pub fn start_relay(state: web::Data<AppState>) {
                             && let Err(e) = crate::registry::reload(state).await
                         {
                             crate::log::log_output("ERROR", "CONFIG-RELOAD", "relay", e, true);
+                        }
+                        if envelope.change.action == KEYS {
+                            if let Err(e) = crate::api_keys::sync(state).await {
+                                crate::log::log_output("ERROR", "API-KEYS", "relay", e.to_string(), true);
+                            }
+                            continue;
                         }
                         let _ = BUS.send(Arc::new(envelope.change));
                     }
