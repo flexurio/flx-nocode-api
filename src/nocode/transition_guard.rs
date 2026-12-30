@@ -292,7 +292,7 @@ mod tests {
             (json!({"message": "m"}), "guard SQL is empty"),
             (json!({"sql": "SELECT {record.nope}", "message": "m"}), "{record.nope} is not a column"),
             (json!({"sql": "SELECT {parent.id}", "message": "m"}), "Unresolved placeholder"),
-            (json!({"sql": "SELECT {user.email}", "message": "m"}), "Unknown user placeholder"),
+            (json!({"sql": "SELECT {user.e-mail}", "message": "m"}), "Unknown user placeholder"),
             (json!({"sql": "SELECT '{record.code}' = 'x'", "message": "m"}), "inside quotes"),
             (json!({"sql": "SELECT id = ? FROM t", "message": "m"}), "'?' is reserved"),
             (json!({"sql": "DELETE FROM t", "message": "m"}), "read-only SELECT"),

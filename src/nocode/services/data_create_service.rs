@@ -156,6 +156,10 @@ pub async fn process_insert_request(
         enforce_initial_state(table_schema, map).map_err(err)?;
     }
 
+    // A column that decides who sees the record is set for the caller.
+    let scope = crate::nocode::row_scope::WriteScope::of(state, table_schema, claims_opt.as_ref(), &[(req.path(), "POST")]);
+    scope.fill(&mut body);
+
     // 2. Handle Write Queue
     let isqueue = parameters
         .as_object()
@@ -202,7 +206,7 @@ pub async fn process_insert_request(
     }
 
     let once = crate::nocode::idempotency::IdemKey::from_request(req, route, actor_id_opt.as_deref(), &body).map_err(err)?;
-    let prepared = prepare_insert(state, table_schema, route, &mut body, actor_id_opt.as_deref())?;
+    let prepared = prepare_insert(state, table_schema, route, &mut body, actor_id_opt.as_deref(), claims_opt.as_ref())?;
 
     // 7. Execute Repository
     let auth_token = req
@@ -231,12 +235,13 @@ pub async fn process_insert_request(
         claims: claims_opt.as_ref(),
         audit_ctx,
         depth: 0,
+        scope,
     };
 
     // A `columns[].function` id is MAX(id)+1 read inside the transaction; on MySQL (REPEATABLE READ,
     // non-locking read) two concurrent creates can compute the same number and the loser fails on the
     // primary key. Retry with a fresh transaction (re-reading MAX) instead of answering 409.
-    let generated_id = !prepared.function_id_split.is_empty();
+    let generated_id = !prepared.generated.is_empty();
     let mut attempt = 0u32;
     let insert_result = loop {
         attempt += 1;
@@ -292,6 +297,7 @@ pub(super) fn prepare_insert(
     route: &str,
     body: &mut Value,
     actor_id: Option<&str>,
+    claims: Option<&crate::auth::Claims>,
 ) -> Result<data_create_repo::PreparedInsert, WebResponse> {
     // 3. Validate Table Existence
     if table_schema.table.is_empty() {
@@ -299,6 +305,11 @@ pub(super) fn prepare_insert(
             "Entity {} on folder config/{}.json not found",
             route, route
         )));
+    }
+
+    // Computed columns replace whatever the client sent for them.
+    if let Some(map) = body.as_object_mut() {
+        crate::nocode::computed::on_create(table_schema, map, claims).map_err(err)?;
     }
 
     // Pre-compute the cleaned post.columns names once (strip trailing '*').
@@ -378,7 +389,7 @@ pub(super) fn prepare_insert(
         .filter(|col| {
             !col.auto_increment
                 && !skip_columns.contains(col.name.as_str())
-                && post_column_names.contains(col.name.as_str())
+                && (post_column_names.contains(col.name.as_str()) || !col.compute.is_empty())
         })
         .collect();
 
@@ -393,13 +404,9 @@ pub(super) fn prepare_insert(
         }
     }
 
-    // Custom id generation tokens (hoisted out of the per-column loop).
-    let function_id_split: Vec<String> = table_schema
-        .columns
-        .iter()
-        .find(|c| c.name == "id" && !c.function.is_empty())
-        .map(|c| c.function.split('/').map(|s| s.to_string()).collect())
-        .unwrap_or_default();
+    // Filled inside the transaction, whatever the client sent.
+    let generated: Vec<String> =
+        table_schema.columns.iter().filter(|c| !c.function.is_empty() && !c.auto_increment).map(|c| c.name.clone()).collect();
 
     // Params collecting
     let mut fk_checks: Vec<(String, String, String, String, String)> =
@@ -426,8 +433,8 @@ pub(super) fn prepare_insert(
             }
         }
 
-        // Skip if handled as formula, or if id is generated via function (handled in repo).
-        if isformula || (col.name == "id" && !col.function.is_empty()) {
+        // Skip if handled as formula, or generated via function (handled in repo).
+        if isformula || generated.contains(&col.name) {
             continue;
         }
 
@@ -526,7 +533,7 @@ pub(super) fn prepare_insert(
                 ));
             }
         } else if is_float {
-            if let Ok(f) = value_for_db.parse::<f64>() {
+            if let Some(f) = value_for_db.parse::<f64>().ok().filter(|_| crate::database::numeric::fits_f64(&value_for_db)) {
                 doc_map.insert(col.name.clone(), serde_json::json!(f));
                 insert_fields.push((col.name.clone(), InsertValue::Param(DbParam::F64(f))));
             } else if value_for_db.is_empty() && col.nullable {
@@ -601,7 +608,7 @@ pub(super) fn prepare_insert(
                     .filter(|c| {
                         !c.auto_increment
                             && !skip_columns.contains(c.name.as_str())
-                            && (detail_post_cols.is_empty() || detail_post_cols.contains(c.name.as_str()))
+                            && (detail_post_cols.is_empty() || detail_post_cols.contains(c.name.as_str()) || !c.compute.is_empty())
                     })
                     .map(|c| c.name.clone())
                     .collect();
@@ -772,28 +779,25 @@ pub(super) fn prepare_insert(
                                     row_values.push(InsertValue::Param(DbParam::Null));
                                 }
                             }
-                        } else if is_int {
-                            if let Ok(n) = value_for_db.parse::<i64>() {
-                                item_resp_map.insert(col_name.clone(), serde_json::json!(n));
-                                row_values.push(InsertValue::Param(DbParam::I64(n)));
-                            } else {
-                                item_resp_map.insert(
-                                    col_name.clone(),
-                                    raw_val.cloned().unwrap_or(Value::Null),
-                                );
-                                row_values.push(InsertValue::Param(DbParam::Null));
-                            }
-                        } else if is_float {
-                            if let Ok(f) = value_for_db.parse::<f64>() {
-                                item_resp_map.insert(col_name.clone(), serde_json::json!(f));
-                                row_values.push(InsertValue::Param(DbParam::F64(f)));
-                            } else {
-                                item_resp_map.insert(
-                                    col_name.clone(),
-                                    raw_val.cloned().unwrap_or(Value::Null),
-                                );
-                                row_values.push(InsertValue::Param(DbParam::Null));
-                            }
+                        } else if is_int || is_float {
+                            let param = crate::database::numeric::number_param(&value_for_db, is_int).ok_or_else(|| {
+                                err(format!(
+                                    "Item #{} in '{}': Invalid field '{}': must be a {}",
+                                    idx + 1,
+                                    detail.field,
+                                    col_name,
+                                    if is_int { "whole number" } else { "number" }
+                                ))
+                            })?;
+                            item_resp_map.insert(
+                                col_name.clone(),
+                                match &param {
+                                    DbParam::I64(n) => serde_json::json!(n),
+                                    DbParam::F64(f) => serde_json::json!(f),
+                                    _ => raw_val.cloned().unwrap_or(Value::Null),
+                                },
+                            );
+                            row_values.push(InsertValue::Param(param));
                         } else if col_def_opt.map(|c| c.nullable).unwrap_or(false)
                             && (matches!(raw_val, None | Some(Value::Null))
                                 || (str_val.is_empty() && is_temporal_type(&type_lower)))
@@ -834,7 +838,7 @@ pub(super) fn prepare_insert(
         insert_fields,
         doc_map,
         fk_checks,
-        function_id_split,
+        generated,
         details: prepared_details,
     })
 }
@@ -874,7 +878,8 @@ pub async fn create_in_tx(
     if let Some(map) = body.as_object_mut() {
         enforce_initial_state(table_schema, map)?;
     }
-    let prepared = prepare_insert(state, table_schema, route, &mut body, create.actor_id).map_err(|e| e.message)?;
+    create.request.scope.fill(&mut body);
+    let prepared = prepare_insert(state, table_schema, route, &mut body, create.actor_id, create.request.claims).map_err(|e| e.message)?;
     let mut outcome = data_create_repo::insert_in_tx(state, &mut *tx, table_schema, &body, prepared, &create.request).await?;
 
     let Some(id) = outcome.data.get("id").filter(|v| !v.is_null()).cloned() else { return Ok(outcome) };

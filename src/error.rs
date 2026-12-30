@@ -29,27 +29,27 @@ pub enum AppError {
 impl ResponseError for AppError {
     fn error_response(&self) -> HttpResponse {
         match self {
-            AppError::Validation(msg) => HttpResponse::BadRequest().json(serde_json::json!({"error": msg, "success": false})),
-            AppError::BadRequest(msg) => HttpResponse::BadRequest().json(serde_json::json!({"error": msg, "success": false})),
-            AppError::Auth(msg) => HttpResponse::Unauthorized().json(serde_json::json!({"error": msg, "success": false})),
-            AppError::NotFound(msg) => HttpResponse::NotFound().json(serde_json::json!({"error": msg, "success": false})),
-            AppError::Config(msg) => HttpResponse::InternalServerError().json(serde_json::json!({"error": format!("Configuration Error: {}", msg), "success": false})),
+            AppError::Validation(msg) => HttpResponse::BadRequest().json(serde_json::json!({"message": msg, "success": false})),
+            AppError::BadRequest(msg) => HttpResponse::BadRequest().json(serde_json::json!({"message": msg, "success": false})),
+            AppError::Auth(msg) => HttpResponse::Unauthorized().json(serde_json::json!({"message": msg, "success": false})),
+            AppError::NotFound(msg) => HttpResponse::NotFound().json(serde_json::json!({"message": msg, "success": false})),
+            AppError::Config(msg) => HttpResponse::InternalServerError().json(serde_json::json!({"message": format!("Configuration Error: {}", msg), "success": false})),
             // Don't leak internal DB/IO errors to client, log them if needed in the caller or here via tracing
             AppError::Database(e) => {
                 eprintln!("Database Error: {}", e);
-                HttpResponse::InternalServerError().json(serde_json::json!({"error": "Internal Database Error", "success": false}))
+                HttpResponse::InternalServerError().json(serde_json::json!({"message": "Internal Database Error", "success": false}))
             }
             AppError::Io(e) => {
                 eprintln!("IO Error: {}", e);
-                HttpResponse::InternalServerError().json(serde_json::json!({"error": "Internal IO Error", "success": false}))
+                HttpResponse::InternalServerError().json(serde_json::json!({"message": "Internal IO Error", "success": false}))
             }
             AppError::Internal(msg) => {
                 eprintln!("Internal Error: {}", msg);
-                HttpResponse::InternalServerError().json(serde_json::json!({"error": "Internal Server Error", "success": false}))
+                HttpResponse::InternalServerError().json(serde_json::json!({"message": "Internal Server Error", "success": false}))
             },
             AppError::Anyhow(e) => {
                 eprintln!("Unexpected Error: {}", e);
-                HttpResponse::InternalServerError().json(serde_json::json!({"error": "Internal Server Error", "success": false}))
+                HttpResponse::InternalServerError().json(serde_json::json!({"message": "Internal Server Error", "success": false}))
             }
         }
     }
@@ -194,15 +194,88 @@ pub fn classify_db_error(msg: &str) -> DbErrorKind {
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
+    /// Stable, machine-readable reason (see [`code_for`] and the README).
+    pub code: &'static str,
     pub message: String,
     /// Server-side detail (logged, never sent).
     pub detail: Option<String>,
 }
 
+/// Default `code` of a status, refined by the fixed prefixes of our own messages.
+pub fn code_for(status: StatusCode, msg: &str) -> &'static str {
+    use crate::nocode::repositories::data_update_repo as guards;
+    match status.as_u16() {
+        400 => "bad_request",
+        401 if msg.starts_with("Unauthorized") => "access_denied",
+        401 => "unauthenticated",
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        409 if msg.starts_with(guards::CONFLICT_PREFIX) => "version_conflict",
+        409 => "duplicate",
+        413 => "payload_too_large",
+        422 if msg.starts_with(crate::nocode::idempotency::ERROR_PREFIX) => "idempotency_mismatch",
+        422 if msg.contains("foreign key") => "reference_invalid",
+        422 => "unprocessable",
+        424 => "not_configured",
+        429 => "rate_limited",
+        503 => "unavailable",
+        s if s >= 500 => "internal",
+        _ => "bad_request",
+    }
+}
+
+/// The one shape of an error response.
+pub fn error_body(code: &str, message: &str, request_id: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "success": false, "code": code, "message": message, "total_data": 0, "data": null });
+    if let Some(id) = request_id {
+        body["request_id"] = id.into();
+    }
+    body
+}
+
+/// Middleware: every error answer, whoever built it, leaves as [`error_body`]. `data` and a `code`
+/// the handler set are kept; headers (`WWW-Authenticate`, `Retry-After`) stay as they are.
+pub async fn uniform_errors(
+    req: actix_web::dev::ServiceRequest,
+    next: actix_web::middleware::Next<actix_web::body::BoxBody>,
+) -> Result<actix_web::dev::ServiceResponse<actix_web::body::BoxBody>, actix_web::Error> {
+    #[cfg(feature = "mcp")]
+    let json_rpc = crate::mcp::MCP_CONFIG.is_mcp_path(req.path());
+    #[cfg(not(feature = "mcp"))]
+    let json_rpc = false;
+    let res = next.call(req).await?;
+    let status = res.status();
+    if status.as_u16() < 400 || json_rpc {
+        return Ok(res);
+    }
+    let (request, res) = res.into_parts();
+    let (mut res, body) = res.into_parts();
+    let bytes = actix_web::body::to_bytes(body).await.unwrap_or_default();
+    let sent = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    let field = |name: &str| sent.get(name).and_then(serde_json::Value::as_str);
+    let message = field("message")
+        .or_else(|| field("error"))
+        .or(sent.as_str())
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or("Error"));
+    let request_id = request.headers().get("x-request-id").and_then(|v| v.to_str().ok());
+    let mut body = error_body(field("code").unwrap_or_else(|| code_for(status, message)), message, request_id);
+    if let Some(data) = sent.get("data").filter(|d| !d.is_null()) {
+        body["data"] = data.clone();
+    }
+    use actix_web::http::header;
+    res.headers_mut().remove(header::CONTENT_LENGTH);
+    res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+    let res = res.set_body(actix_web::body::BoxBody::new(body.to_string()));
+    Ok(actix_web::dev::ServiceResponse::new(request, res))
+}
+
 impl ApiError {
     pub fn from_message(msg: &str) -> ApiError {
         let lower = msg.to_ascii_lowercase();
-        let plain = |status: StatusCode| ApiError { status, message: msg.to_string(), detail: None };
+        let plain = |status: StatusCode| ApiError { status, code: code_for(status, msg), message: msg.to_string(), detail: None };
 
         if msg == "Invalid token" || lower.starts_with("unauthorized") || lower.contains("invalid or expired token") {
             return plain(StatusCode::UNAUTHORIZED);
@@ -210,7 +283,7 @@ impl ApiError {
         // Guard rejections: fixed status, whatever words the config values contain.
         use crate::nocode::repositories::data_update_repo as guards;
         if let Some(rest) = msg.strip_prefix(guards::BAD_REQUEST_PREFIX) {
-            return ApiError { status: StatusCode::BAD_REQUEST, message: rest.to_string(), detail: None };
+            return ApiError { status: StatusCode::BAD_REQUEST, code: "validation_failed", message: rest.to_string(), detail: None };
         }
         if msg.starts_with(guards::CONFLICT_PREFIX) {
             return plain(StatusCode::CONFLICT);
@@ -231,6 +304,7 @@ impl ApiError {
             DbErrorKind::UniqueViolation => {
                 return ApiError {
                     status: StatusCode::CONFLICT,
+                    code: "duplicate",
                     message: "Duplicate value: a record with the same unique key already exists".into(),
                     detail: Some(msg.to_string()),
                 };
@@ -238,6 +312,7 @@ impl ApiError {
             DbErrorKind::ForeignKeyViolation => {
                 return ApiError {
                     status: StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "reference_invalid",
                     message: "Referenced record does not exist or is still referenced by other records".into(),
                     detail: Some(msg.to_string()),
                 };
@@ -245,6 +320,7 @@ impl ApiError {
             DbErrorKind::Contention => {
                 return ApiError {
                     status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "database_busy",
                     message: "The database is busy; please retry".into(),
                     detail: Some(msg.to_string()),
                 };
@@ -252,6 +328,7 @@ impl ApiError {
             DbErrorKind::Other => {
                 return ApiError {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "database_error",
                     message: "Database error; see server log (x-request-id)".into(),
                     detail: Some(msg.to_string()),
                 };
@@ -284,6 +361,7 @@ impl ApiError {
         if lower.contains("query :") || lower.contains("select ") || lower.contains("insert into") || lower.contains("update ") {
             return ApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "internal",
                 message: "Internal error; see server log (x-request-id)".into(),
                 detail: Some(msg.to_string()),
             };
@@ -291,14 +369,15 @@ impl ApiError {
         plain(StatusCode::INTERNAL_SERVER_ERROR)
     }
 
-    /// Failure of a DELETE. "Entity ... not found" means that the route's own configuration is
+    /// Failure of a request to a configured route. "Entity ... not found" means that the route's own configuration is
     /// missing (424); a missing row is reported with its own prefix (404).
-    pub fn from_delete_error(msg: &str) -> ApiError {
+    pub fn from_route_error(msg: &str) -> ApiError {
         let mut e = ApiError::from_message(msg);
         if e.status == StatusCode::NOT_FOUND
             && !msg.starts_with(crate::nocode::repositories::data_update_repo::NOT_FOUND_PREFIX)
         {
             e.status = StatusCode::FAILED_DEPENDENCY;
+            e.code = "not_configured";
         }
         e
     }
@@ -312,7 +391,7 @@ impl ApiError {
         if self.status == StatusCode::SERVICE_UNAVAILABLE {
             b.insert_header(("Retry-After", "1"));
         }
-        b.json(crate::model::WebResponse { success: false, message: self.message, total_data: 0, data: serde_json::Value::Null })
+        b.json(error_body(self.code, &self.message, None))
     }
 
     /// Convenience: message → response.

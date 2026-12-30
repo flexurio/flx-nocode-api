@@ -312,6 +312,7 @@ mod tests {
         let claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             id: "7".into(),
             nm: "tester".into(),
             exp: 0,

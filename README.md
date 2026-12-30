@@ -30,6 +30,7 @@ Ship full CRUD plus advanced data operations (GET / POST / PUT / DELETE / PATCH 
 12. [Database seeding (`seed`)](#12-database-seeding-seed)
 13. [Hooks & validation](#13-hooks--validation)
 14. [Formula placeholders](#14-formula-placeholders)
+    - 14b. [Expression language](#14b-expression-language)
 15. [Endpoint reference](#15-endpoint-reference)
 16. [Authentication & authorization](#16-authentication--authorization)
 17. [Import & export](#17-import--export)
@@ -444,6 +445,8 @@ Each `entity/<route>.json` deserializes into a `TableSchema` (see [src/model.rs]
 | `seed` | If `true`, registers `POST /seed/<route>` and `POST /generate/seed/<route>` for database seeding (see [§12](#12-database-seeding-seed)). |
 | `auto_generate` | If `true`, the `POST /generate/table/<route>` endpoint is exposed. |
 | `collate` | Per‑table collation override. |
+| `row_scope` | Row‑level security: which rows a caller reads and writes ([§16](#row-level-security-row_scope)). |
+| `validations[]` | Checks across columns and lines ([below](#computed-columns-and-checks)). |
 
 Each HTTP method answers `405` unless its section sets `"enable_method": true`.
 
@@ -475,6 +478,8 @@ Each HTTP method answers `405` unless its section sets `"enable_method": true`.
 | `encrypt` | If `true`, the value is stored encrypted with `ENCRYPT_KEY` — see [§19](#19-column-encryption). |
 | `decrypt_roles` | Roles that receive the plaintext of an `encrypt` column on `GET`; `["*"]` means every authenticated caller. Others get the ciphertext. |
 | `default` | Default value used by `generate/table`. |
+| `compute` | Expression that always gives this column its value ([below](#computed-columns-and-checks)). |
+| `required_when` | Expression; while it holds, the column must have a value ([below](#computed-columns-and-checks)). |
 
 #### ID generation fields at a glance
 
@@ -485,6 +490,33 @@ The three `function*` fields work together to auto‑generate an id; they only a
 * **`function_endpoint_path`** — *how to read the number* out of the endpoint's JSON response (default `data`).
 
 > A column with no id generation simply sets `"function": ""` and omits the two endpoint fields. See [§8](#8-custom-id-generation-function) for worked examples.
+
+#### Computed columns and checks
+
+The rules below use the [expression language](#14b-expression-language). They apply on every path that writes a record: `POST`, `PUT`, `PATCH`, import, the queue and the `*_via_route` trigger actions.
+
+```json
+{
+  "table": "sales_order",
+  "columns": [
+    { "name": "discount", "type_data": "decimal(5,2)" },
+    { "name": "reject_reason", "type_data": "varchar(200)", "required_when": "status == 'REJECTED'" },
+    { "name": "total", "type_data": "decimal(18,2)", "compute": "sum(items, qty * price) * (1 - coalesce(discount, 0) / 100)" }
+  ],
+  "details": [{ "field": "items", "target_table": "sales_order_item", "foreign_key_column": "order_id" }],
+  "validations": [
+    { "expr": "count(items) > 0", "message": "An order needs at least one line" },
+    { "expr": "due_date >= order_date", "message": "Due date is before the order date", "when": "due_date != null", "on": ["create", "update"] }
+  ]
+}
+```
+
+* A computed column ignores what the client sends. It is rounded, half away from zero, to the scale of its type. `/validate` reports computed columns that depend on each other in a circle.
+* Expressions of a document see its lines as lists (`sum(items, qty * price)`). Expressions of a line see the document as `parent` (`qty * price * (1 - parent.discount / 100)`).
+* Writing a line through its own route computes the document again, raises its `version` and adds an audit row.
+* Raw trigger actions (`insert`, `update`) and SQL hooks write directly to the table and skip these rules.
+* A check that fails answers `400` with its `message` and the code `validation_failed`. `when` limits a check to some records, `on` to `create` or `update`.
+* Decimals with more than 15 digits are stored exactly.
 
 ### `get` (read pipeline)
 
@@ -511,7 +543,7 @@ The three `function*` fields work together to auto‑generate an id; they only a
 
 ## 8. Custom ID generation (`function`)
 
-Set `function` on a column (typically `id`) to build a formatted identifier on insert — e.g. `SO/2026/01/0001`. Two syntaxes are available; a pattern that contains a `{0000ID}` counter uses the brace syntax, any other pattern uses the `/` syntax.
+Set `function` on a text column (typically `id`, or a document number next to a numeric id) to build a formatted identifier on insert — e.g. `SO/2026/01/0001`. On a column other than `id`, a value sent by the client is replaced; an import keeps the numbers in the file. Each column has its own counter. Two syntaxes are available; a pattern that contains a `{0000ID}` counter uses the brace syntax, any other pattern uses the `/` syntax.
 
 ### `/` syntax
 
@@ -1118,17 +1150,10 @@ In financial ledgers, unbalanced journal entries violate fundamental accounting 
 The engine sums all rows in `insert_batch` and verifies $|\sum \text{debits} - \sum \text{credits}| \le \text{tolerance}$. If unbalanced, the entire transaction is rejected.
 
 #### Embedded Arithmetic Formula Evaluator (`{calc: ...}`)
-Flexurio includes an enterprise recursive-descent math evaluator for dynamic calculations inside `set`, `values`, `rows`, and `accumulate`:
+`{calc:}` evaluates the [expression language](#14b-expression-language) inside `set`, `values`, `rows`, and `accumulate`:
 
 * **Syntax**: `{calc: expression}` (e.g. `{calc: item.qty * lookup.product.cost_price}` or `{calc: parent.subtotal * 0.11}`).
-* **Operators**: `+`, `-`, `*`, `/`, `%` with standard operator precedence and parentheses `(...)`.
-* **Math Functions**:
-  * `round(value, decimals)` — e.g. `round(parent.subtotal * 0.11, 2)`
-  * `floor(value)`
-  * `ceil(value)`
-  * `abs(value)`
-  * `min(a, b)`
-  * `max(a, b)`
+* **Operators and functions**: see [§14b](#14b-expression-language). Results are exact decimals.
 * **Direct Variable Support**: Variables inside formulas can be referenced with or without braces: `{calc: item.qty * product.cost_price}` or `{calc: {item.qty} * {product.cost_price}}`.
 
 #### Conditional Action Execution (`condition` & `{if: ...}`)
@@ -1144,6 +1169,10 @@ Individual actions within an `action_triggers` pipeline can be conditionally exe
   },
   "values": { ... }
 }
+```
+A condition may be an expression instead, or in addition; then both must hold. It sees the columns of the record, `old.<column>` and `user.<claim>`:
+```json
+"condition": { "expression": "status == 'APPROVED' and old.status != 'APPROVED' and total > 1000000" }
 ```
 Inline ternary conditional strings are also supported:
 ```
@@ -1163,7 +1192,7 @@ Strings inside `filter`, `set`, `values`, `rows`, and `error_message` support dy
 | `{if: cond ? val1 : val2}` | Inline conditional ternary expression | `{if: parent.is_taxable == 1 ? 11 : 0}` |
 | `{request.<field>}` | Value supplied in the incoming HTTP request payload | `{request.status}`, `{request.notes}` |
 | `{user.id}`, `{user.name}`, `{user.custom}`, `{user.roles}` | Identity of the authenticated caller (JWT `id`, `nm`, `cs`, role names). A value that is exactly one `{user.*}` token keeps its type: `{user.custom}` stays text, so a NIP keeps its leading zeros. See [§14](#14-formula-placeholders). | `"approved_by": "{user.custom}"` |
-| `{user.has_role:<role>}` | `1` / `0`. Also usable inside `{if: ...}`. To compare identity with a column, write the tokens in braces: `{if: {user.custom} == {parent.pic_nip} ? 'PIC' : 'OTHER'}`. The trigger-level `condition` object (old/new record checks) does not read `user.*`. | `{if: user.has_role:plant_qa_manager == 1 ? 'QA_APPROVED' : 'NEEDS_QA'}` |
+| `{user.has_role:<role>}` | `1` / `0`. Also usable inside `{if: ...}`. To compare identity with a column, write the tokens in braces: `{if: {user.custom} == {parent.pic_nip} ? 'PIC' : 'OTHER'}`. In a `condition.expression`, use `user.custom` and `has_role('…')`. | `{if: user.has_role:plant_qa_manager == 1 ? 'QA_APPROVED' : 'NEEDS_QA'}` |
 | `{now:FORMAT}` | Current timestamp formatted with date tokens | `{now:YYYY-MM-DD}` $\to$ `2026-09-05` |
 | `{seq:KEY:PATTERN}` or `{seq:KEY}` | Atomic running sequence number generator (e.g. `{seq:INV:INV/{YYYY}/{MM}/{0000ID}}`). Downstream steps can reuse `{seq:KEY}` to share the exact same number across documents. | `{seq:AR_INVOICE:INV/{YYYY}/{MM}/{0000ID}}` $\to$ `INV/2026/09/0001` |
 | `{token|default}` | Fallback syntax if the variable is null or absent | `{request.notes|No notes provided}` |
@@ -2471,6 +2500,7 @@ Placeholders are available inside hooks (`validate_data`, `pre_process`, `post_p
 | `{user.name}` | Caller's JWT `nm` claim (bound as string; `NULL` when unauthenticated/empty). |
 | `{user.custom}` | Caller's JWT `cs` claim, e.g. NIP populated via `CUSTOME_JWT_QUERY` (always bound as string so leading zeros are preserved; `NULL` when unauthenticated/empty — fail-closed for SoD checks). |
 | `{user.roles}` | Caller's role names from the JWT `rl` claim, **without** the `/bitmask` suffix, as one comma-separated string — e.g. `rl = "plant_qa_manager/127,auditor/1"` → `"plant_qa_manager,auditor"` (`""` when unauthenticated). |
+| `{user.<claim>}` | Any other claim of the token, e.g. `{user.branch_id}` or, nested, `{user.org.unit}`. Tokens issued by `/login` carry every column of the `CUSTOME_JWT_QUERY` row; converter tokens carry their whole payload. A list becomes comma-separated text; a claim the token does not have is `NULL`. |
 | `{user.has_role:<role>}` | `1` if the caller holds `<role>` (case-insensitive, ignoring optional `/bitmask` suffix), otherwise `0` (bound as integer). |
 | `{table[123].col}` | Subquery `(SELECT col FROM table WHERE id = 123)`. |
 | `{table[{request.id}].col}` / `{table[{user.id}].col}` | Subquery with a dynamic id taken from the request or caller JWT. |
@@ -2504,11 +2534,37 @@ Notes:
 * All SQL hook and trigger placeholders are **bound as query parameters** (`?` / `$1, $2, …` / `@P1, @P2, …`), never string-interpolated. In `API:` URLs the values are URL-encoded.
 * **Fail-closed**: on public routes, or when `require_auth` is off, there is no caller. `{user.id}`, `{user.name}` and `{user.custom}` then bind `NULL`, so comparisons such as `pic_nip = {user.custom}` evaluate to `NULL` and the `validate_data` check fails. `{user.has_role:*}` gives `0`. Scheduled jobs (`schedules`, [§11b](#11b-scheduled-jobs--time-based-workflows-schedules)) also have no caller.
 * `{user.has_role:<role>}` matches the role name only. The super‑admin wildcard `*/127` does **not** count as holding every role, so SoD rules cannot be bypassed by an admin account. Add `OR {user.has_role:*} = 1` explicitly if admins should pass.
-* In a hook, an unknown key (e.g. `{user.nip}`) or an empty role (`{user.has_role:}`) is a configuration error. The transaction is rolled back and the request is rejected.
+* In a hook, a malformed key (e.g. `{user.e-mail}`) or an empty role (`{user.has_role:}`) is a configuration error. The transaction is rolled back and the request is rejected.
 * `{user.custom}` is bound as text. Store NIPs in a `varchar` column, or cast explicitly on PostgreSQL (`pic_nip::text = {user.custom}`), to avoid an `integer = text` mismatch.
 * For `PUT`/`PATCH`, the path parameter `/{id}` (and composite PK columns) is auto-injected into `{request.id}` when omitted from the request body.
 * For `POST` with auto‑increment ids, the new id is not available via `{request.*}` during `validate_data`/`pre_process` (available in `post_process` via `{request.id}` / `{request.id_new}`).
 * Bindings are numeric/string‑inferred automatically (except `{user.custom}`, `{user.name}`, and `{user.roles}`, which always bind as text). On PostgreSQL, `?` placeholders are rewritten to `$1, $2, …` internally.
+
+---
+
+## 14b. Expression language
+
+Used by `compute`, `required_when`, `validations`, trigger `condition.expression`, `{calc:}` and `{if:}`. Expressions cannot reach SQL, files or the network. Syntax errors and unknown functions are found by `/validate` and at startup.
+
+```text
+status == 'APPROVED' and total > 1000000
+round(qty * price * (1 - discount / 100), 2)
+count(items, qty <= 0) == 0
+if(date_diff(due_date, today(), 'day') < 0, 'LATE', 'OK')
+```
+
+| Group | Available |
+|-------|-----------|
+| Operators | `+ - * / %`, `== != < <= > >=`, `and or not` (also `&& \|\| !`), `x in ('A', 'B')`, `x not in (…)`, `(…)` |
+| Names | `column`, `old.column` (stored value), `user.<claim>`, `parent.column` on a detail line |
+| Logic | `if(cond, a, b)`, `coalesce(a, b, …)`, `has_role('name')` |
+| Lines | `sum(items, expr)`, `avg`, `count(items, cond)`, `any(items, cond)`, `all(items, cond)` |
+| Numbers | `round(x, digits)`, `floor`, `ceil`, `abs`, `power`, `min`, `max`, `number(text)` |
+| Text | `concat`, `upper`, `lower`, `trim`, `substr`, `replace`, `len`, `contains`, `starts_with`, `ends_with`, `matches(text, regex)`, `pad_left`, `text(x)` |
+| Dates | `today()`, `now()`, `date(x)`, `year`, `month`, `day`, `date_add(d, n, unit)`, `date_diff(a, b, unit)`; units `minute` `hour` `day` `week` `month` `year` |
+
+* Numbers are exact decimals, not floating point. `0.1 + 0.2` is `0.3`.
+* `null` spreads through arithmetic, equals only `null`, and is never smaller or larger than anything. `sum`, `min` and the other aggregates skip it.
 
 ---
 
@@ -2549,6 +2605,7 @@ Core / system endpoints:
 | `GET /healthz` | Health check: `{ "status": "ok", "db": "up\|down", "db_type": "…" }`. Returns `503` if the DB is unreachable. |
 | `GET /metrics` | Prometheus‑format metrics. |
 | `POST /admin/reload` / `GET /admin/registry` | Hot reload / inspect the live configuration (admin). See [§5b](#5b-operations-offline-init-hot-reload-queues-webhooks-tokens). |
+| `POST /admin/migrate` | Compare the tables with the entity files; `?dry_run=false` applies the difference (admin). See [§25.7](#257-schema-migration-migrate). |
 | `GET /admin/schedules` | List cron schedules with their next run (admin). See [§11b](#11b-scheduled-jobs--time-based-workflows-schedules). |
 | `POST /admin/schedules/<name>/run` | Run a schedule now (admin; `409` if it is already running). |
 | `POST /mcp` | MCP Streamable HTTP endpoint (see [§18](#18-mcp-server-model-context-protocol)). |
@@ -2578,6 +2635,29 @@ The default admin (email `admin`) is seeded on first start; its generated passwo
 * All other routes require a valid `Bearer` token.
 * IPs/CIDRs in `WHITE_LIST_IP` bypass token checks.
 * Fine‑grained, role‑/endpoint‑based rules can be defined in `LOC_CONFIG/rules.json` (per‑method `permission_id`, `allowed_fields`, and `if` conditions such as `$user.role` / `$user.id`). Several `allows` entries may name the same method, e.g. one per role: access needs one entry whose `if` holds, and the `allowed_fields` of all such entries are combined (an entry without `allowed_fields` allows every field).
+
+### Row-level security (`row_scope`)
+
+`row_scope` in an entity limits which rows a caller reads and writes. It is the way to separate branches, tenants or owners:
+
+```json
+"row_scope": { "filter": { "branch_id": "{user.branch_id}" }, "except_roles": ["admin", "auditor"] }
+```
+
+The same filter, without `except_roles`, can stand on one `allows[]` entry of `rules.json`, e.g. to give staff only their own records:
+
+```json
+{ "method": "GET", "permission_id": "GET", "allowed_fields": [], "if": { "eq": ["$user.role", "staff"] }, "row_scope": { "created_by_id": "{user.id}" } }
+```
+
+* A filter maps columns to a value, a list, `null`, or `{ "in": "{user.branches}" }` for a comma-separated claim. All columns must match. A list of filters matches when one of them does.
+* A caller without the claim sees no rows. Mind this for scheduled jobs and public routes, which have no caller.
+* The scope of the entity and the scope of the rule must both match. When several `allows` entries apply, the caller gets the rows of any of them; one entry without a scope opens all.
+* Reading: lists, one record, counts, exports and embedded lines. A record outside the scope answers `404`, also for `PUT`, `PATCH` and `DELETE`.
+* Writing: a new record receives the scoped column when the claim has exactly one value. A record cannot be created in, or moved to, a place outside the scope (`403`). This includes import, detail lines and trigger actions with `as_caller`.
+* A document cannot replace its lines while some of them are hidden from the caller (`403`), because they would be lost.
+* `TRACE` and the stored-procedure `PATCH /<route>` cannot be limited and are refused (`403`) to scoped callers. `GET /audit_trail` asks them for `entity` and `record_id`.
+* Your own SQL (`SQL:` hooks, guards, schedules, raw trigger actions) is not filtered.
 
 ### Converter‑token mode (external IdP)
 
@@ -2811,7 +2891,11 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | Embedded lines follow the child's `get.columns` and `GET` rules | Add columns, or `rules.json` entries, where a client needs more. |
 | A foreign key cannot point to a soft-deleted record | Restore the record or choose another. Unchanged references are not checked. |
 | All matching `allows` entries of `rules.json` count | Before, only the first entry of a method was read; check entries that were never reached. |
-| Trigger `condition.expression` is a configuration error | It was never evaluated; use `field` / `from` / `to`. |
+| Trigger `condition.expression` is evaluated | It was ignored before. Check the triggers that have one; a syntax error stops the boot. |
+| `{calc:}` uses exact decimals | Results may differ in the last digits from the floating-point ones. |
+| Text that is not a number in a numeric column of a detail line answers `400` | It was stored as `NULL`. |
+| Errors have one shape | Clients that read `error`, or plain text, must read `message` and `code` ([§25.8](#258-errors)). |
+| `cs` = `converter_token` from `CUSTOME_JWT_QUERY` is refused | The value is reserved. |
 
 ### Checklist
 
@@ -2894,10 +2978,45 @@ Send `Idempotency-Key: <unique text>` (up to 200 characters) with `POST /<route>
 * L1 cache capacity is a byte budget (`L1_CACHE_MAX_BYTES`, default 256 MB) and is invalidated per route on writes, together with the routes that embed the table in `details[]`.
 * Exports: `EXPORT_LIMIT_DEFAULT`, `EXPORT_LIMIT_MAX`, `EXPORT_CONCURRENCY` (excess requests get `503` + `Retry-After`).
 
-### 25.7 Not implemented (documented for clarity)
+### 25.7 Schema migration (`migrate`)
 
-* `action_triggers[].condition.expression` (use `field` with `from` / `to`).
-* Row-level security / multi-tenancy, schema migrations beyond `CREATE TABLE IF NOT EXISTS`, OpenAPI generation.
+`generate/table` creates tables but never changes them. `migrate` compares every entity with `auto_generate: true` with the database:
+
+```bash
+flx-nocode-api migrate                               # show the plan, change nothing
+flx-nocode-api migrate --apply                       # new tables, columns and indexes
+flx-nocode-api migrate --apply --allow-destructive   # also type changes, NOT NULL and dropped columns
+```
+
+* `POST /admin/migrate` does the same on a running server (admin). It only plans unless `dry_run=false`; `allow_destructive=true` is the second switch. After changing entity files, call `POST /admin/reload` first.
+* Changes that can lose data or fail on existing rows are listed as pending until they are allowed. Read their SQL and take a backup first.
+* A new `NOT NULL` column without a default is added as nullable. Fill it, then apply the remaining step.
+* SQLite cannot alter a column and does not enforce its type; such differences are not reported there. The type of a primary key is never changed.
+* Every applied statement is recorded in `flx_migrations` with time, actor and result. Execution stops at the first failure. Most databases cannot roll back DDL, so earlier statements stay applied.
+
+### 25.8 Errors
+
+Every error, whoever answers it, has this shape:
+
+```json
+{ "success": false, "code": "duplicate", "message": "Duplicate value: …", "total_data": 0, "data": null, "request_id": "01J…" }
+```
+
+Decide on `code`; `message` is for people and may change. `request_id` finds the details in the server log. The MCP endpoint answers with JSON-RPC errors instead.
+
+| Status | `code` |
+|--------|--------|
+| 400 | `validation_failed` (a rule of the entity), `bad_request` |
+| 401 | `unauthenticated` (log in again), `access_denied` (the token is valid but no rule allows this) |
+| 403 | `forbidden` |
+| 404 / 405 | `not_found` / `method_not_allowed` |
+| 409 | `duplicate`, `version_conflict` (read again and retry) |
+| 413 | `payload_too_large` |
+| 422 | `reference_invalid`, `idempotency_mismatch`, `unprocessable` |
+| 424 | `not_configured` |
+| 429 | `rate_limited` |
+| 500 | `database_error`, `internal` |
+| 503 | `database_busy`, `unavailable` (retry after `Retry-After`) |
 
 ---
 

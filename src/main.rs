@@ -80,6 +80,10 @@ async fn main() -> anyhow::Result<()> {
         return cli::reset_password(&args).await;
     }
 
+    if args.get(1).is_some_and(|a| a == "migrate") {
+        return flx_nocode_api::nocode::migrate::cli(&args).await;
+    }
+
     // ── CLI: mcp [--stdio] ────────────────────────────────────────────────────
     // stdout must carry only JSON-RPC in stdio mode, so it is isolated before
     // any boot message is printed (they go to stderr instead).
@@ -524,6 +528,7 @@ async fn main() -> anyhow::Result<()> {
             // before JWT verification so an auth-fail flood is rejected cheaply.
             .wrap(AuthMiddleware)
             .wrap(GlobalRateLimit)
+            .wrap(actix_web::middleware::from_fn(flx_nocode_api::error::uniform_errors))
             .wrap(Condition::new(
                 env::var("ALLOW_ANY_ORIGINS")
                     .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))

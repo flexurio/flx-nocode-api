@@ -11,6 +11,7 @@ use crate::metrics::METRICS;
 use crate::log::{log_output, log_output_lazy};
 use crate::model::{TableSchema, WebResponse};
 use crate::nocode::repositories::data_read_repo;
+use crate::nocode::row_scope::Scope;
 
 /// `Cache-Control` for a GET page of `schema`: an explicit lifetime when the
 /// entity opts in (`http_cache_secs`), otherwise `no-cache` so clients keep the
@@ -80,7 +81,7 @@ pub async fn process_get_request(
         };
 
         // NOTE: the cache key is intentionally NOT scoped to the user. Read results depend
-        // on the caller only through the details they may see (part of the key), and every
+        // on the caller only through its details and row scope (part of the key), and every
         // writer invalidates `flx:public:<route>*`; a per-user key was never
         // invalidated and served stale rows until the Redis TTL expired.
         if let Err(e) = check_access(&claims, req) {
@@ -96,6 +97,9 @@ pub async fn process_get_request(
         caller = Some(claims);
     }
     let details = data_read_repo::detail_views(state, table_schema, caller.as_ref());
+    // One record is among the rows the caller sees in the list.
+    let list_path = format!("/{}", route);
+    let scope = Scope::of(table_schema, caller.as_ref(), &[(req.path(), "GET"), (&list_path, "GET")]);
 
     // Schema Validations
     if table_schema.table.is_empty() {
@@ -197,6 +201,9 @@ pub async fn process_get_request(
         if !details.is_empty() {
             key_params.insert("__details".to_string(), Value::String(format!("{:?}", details)));
         }
+        if let Some(scope) = &scope {
+            key_params.insert("__scope".to_string(), Value::String(format!("{:?}", scope)));
+        }
         // A route never contains '/', so by-id keys cannot collide with list keys.
         let key = match id {
             Some(id) => build_cache_key(&format!("{}/{}", route, Value::from(id)), version, &key_params),
@@ -236,7 +243,7 @@ pub async fn process_get_request(
                 METRICS.record_cache_miss();
 
                 let (rows, total, next_cursor) =
-                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter, &details).await?;
+                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter, &details, scope.as_ref()).await?;
                 let result = WebResponse {
                     success: true,
                     message: "Data found".to_string(),
@@ -281,7 +288,7 @@ pub async fn process_get_request(
     }
 
     // Uncached path (role-specific projection, or caching disabled for the entity).
-    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter, &details).await {
+    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter, &details, scope.as_ref()).await {
         Ok((mut rows, total, next_cursor)) => {
             super::decrypt_rows(&state.encrypt_key, &decrypt_columns, &mut rows);
             if let Some(id) = id && rows.is_empty() {

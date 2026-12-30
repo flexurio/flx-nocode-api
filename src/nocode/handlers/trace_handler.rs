@@ -16,20 +16,13 @@ pub async fn process(
     match process_trace_request(state, parameters, route, table_schema, req).await {
         Ok(res) => HttpResponse::Ok().json(res),
         Err(err) => {
-            let mut status = if err == "Unauthorized" || err == "Invalid token" {
-                HttpResponse::Unauthorized()
-            } else if err.contains("not found") {
-                HttpResponse::FailedDependency()
-            } else {
-                HttpResponse::BadRequest()
-            };
-            
-            status.json(crate::model::WebResponse {
-                success: false,
-                message: err,
-                total_data: 0,
-                data: Value::Null,
-            })
+            use actix_web::http::StatusCode;
+            let mut e = crate::error::ApiError::from_route_error(&err);
+            if e.status == StatusCode::INTERNAL_SERVER_ERROR && e.detail.is_none() {
+                e.status = StatusCode::BAD_REQUEST;
+                e.code = "bad_request";
+            }
+            e.respond()
         }
     }
 }

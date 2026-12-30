@@ -273,7 +273,7 @@ pub struct TriggerCondition {
     /// Target value that triggers the action (e.g. "SHIPPED")
     #[serde(default)]
     pub to: Option<serde_json::Value>,
-    /// Optional boolean expression or formula (e.g. "total_net > 0")
+    /// Condition in the expression language (e.g. "total > 0 and old.total == 0"), see `nocode::expr`
     #[serde(default)]
     pub expression: Option<String>,
 }
@@ -641,6 +641,12 @@ pub struct TableSchema {
     /// the response then holds rows the client asked to filter out.
     #[serde(default = "default_true")]
     pub strict_filters: bool,
+    /// Rows a caller may read and write, from the claims of its token.
+    #[serde(default)]
+    pub row_scope: Option<crate::nocode::row_scope::RowScopeDef>,
+    /// Conditions every saved record meets.
+    #[serde(default)]
+    pub validations: Vec<crate::nocode::computed::Validation>,
     /// Allow-list of filterable column identities (`table.col`, `table.col->path`,
     /// `table.col->*`) derived from `get.parameters`. Computed once per schema on
     /// first use instead of on every GET request.
@@ -722,6 +728,8 @@ impl Default for TableSchema {
             schedules: vec![],
             http_cache_secs: 0,
             strict_filters: true,
+            row_scope: None,
+            validations: vec![],
             declared_cols: std::sync::OnceLock::new(),
         }
     }
@@ -769,6 +777,12 @@ pub struct Column {
     /// absent from the body the column is omitted from the INSERT so the DB default applies.
     #[serde(default, alias = "default_value")]
     pub default: Option<String>,
+    /// Expression that gives the value of the column; see [`crate::nocode::computed`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub compute: String,
+    /// Condition under which the column must have a value.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub required_when: String,
     /// Declarative validation rules written directly on the column object:
     /// `enum` (alias `values`), `pattern`, `min`, `max`, `min_length`, `max_length`,
     /// `email`, `url`, `message`. See `nocode::field_rules::validate_field`.

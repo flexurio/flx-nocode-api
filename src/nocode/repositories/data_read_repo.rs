@@ -54,7 +54,11 @@ fn to_val(s: &str) -> QV {
     if s.eq_ignore_ascii_case("true") { return QV::Bool(true); }
     if s.eq_ignore_ascii_case("false") { return QV::Bool(false); }
     if let Ok(i) = s.parse::<i64>() { return QV::I64(i); }
-    if let Ok(f) = s.parse::<f64>() { return QV::F64(f); }
+    if let Ok(f) = s.parse::<f64>()
+        && crate::database::numeric::fits_f64(s)
+    {
+        return QV::F64(f);
+    }
     QV::Str(s.to_string())
 }
 
@@ -276,7 +280,7 @@ fn column_names(c: &str) -> (String, Option<String>) {
     (bare(s).to_string(), None)
 }
 
-fn is_text_type(t: &str) -> bool {
+pub(crate) fn is_text_type(t: &str) -> bool {
     let t = t.trim().to_ascii_lowercase();
     ["varchar", "char", "text", "string", "nvarchar", "nchar", "enum", "json", "uuid", "clob"]
         .iter().any(|p| t.starts_with(p))
@@ -864,12 +868,14 @@ pub fn pk_read_filter(table_schema: &TableSchema, id_raw: &str) -> Result<Option
 }
 
 /// What one caller sees of one `details[]` entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DetailView {
     /// Index into `TableSchema::details`.
     index: usize,
     /// Columns to return; `None` = all.
     columns: Option<Vec<String>>,
+    /// Lines to return; `None` = all.
+    scope: Option<crate::nocode::row_scope::Scope>,
 }
 
 /// The `details[]` a caller may see. The parent's rule grants its lines, unless the child route has
@@ -884,6 +890,7 @@ pub fn detail_views(state: &AppState, table_schema: &TableSchema, claims: Option
             continue;
         }
         let mut columns = None;
+        let mut scope = None;
         let child = registry
             .schemas
             .get_key_value(&detail.target_table)
@@ -899,6 +906,7 @@ pub fn detail_views(state: &AppState, table_schema: &TableSchema, claims: Option
                     Err(_) => continue,
                 }
             }
+            scope = crate::nocode::row_scope::lines_scope(state, child_route, child, claims);
             if let Some(cols) = &mut columns {
                 cols.extend(child.primary_key.columns.iter().cloned());
                 cols.push(detail.foreign_key_column.clone());
@@ -906,7 +914,7 @@ pub fn detail_views(state: &AppState, table_schema: &TableSchema, claims: Option
                 cols.dedup();
             }
         }
-        views.push(DetailView { index, columns });
+        views.push(DetailView { index, columns, scope });
     }
     views
 }
@@ -968,6 +976,9 @@ async fn embed_details(
         let mut query = QQ::from(child.as_ref().map_or_else(|| detail.target_table.clone(), |s| s.table.clone()))
             .select(view.columns.clone().unwrap_or_else(|| vec!["*".to_string()]))
             .r#where(filter);
+        if let (Some(scope), Some(child)) = (&view.scope, &child) {
+            scope.restrict(child, &mut query);
+        }
         // Without an order PostgreSQL returns updated lines last.
         for col in child.as_ref().map(|s| s.primary_key.columns.as_slice()).unwrap_or_default() {
             query = query.order_by(col.clone(), true);
@@ -1003,8 +1014,15 @@ pub async fn fetch_dynamic_data(
     params_map: &serde_json::Map<String, Value>,
     pk_filter: Option<QF>,
     details: &[DetailView],
+    scope: Option<&crate::nocode::row_scope::Scope>,
 ) -> Result<(Vec<Value>, usize, Option<String>), String> {
-    let plan = build_read_query(table_schema, params_map, state.db_type.as_str())?;
+    let mut plan = build_read_query(table_schema, params_map, state.db_type.as_str())?;
+    if let Some(scope) = scope {
+        scope.restrict(table_schema, &mut plan.query);
+        if let Some(count) = &mut plan.count_query {
+            scope.restrict(table_schema, count);
+        }
+    }
     let mut q = plan.query;
     let by_id = pk_filter.is_some();
     if let Some(pk) = pk_filter {

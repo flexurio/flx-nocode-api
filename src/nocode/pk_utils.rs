@@ -175,7 +175,9 @@ pub fn dbparam_from_str_and_type(raw: &str, type_data: &str) -> DbParam {
         return DbParam::Str(raw.to_string());
     }
     if td.contains("float") || td.contains("double") || td.contains("decimal") || td.contains("money") || td.contains("numeric") || td.contains("real") {
-        if let Ok(n) = raw.parse::<f64>() {
+        if let Ok(n) = raw.parse::<f64>()
+            && crate::database::numeric::fits_f64(raw)
+        {
             return DbParam::F64(n);
         }
         return DbParam::Str(raw.to_string());
@@ -261,7 +263,9 @@ pub fn json_value_from_str_and_type(raw: &str, type_data: &str) -> JsonValue {
         return serde_json::json!(raw);
     }
     if td.contains("float") || td.contains("double") || td.contains("decimal") || td.contains("money") || td.contains("numeric") || td.contains("real") {
-        if let Ok(n) = raw.parse::<f64>() {
+        if let Ok(n) = raw.parse::<f64>()
+            && crate::database::numeric::fits_f64(raw)
+        {
             return serde_json::json!(n);
         }
         return serde_json::json!(raw);

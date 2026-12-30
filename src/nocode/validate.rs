@@ -248,13 +248,13 @@ pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "s
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "table", "primary_key", "foreign_keys", "columns", "indexes", "details",
     "action_triggers", "triggers", "redis", "get", "post", "put", "del", "patch", "trace",
-    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters",
+    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters", "row_scope", "validations",
 ];
 
 /// Keys a `columns[]` object may contain (mirrors `model::Column` + aliases).
 pub const KNOWN_COLUMN_KEYS: &[&str] = &[
     "name", "auto_increment", "nullable", "type_data", "function", "function_endpoint",
-    "function_endpoint_path", "encrypt", "decrypt_roles", "collate", "default", "default_value",
+    "function_endpoint_path", "encrypt", "decrypt_roles", "collate", "default", "default_value", "compute", "required_when",
     // flattened `model::FieldRules`
     "enum", "values", "enum_values", "pattern", "min", "max", "min_length", "max_length",
     "email", "url", "message",
@@ -525,23 +525,68 @@ fn lint_trigger_actions(
         if matches!(action_type.as_str(), "create_via_route" | "update_via_route") {
             lint_via_route(ctx, report, route, &format!("action_triggers '{}' action '{}'", trigger_name, label), action);
         }
-        lint_condition_expression(
-            report,
-            route,
-            &format!("action_triggers '{}' action '{}'", trigger_name, label),
-            action.condition.as_ref(),
-        );
+        if let Some(e) = action.condition.as_ref().and_then(|c| c.expression.as_deref())
+            && let Some(schema) = ctx.schemas.get(route)
+        {
+            let what = format!("action_triggers '{}' action '{}' condition.expression", trigger_name, label);
+            lint_expression(ctx, report, route, &what, e, schema, &[], false);
+        }
         if let Some(nested) = &action.actions {
             lint_trigger_actions(ctx, report, route, trigger_name, nested);
         }
     }
 }
 
-/// `condition.expression` is parsed but never evaluated: accepting it would run the trigger
-/// unconditionally.
-fn lint_condition_expression(report: &mut LintReport, route: &str, what: &str, condition: Option<&crate::model::TriggerCondition>) {
-    if condition.and_then(|c| c.expression.as_deref()).is_some_and(|e| !e.trim().is_empty()) {
-        report.error(route, format!("{} condition.expression is not evaluated; use condition.field/from/to", what));
+/// Parse `src` and check its names against `schema`. `prefixes` are the namespaces available where
+/// the expression runs; with `strict` every other name must be a column or a detail.
+#[allow(clippy::too_many_arguments)]
+fn lint_expression(
+    ctx: &LintCtx<'_>,
+    report: &mut LintReport,
+    route: &str,
+    what: &str,
+    src: &str,
+    schema: &TableSchema,
+    prefixes: &[&str],
+    strict: bool,
+) {
+    let expr = match crate::nocode::expr::Expr::parse(src) {
+        Ok(e) => e,
+        Err(e) => return report.error(route, format!("{} '{}': {}", what, src, e)),
+    };
+    let detail = |name: &str| schema.details.iter().find(|d| d.field == name);
+    for (name, list) in expr.names() {
+        let (first, rest) = name.split_once('.').map_or((name.as_str(), None), |(a, b)| (a, Some(b)));
+        if first == "user" {
+            continue;
+        }
+        // `parent.<column>` on a line; in a trigger `parent` is the record itself.
+        if first == "parent" && !prefixes.contains(&"parent") {
+            let owners: Vec<&Arc<TableSchema>> =
+                ctx.schemas.values().filter(|p| p.details.iter().any(|d| d.target_table.eq_ignore_ascii_case(&schema.table))).collect();
+            let column = rest.unwrap_or("");
+            if owners.is_empty() {
+                report.error(route, format!("{} '{}': no entity has '{}' as details[], so there is no parent", what, src, schema.table));
+            } else if owners.iter().any(|p| !LintCtx::has_column(p, column)) {
+                report.error(route, format!("{} '{}': '{}' is not a column of the parent", what, src, column));
+            }
+            continue;
+        }
+        let (first, rest) = match rest {
+            Some(rest) if prefixes.contains(&first) => rest.split_once('.').map_or((rest, None), |(a, b)| (a, Some(b))),
+            _ => (first, rest),
+        };
+        let line = list.as_deref().and_then(detail).and_then(|d| ctx.find_schema(&d.target_table));
+        if !strict || line.is_some_and(|l| LintCtx::has_column(l, first)) {
+            continue;
+        }
+        if let (Some(d), Some(col)) = (detail(first), rest) {
+            if ctx.find_schema(&d.target_table).is_some_and(|l| !LintCtx::has_column(l, col)) {
+                report.error(route, format!("{} '{}': '{}' is not a column of '{}'", what, src, col, d.target_table));
+            }
+        } else if detail(first).is_none() && !LintCtx::has_column(schema, first) {
+            report.error(route, format!("{} '{}': unknown name '{}'", what, src, name));
+        }
     }
 }
 
@@ -665,9 +710,106 @@ fn lint_webhooks(report: &mut LintReport, route: &str, schema: &TableSchema) {
     }
 }
 
+fn lint_computed(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &TableSchema) {
+    let lint = |report: &mut LintReport, what: String, src: &str| {
+        lint_expression(ctx, report, route, &what, src, schema, &["record", "old"], true);
+    };
+    for col in &schema.columns {
+        if !col.required_when.is_empty() {
+            lint(report, format!("required_when of '{}'", col.name), &col.required_when);
+        }
+        if col.compute.is_empty() {
+            continue;
+        }
+        lint(report, format!("compute of '{}'", col.name), &col.compute);
+        if col.encrypt || col.auto_increment || !col.function.is_empty() || schema.primary_key.columns.contains(&col.name) {
+            report.error(route, format!("column '{}': compute cannot be combined with encrypt, auto_increment, function or the primary key", col.name));
+        }
+        if schema.post.columns.iter().chain(&schema.put.columns).any(|c| c.split_once('=').is_some_and(|(n, _)| n == col.name)) {
+            report.error(route, format!("column '{}' has both compute and a formula in post/put.columns", col.name));
+        }
+    }
+    for name in crate::nocode::computed::cycles(schema) {
+        report.error(route, format!("compute of '{}' depends on itself", name));
+    }
+    for (i, rule) in schema.validations.iter().enumerate() {
+        lint(report, format!("validations[{}].expr", i), &rule.expr);
+        if let Some(when) = &rule.when {
+            lint(report, format!("validations[{}].when", i), when);
+        }
+        if rule.message.trim().is_empty() {
+            report.error(route, format!("validations[{}] needs a message", i));
+        }
+        for event in rule.on.iter().filter(|e| !["create", "update"].contains(&e.to_ascii_lowercase().as_str())) {
+            report.error(route, format!("validations[{}].on: '{}' is not 'create' or 'update'", i, event));
+        }
+    }
+}
+
+fn lint_row_scope(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &TableSchema) {
+    let Some(def) = &schema.row_scope else { return };
+    for problem in crate::nocode::row_scope::lint(schema, &def.filter) {
+        report.error(route, problem);
+    }
+    // `POST` keeps only its `columns`: a scope column missing there is never stored.
+    let accepted = |name: &str| {
+        schema.post.columns.is_empty()
+            || schema.post.columns.iter().any(|c| c.split('=').next().unwrap_or(c).trim_end_matches('*').trim() == name)
+    };
+    for (column, _) in def.filter.as_object().into_iter().flatten() {
+        if schema.post.enable_method && !accepted(column) && column != "created_by_id" {
+            report.warn(route, format!("row_scope column '{}' is not in post.columns: a scoped caller cannot create records", column));
+        }
+    }
+    for detail in &schema.details {
+        let Some(child) = ctx.by_table.get(&detail.target_table) else { continue };
+        if child.get.enable_method && child.row_scope.is_none() {
+            report.warn(
+                route,
+                format!("'{}' has no row_scope: lines of records outside the scope can be read on its own route", detail.target_table),
+            );
+        }
+    }
+}
+
+/// Lint `rules.json`: a rule that does not parse grants nothing, and `row_scope` must name columns.
+pub fn lint_rules(raw: &Value, schemas: &HashMap<String, Arc<TableSchema>>) -> LintReport {
+    let mut report = LintReport::default();
+    let rules = crate::auth::parse_rules_value(raw);
+    let declared = raw.get("rule").unwrap_or(raw).as_array().map_or(0, Vec::len);
+    if rules.is_empty() && declared > 0 {
+        report.error("rules.json", "the rules cannot be read (wrong type or missing key); every request would be refused");
+    }
+    let mut scoped: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    for rule in &rules {
+        let Some(route) = rule.endpoint.split('/').find(|s| !s.is_empty()) else { continue };
+        let Some(schema) = schemas.get(route) else { continue };
+        for allow in &rule.allows {
+            for problem in allow.row_scope.iter().flat_map(|f| crate::nocode::row_scope::lint(schema, f)) {
+                report.error(route, format!("rules.json {} {}: {}", allow.method, rule.endpoint, problem));
+            }
+            let methods = scoped.entry(route.to_string()).or_default();
+            let name = format!("{} {}", allow.method.to_uppercase(), rule.endpoint);
+            match methods.iter_mut().find(|(m, _)| *m == name) {
+                Some((_, has)) => *has |= allow.row_scope.is_some(),
+                None => methods.push((name, allow.row_scope.is_some())),
+            }
+        }
+    }
+    for (route, methods) in scoped {
+        let open: Vec<&str> = methods.iter().filter(|(_, has)| !has).map(|(m, _)| m.as_str()).collect();
+        if open.len() < methods.len() && !open.is_empty() {
+            report.warn(&route, format!("rules.json limits rows on some endpoints but not on: {}", open.join(", ")));
+        }
+    }
+    report
+}
+
 fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &TableSchema) {
     lint_index_coverage(report, route, schema);
     lint_webhooks(report, route, schema);
+    lint_row_scope(ctx, report, route, schema);
+    lint_computed(ctx, report, route, schema);
     if (schema.state_machine.is_some() || !schema.locked_when.is_empty())
         && !LintCtx::has_column(schema, "version")
     {
@@ -708,17 +850,20 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
             format!("column '{}' function '{}' contains '~', which separates the parts of a composite key in URLs", col.name, col.function),
         );
     }
-    if let Some(col) = schema.columns.iter().find(|c| c.name == "id" && !c.function.is_empty()) {
+    for col in schema.columns.iter().filter(|c| !c.function.is_empty()) {
+        if !crate::nocode::repositories::data_read_repo::is_text_type(&col.type_data) {
+            report.error(route, format!("column '{}' has a function but type '{}'; generated values are text", col.name, col.type_data));
+        }
         match IdPattern::parse(&col.function) {
-            Err(e) => report.error(route, format!("column 'id': {}", e)),
+            Err(e) => report.error(route, format!("column '{}': {}", col.name, e)),
             Ok(Some(_)) => {}
             Ok(None) => {
                 for (segment, problem) in crate::nocode::id_pattern::misread_segments(&col.function) {
                     report.warn(
                         route,
                         format!(
-                            "column 'id' function '{}': segment '{}' {}; use the brace syntax for other separators, e.g. \"DRAF-{{YYYY}}-{{0000ID}}\"",
-                            col.function, segment, problem
+                            "column '{}' function '{}': segment '{}' {}; use the brace syntax for other separators, e.g. \"DRAF-{{YYYY}}-{{0000ID}}\"",
+                            col.name, col.function, segment, problem
                         ),
                     );
                 }
@@ -835,7 +980,12 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
                 ),
             );
         }
-        lint_condition_expression(report, route, &format!("action_triggers '{}'", trig.name), trig.condition.as_ref());
+        if let Some(e) = trig.condition.as_ref().and_then(|c| c.expression.as_deref()) {
+            let what = format!("action_triggers '{}' condition.expression", trig.name);
+            // `request.` and `lookup.` names depend on the client and on earlier steps.
+            let strict = !e.contains("request.") && !e.contains("lookup.");
+            lint_expression(ctx, report, route, &what, e, schema, &["parent", "old"], strict);
+        }
         lint_trigger_actions(ctx, report, route, &trig.name, &trig.actions);
     }
 

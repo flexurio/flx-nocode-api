@@ -400,9 +400,8 @@ pub async fn execute_generate_table(stable: String, state: &AppState, sql_create
     }
 }
 
-pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>) {
-    // Map TableSchema -> DDL AST
-    let db_type = ds.dialect();
+/// Map a TableSchema to its DDL AST.
+pub fn table_ddl(data: &TableSchema, db_type: &str) -> DdlCreateTable {
     let pk_cols = data.primary_key.columns.clone();
     let pk_single = pk_cols.len() == 1;
 
@@ -510,15 +509,19 @@ pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>
         });
     }
 
-    let ddl = Ddl::CreateTable(DdlCreateTable {
+    DdlCreateTable {
         if_not_exists: true,
         name: data.table.clone(),
         columns: cols,
         constraints,
         collate: if data.collate.trim().is_empty() { None } else { Some(data.collate.trim().to_string()) },
-    });
+    }
+}
 
-    // Compile using SqlStore
+/// `CREATE TABLE` and the `CREATE INDEX` statements of an entity.
+pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>) {
+    let db_type = ds.dialect();
+    let ddl = Ddl::CreateTable(table_ddl(data, db_type));
     let (table_sql, mut index_sqls) = ds.preview_ddl_separate(&ddl);
 
     // `?search=` columns: a trigram GIN index lets `ILIKE '%term%'` use an index
@@ -601,6 +604,8 @@ mod tests {
         };
         schema.columns.push(Column {
             decrypt_roles: Vec::new(),
+            compute: String::new(),
+            required_when: String::new(),
             name: "col_default".to_string(),
             type_data: "tinyint".to_string(),
             nullable: false,

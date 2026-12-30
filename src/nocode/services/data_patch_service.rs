@@ -20,6 +20,7 @@ pub async fn process_patch_request(
     
     // Auth Check
     let mut actor_id_opt: Option<String> = None;
+    let mut caller = None;
 
     if !state.is_anonymous(route, "PATCH") {
         let claims = match get_user_info_from_token(req, state.clone()) {
@@ -43,6 +44,10 @@ pub async fn process_patch_request(
             });
         }
         actor_id_opt = Some(claims.id.clone());
+        caller = Some(claims);
+    }
+    if let Err(e) = crate::nocode::row_scope::refuse_unscoped(table_schema, caller.as_ref(), req.path(), "PATCH") {
+        return crate::error::ApiError::respond_message(&e);
     }
 
     // Schema Check

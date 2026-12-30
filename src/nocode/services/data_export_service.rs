@@ -59,6 +59,7 @@ pub async fn process_export_request(
     let mut actor_id_opt: Option<String> = None;
     let mut field_filter: Option<Vec<String>> = None;
     let mut decrypt_columns: Vec<&str> = Vec::new();
+    let mut caller = None;
 
     if !state.is_anonymous(route, "GET") {
         let claims = match get_user_info_from_token(req, state.clone()) {
@@ -86,7 +87,8 @@ pub async fn process_export_request(
             crate::auth::allowed_fields_at(&claims, &format!("/{}", route), "GET"),
         );
         decrypt_columns = super::decryptable_columns(table_schema, Some(&claims));
-        actor_id_opt = Some(claims.id);
+        actor_id_opt = Some(claims.id.clone());
+        caller = Some(claims);
     }
 
     // Merge parameters from URL query string and multipart body
@@ -197,6 +199,11 @@ pub async fn process_export_request(
         Ok(plan) => plan.query,
         Err(e) => return HttpResponse::BadRequest().json(super::web_err(e)),
     };
+    let list_path = format!("/{}", route);
+    let endpoints = [(req.path(), req.method().as_str()), (list_path.as_str(), "GET")];
+    if let Some(scope) = crate::nocode::row_scope::Scope::of(table_schema, caller.as_ref(), &endpoints) {
+        scope.restrict(table_schema, &mut q);
+    }
     q.limit = Some(i_limit as u32);
     q.offset = None;
 

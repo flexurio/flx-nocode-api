@@ -100,6 +100,16 @@ pub fn schema_of_table(table: &str) -> Option<Arc<TableSchema>> {
         .or_else(|| registry.schemas.values().find(|s| s.table.eq_ignore_ascii_case(table)).cloned())
 }
 
+/// Route and schema that manage `table`.
+pub fn route_of_table(table: &str) -> Option<(String, Arc<TableSchema>)> {
+    let registry = current();
+    registry
+        .schemas
+        .get_key_value(table)
+        .or_else(|| registry.schemas.iter().find(|(_, s)| s.table.eq_ignore_ascii_case(table)))
+        .map(|(route, schema)| (route.clone(), schema.clone()))
+}
+
 /// Other routes whose `details[]` show rows of `route`'s table.
 pub fn routes_embedding(route: &str) -> Vec<String> {
     let registry = current();
@@ -159,6 +169,7 @@ pub async fn reload(state: &AppState) -> Result<ReloadReport, String> {
         for route in raw_routes {
             report.merge(crate::nocode::validate::lint_raw_entity(route, &loaded.raw[route]));
         }
+        report.merge(crate::nocode::validate::lint_rules(&loaded.rules, &loaded.schemas));
         report.merge(crate::nocode::validate::lint_schedules(&loaded.schedules, &loaded.schemas));
         lint_warnings = report.warnings.clone();
         if !report.errors.is_empty() && mode == crate::startup::LintMode::Strict {

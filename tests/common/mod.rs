@@ -128,8 +128,13 @@ pub fn admin_rules(routes: &[&str]) -> Value {
 
 /// JWT signed with [`SECRET`].
 pub fn token(id: &str, role: &str, cs: &str) -> String {
+    token_with(id, role, cs, json!({}))
+}
+
+/// [`token`] with further claims (`{user.<name>}`).
+pub fn token_with(id: &str, role: &str, cs: &str, ext: Value) -> String {
     let now = chrono::Utc::now().timestamp();
-    let claims = json!({ "id": id, "nm": format!("User {id}"), "rl": role, "cs": cs, "exp": now + 3600, "at": now, "jti": unique_name() });
+    let claims = json!({ "id": id, "nm": format!("User {id}"), "rl": role, "cs": cs, "exp": now + 3600, "at": now, "jti": unique_name(), "ext": ext });
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &claims,
@@ -141,6 +146,12 @@ pub fn token(id: &str, role: &str, cs: &str) -> String {
 impl TestServer {
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("server.log")).unwrap_or_default()
+    }
+
+    /// Replace an entity file; `POST /admin/reload` puts it into service.
+    pub fn write_entity(&self, route: &str, schema: &Value) {
+        let path = self.dir.join("config/entity").join(format!("{route}.json"));
+        std::fs::write(path, serde_json::to_string_pretty(schema).unwrap()).unwrap();
     }
 
     pub async fn start(spec: Spec) -> Self {

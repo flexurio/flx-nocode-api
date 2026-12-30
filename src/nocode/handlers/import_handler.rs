@@ -22,10 +22,13 @@ pub async fn import(
             let mut e = crate::error::ApiError::from_message(&res.message);
             if res.message.starts_with("Entity ") {
                 e.status = StatusCode::FAILED_DEPENDENCY;
+                e.code = "not_configured";
             } else if res.message.contains("too large") {
                 e.status = StatusCode::PAYLOAD_TOO_LARGE;
+                e.code = "payload_too_large";
             } else if e.status == StatusCode::INTERNAL_SERVER_ERROR && e.detail.is_none() {
                 e.status = StatusCode::BAD_REQUEST;
+                e.code = "bad_request";
             }
             // A generic database message still names the row.
             if e.detail.is_some() && let Some((row, _)) = res.message.split_once(": ").filter(|(r, _)| r.starts_with("Row ")) {

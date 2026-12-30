@@ -52,14 +52,13 @@ fn check_expected_version(
     id_raw: &str,
     expected: Option<&str>,
 ) -> Result<(), String> {
-    let current = table_schema
-        .columns
-        .iter()
-        .find(|c| c.name.eq_ignore_ascii_case("version"))
-        .and_then(|c| record.get(&c.name))
-        .and_then(json_to_i64);
-    match (expected.and_then(|v| v.trim().parse::<i64>().ok()), current) {
-        (Some(exp), Some(cur)) if exp != cur => Err(format!(
+    let Some(column) = table_schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case("version")) else {
+        return Ok(());
+    };
+    // A row that never had a version counts as 0.
+    let cur = record.get(&column.name).and_then(json_to_i64).unwrap_or(0);
+    match expected.and_then(|v| v.trim().parse::<i64>().ok()) {
+        Some(exp) if exp != cur => Err(format!(
             "{}record {} is at version {}, request expected {}",
             CONFLICT_PREFIX, id_raw, cur, exp
         )),
@@ -90,6 +89,7 @@ pub async fn perform_delete_sql(
     audit_ctx: crate::nocode::audit_trail::AuditContext<'_>,
     auth_token: Option<&str>,
     expected_version: Option<&str>,
+    scope: Option<&crate::nocode::row_scope::Scope>,
 ) -> Result<(), String> {
     
     let (exec_sql, exec_params) = if is_soft {
@@ -168,7 +168,7 @@ pub async fn perform_delete_sql(
     let select = crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str());
     let old_record = match tx.raw_sql(&select, pk_params).await {
         Ok(rows) => match rows.into_iter().next() {
-            Some(Value::Object(row)) if row.get("deleted_at").is_none_or(Value::is_null) => row,
+            Some(Value::Object(row)) if row.get("deleted_at").is_none_or(Value::is_null) && scope.is_none_or(|s| s.allows(&row)) => row,
             _ => {
                 let _ = tx.rollback().await;
                 return Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw));
@@ -231,6 +231,15 @@ pub async fn perform_delete_sql(
             }
 
             if is_fk_ok {
+                let env = crate::nocode::computed::Env { state, claims, audit: &audit_ctx };
+                let rolled_up = match crate::nocode::computed::roll_up(&env, &mut *tx, table_schema, &[&old_record]).await {
+                    Ok(routes) => routes,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
+
                 // POST-PROCESS
                 if table_schema.del.post_process.contains("SQL:") && let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.del.post_process.clone(), &body, route, claims).await {
                     let _ = tx.rollback().await;
@@ -280,6 +289,7 @@ pub async fn perform_delete_sql(
                     }
                     effects = env.into_effects();
                 }
+                effects.touched_routes.extend(rolled_up);
 
                 if !table_schema.webhooks.is_empty() {
                     let empty = serde_json::Map::new();

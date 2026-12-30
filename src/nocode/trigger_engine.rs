@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use chrono::{Duration, Local};
+use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 
 use crate::database::state::DbParam;
@@ -173,7 +174,7 @@ pub struct TriggerRuntime {
     /// Cached lookup objects indexed by alias or table name (e.g. "product", "customer")
     pub lookups: HashMap<String, Value>,
     /// Accumulated numeric totals across detail line items (e.g. "total_cogs", "total_tax")
-    pub accumulated: HashMap<String, f64>,
+    pub accumulated: HashMap<String, Decimal>,
     /// Generated running sequence numbers indexed by key (e.g. "AR_INVOICE", "GL_JOURNAL")
     pub sequences: HashMap<String, String>,
     /// Name of the trigger currently executing (stored in audit `reason`).
@@ -335,458 +336,135 @@ pub fn resolve_nested_json(root: &Value, path: &str) -> Option<Value> {
     Some(current.clone())
 }
 
-/// Resolve a variable identifier into a numeric value (f64) from item, lookups, accumulators, parent, or request.
-pub fn resolve_numeric_var(
-    ident: &str,
+/// Names of the expression language inside a trigger: `parent.`, `old.`, `item.`, `lookup.`,
+/// `acc.`, `request.` and `user.`, or a bare name, looked up in the accumulators, the line, the
+/// lookups and the record.
+struct TriggerScope<'a> {
+    ctx: &'a TriggerContext<'a>,
+    runtime: Option<&'a TriggerRuntime>,
+    item: Option<&'a Map<String, Value>>,
+}
+
+impl TriggerScope<'_> {
+    fn find(&self, name: &str) -> Option<Value> {
+        use crate::nocode::expr::{decimal_json, lookup};
+        let null = |v: Option<Value>| Some(v.unwrap_or(Value::Null));
+        let accumulated = |key: &str| self.runtime.and_then(|r| r.accumulated.get(key)).map(|d| decimal_json(*d));
+        let in_lookups = |path: &str| {
+            let (alias, rest) = path.split_once('.').unwrap_or((path, ""));
+            self.runtime.and_then(|r| r.lookups.get(alias)).and_then(|v| resolve_nested_json(v, rest))
+        };
+        if let Some((prefix, path)) = name.split_once('.') {
+            match prefix {
+                "user" => return Some(crate::nocode::expr::user_value(self.ctx.claims, path)),
+                "acc" | "accumulated" => return accumulated(path),
+                "item" if self.item.is_some() => return null(self.item.and_then(|i| lookup(i, path))),
+                "lookup" => return in_lookups(path),
+                "parent" => return null(resolve_parent(self.ctx, path)),
+                "old" => return null(lookup(self.ctx.old_record, path)),
+                "request" => return null(resolve_nested_json(self.ctx.request_body, path)),
+                _ => {}
+            }
+        }
+        accumulated(name)
+            .or_else(|| self.item.and_then(|i| lookup(i, name)))
+            .or_else(|| in_lookups(name))
+            .or_else(|| resolve_parent(self.ctx, name))
+            .or_else(|| resolve_nested_json(self.ctx.request_body, name))
+    }
+}
+
+impl crate::nocode::expr::Scope for TriggerScope<'_> {
+    fn get(&self, name: &str) -> Option<Value> {
+        match name.split_once('|') {
+            // `{parent.qty|0}`
+            Some((name, fallback)) => {
+                let found = self.find(name.trim()).filter(|v| !v.is_null() && v.as_str() != Some(""));
+                Some(found.unwrap_or_else(|| Value::String(fallback.trim().trim_matches('\'').to_string())))
+            }
+            None => self.find(name),
+        }
+    }
+
+    fn has_role(&self, role: &str) -> bool {
+        self.ctx.claims.is_some_and(|c| c.has_role(role))
+    }
+}
+
+/// Evaluate an arithmetic formula (`qty * price`, also written `calc: {item.qty} * 2`).
+fn eval_formula(formula: &str, scope: &TriggerScope<'_>) -> Result<Decimal, String> {
+    let formula = formula.trim();
+    let inner = formula.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(formula);
+    let formula = ["calc:", "math:", "eval:"].iter().find_map(|p| inner.trim().strip_prefix(p)).unwrap_or(formula);
+    crate::nocode::expr::eval_number(formula, scope)
+}
+
+/// Exact number as a bound parameter.
+fn decimal_param(d: Decimal) -> DbParam {
+    match crate::nocode::expr::decimal_json(d) {
+        Value::Number(n) => n.as_i64().map(DbParam::I64).or_else(|| n.as_f64().map(DbParam::F64)).unwrap_or(DbParam::Null),
+        other => DbParam::Str(json_val_to_str(&other)),
+    }
+}
+
+/// Text of a calculated number; a division that never ends is cut after 10 digits.
+fn decimal_text(d: Decimal) -> String {
+    d.round_dp_with_strategy(10, rust_decimal::RoundingStrategy::MidpointAwayFromZero).normalize().to_string()
+}
+
+/// `condition.expression` of a trigger or action; no expression means yes.
+fn expression_holds(
+    cond: Option<&TriggerCondition>,
     ctx: &TriggerContext,
-    runtime_opt: Option<&TriggerRuntime>,
-    item_opt: Option<&Map<String, Value>>,
-) -> Option<f64> {
-    let clean = ident.trim().trim_matches('{').trim_matches('}');
-
-    // 0. Check caller identity (`user.has_role:<role>` -> 1.0/0.0, `user.id` -> numeric if parseable)
-    if let Some(prop) = clean.strip_prefix("user.") {
-        if let Some(role) = prop.strip_prefix("has_role:") {
-            let role = role.trim();
-            if !role.is_empty() {
-                return Some(if ctx.claims.is_some_and(|c| c.has_role(role)) {
-                    1.0
-                } else {
-                    0.0
-                });
-            }
-            return None;
-        }
-        if prop == "id" {
-            return ctx
-                .claims
-                .map(|c| c.id.trim())
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<f64>().ok());
-        }
-        return None;
-    }
-
-    // 1. Check accumulators (prefix "acc." or "accumulated." or raw key)
-    if let Some(prop) = clean.strip_prefix("acc.").or_else(|| clean.strip_prefix("accumulated."))
-        && let Some(runtime) = runtime_opt
-            && let Some(v) = runtime.accumulated.get(prop) {
-                return Some(*v);
-            }
-    if let Some(runtime) = runtime_opt
-        && let Some(v) = runtime.accumulated.get(clean) {
-            return Some(*v);
-        }
-
-    // 2. Check item line row
-    if let Some(prop) = clean.strip_prefix("item.")
-        && let Some(item) = item_opt {
-            let item_val = Value::Object(item.clone());
-            if let Some(val) = resolve_nested_json(&item_val, prop) {
-                if let Some(n) = val.as_f64() {
-                    return Some(n);
-                }
-                if let Some(s) = val.as_str()
-                    && let Ok(n) = s.trim().parse::<f64>() {
-                        return Some(n);
-                    }
-            }
-        }
-    if let Some(item) = item_opt {
-        let item_val = Value::Object(item.clone());
-        if let Some(val) = resolve_nested_json(&item_val, clean) {
-            if let Some(n) = val.as_f64() {
-                return Some(n);
-            }
-            if let Some(s) = val.as_str()
-                && let Ok(n) = s.trim().parse::<f64>() {
-                    return Some(n);
-                }
-        }
-    }
-
-    // 3. Check lookup store
-    if let Some(prop) = clean.strip_prefix("lookup.")
-        && let Some(runtime) = runtime_opt {
-            let lookup_val = Value::Object(runtime.lookups.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-            if let Some(val) = resolve_nested_json(&lookup_val, prop) {
-                if let Some(n) = val.as_f64() {
-                    return Some(n);
-                }
-                if let Some(s) = val.as_str()
-                    && let Ok(n) = s.trim().parse::<f64>() {
-                        return Some(n);
-                    }
-            }
-        }
-    if let Some(runtime) = runtime_opt {
-        let lookup_val = Value::Object(runtime.lookups.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-        if let Some(val) = resolve_nested_json(&lookup_val, clean) {
-            if let Some(n) = val.as_f64() {
-                return Some(n);
-            }
-            if let Some(s) = val.as_str()
-                && let Ok(n) = s.trim().parse::<f64>() {
-                    return Some(n);
-                }
-        }
-    }
-
-    // 4. Check parent record (new_record fallback old_record)
-    if let Some(prop) = clean.strip_prefix("parent.")
-        && let Some(val) = resolve_parent(ctx, prop)
-    {
-        if let Some(n) = val.as_f64() {
-            return Some(n);
-        }
-        if let Some(n) = val.as_str().and_then(|s| s.trim().parse::<f64>().ok()) {
-            return Some(n);
-        }
-    }
-    let parent_obj = Value::Object(ctx.new_record.clone());
-    if let Some(val) = resolve_nested_json(&parent_obj, clean) {
-        if let Some(n) = val.as_f64() {
-            return Some(n);
-        }
-        if let Some(s) = val.as_str()
-            && let Ok(n) = s.trim().parse::<f64>() {
-                return Some(n);
-            }
-    }
-
-    // 5. Check request body
-    if let Some(prop) = clean.strip_prefix("request.")
-        && let Some(val) = resolve_nested_json(ctx.request_body, prop) {
-            if let Some(n) = val.as_f64() {
-                return Some(n);
-            }
-            if let Some(s) = val.as_str()
-                && let Ok(n) = s.trim().parse::<f64>() {
-                    return Some(n);
-                }
-        }
-
-    None
-}
-
-#[derive(Debug, PartialEq, Clone)]
-enum MathToken {
-    Number(f64),
-    Ident(String),
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Percent,
-    LParen,
-    RParen,
-    Comma,
-}
-
-fn tokenize_math(expr: &str) -> Result<Vec<MathToken>, String> {
-    let mut tokens = Vec::new();
-    let chars: Vec<char> = expr.chars().collect();
-    let mut i = 0;
-    let len = chars.len();
-
-    while i < len {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-
-        match c {
-            '+' => { tokens.push(MathToken::Plus); i += 1; }
-            '-' => { tokens.push(MathToken::Minus); i += 1; }
-            '*' => { tokens.push(MathToken::Star); i += 1; }
-            '/' => { tokens.push(MathToken::Slash); i += 1; }
-            '%' => { tokens.push(MathToken::Percent); i += 1; }
-            '(' => { tokens.push(MathToken::LParen); i += 1; }
-            ')' => { tokens.push(MathToken::RParen); i += 1; }
-            ',' => { tokens.push(MathToken::Comma); i += 1; }
-            '0'..='9' | '.' if c != '.' || (i + 1 < len && chars[i + 1].is_ascii_digit()) => {
-                let start = i;
-                let mut has_dot = c == '.';
-                i += 1;
-                while i < len {
-                    let next = chars[i];
-                    if next.is_ascii_digit() {
-                        i += 1;
-                    } else if next == '.' && !has_dot {
-                        has_dot = true;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let num_str: String = chars[start..i].iter().collect();
-                let num = num_str.parse::<f64>().map_err(|_| format!("Invalid number: '{}'", num_str))?;
-                tokens.push(MathToken::Number(num));
-            }
-            'a'..='z' | 'A'..='Z' | '_' => {
-                let start = i;
-                i += 1;
-                while i < len && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
-                    i += 1;
-                }
-                let ident: String = chars[start..i].iter().collect();
-                tokens.push(MathToken::Ident(ident));
-            }
-            _ => {
-                return Err(format!("Unexpected character '{}' in math expression '{}'", c, expr));
-            }
-        }
-    }
-
-    Ok(tokens)
-}
-
-struct MathParser<'a, F>
-where
-    F: Fn(&str) -> Option<f64>,
-{
-    tokens: &'a [MathToken],
-    pos: usize,
-    resolver: &'a F,
-}
-
-impl<'a, F> MathParser<'a, F>
-where
-    F: Fn(&str) -> Option<f64>,
-{
-    fn peek(&self) -> Option<&MathToken> {
-        self.tokens.get(self.pos)
-    }
-
-    fn advance(&mut self) -> Option<&MathToken> {
-        let tok = self.tokens.get(self.pos);
-        if tok.is_some() {
-            self.pos += 1;
-        }
-        tok
-    }
-
-    fn parse_expr(&mut self) -> Result<f64, String> {
-        let mut left = self.parse_term()?;
-        while let Some(tok) = self.peek() {
-            match tok {
-                MathToken::Plus => {
-                    self.advance();
-                    left += self.parse_term()?;
-                }
-                MathToken::Minus => {
-                    self.advance();
-                    left -= self.parse_term()?;
-                }
-                _ => break,
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_term(&mut self) -> Result<f64, String> {
-        let mut left = self.parse_factor()?;
-        while let Some(tok) = self.peek() {
-            match tok {
-                MathToken::Star => {
-                    self.advance();
-                    left *= self.parse_factor()?;
-                }
-                MathToken::Slash => {
-                    self.advance();
-                    let right = self.parse_factor()?;
-                    if right.abs() < 1e-12 {
-                        return Err("Division by zero in math expression".to_string());
-                    }
-                    left /= right;
-                }
-                MathToken::Percent => {
-                    self.advance();
-                    let right = self.parse_factor()?;
-                    if right.abs() < 1e-12 {
-                        return Err("Modulo by zero in math expression".to_string());
-                    }
-                    left %= right;
-                }
-                _ => break,
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_factor(&mut self) -> Result<f64, String> {
-        match self.peek() {
-            Some(MathToken::Plus) => {
-                self.advance();
-                self.parse_factor()
-            }
-            Some(MathToken::Minus) => {
-                self.advance();
-                Ok(-self.parse_factor()?)
-            }
-            _ => self.parse_primary(),
-        }
-    }
-
-    fn parse_primary(&mut self) -> Result<f64, String> {
-        let tok = self.advance().ok_or_else(|| "Unexpected end of math expression".to_string())?.clone();
-        match tok {
-            MathToken::Number(n) => Ok(n),
-            MathToken::LParen => {
-                let inner = self.parse_expr()?;
-                match self.advance() {
-                    Some(MathToken::RParen) => Ok(inner),
-                    _ => Err("Missing closing parenthesis ')' in math expression".to_string()),
-                }
-            }
-            MathToken::Ident(name) => {
-                if let Some(MathToken::LParen) = self.peek() {
-                    self.advance();
-                    let mut args = Vec::new();
-                    if let Some(MathToken::RParen) = self.peek() {
-                        self.advance();
-                    } else {
-                        loop {
-                            let arg = self.parse_expr()?;
-                            args.push(arg);
-                            match self.peek() {
-                                Some(MathToken::Comma) => {
-                                    self.advance();
-                                }
-                                Some(MathToken::RParen) => {
-                                    self.advance();
-                                    break;
-                                }
-                                _ => return Err(format!("Expected ',' or ')' in function call to '{}'", name)),
-                            }
-                        }
-                    }
-                    match name.to_lowercase().as_str() {
-                        "round" => {
-                            if args.is_empty() || args.len() > 2 {
-                                return Err("Function 'round' takes 1 or 2 arguments: round(val, [decimals])".to_string());
-                            }
-                            let val = args[0];
-                            let decimals = if args.len() == 2 { args[1] as i32 } else { 0 };
-                            let factor = 10.0_f64.powi(decimals);
-                            Ok((val * factor).round() / factor)
-                        }
-                        "floor" => {
-                            if args.len() != 1 {
-                                return Err("Function 'floor' takes 1 argument".to_string());
-                            }
-                            Ok(args[0].floor())
-                        }
-                        "ceil" => {
-                            if args.len() != 1 {
-                                return Err("Function 'ceil' takes 1 argument".to_string());
-                            }
-                            Ok(args[0].ceil())
-                        }
-                        "abs" => {
-                            if args.len() != 1 {
-                                return Err("Function 'abs' takes 1 argument".to_string());
-                            }
-                            Ok(args[0].abs())
-                        }
-                        "min" => {
-                            if args.len() != 2 {
-                                return Err("Function 'min' takes 2 arguments".to_string());
-                            }
-                            Ok(args[0].min(args[1]))
-                        }
-                        "max" => {
-                            if args.len() != 2 {
-                                return Err("Function 'max' takes 2 arguments".to_string());
-                            }
-                            Ok(args[0].max(args[1]))
-                        }
-                        _ => Err(format!("Unknown function '{}' in math expression", name)),
-                    }
-                } else {
-                    (self.resolver)(&name)
-                        .ok_or_else(|| format!("Unknown or non-numeric variable '{}' in math expression", name))
-                }
-            }
-            other => Err(format!("Unexpected token '{:?}' in math expression", other)),
-        }
+    runtime: Option<&TriggerRuntime>,
+    item: Option<&Map<String, Value>>,
+) -> Result<bool, String> {
+    match cond.and_then(|c| c.expression.as_deref()).map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => crate::nocode::expr::eval_bool(e, &TriggerScope { ctx, runtime, item })
+            .map_err(|err| format!("condition '{}': {}", e, err)),
+        None => Ok(true),
     }
 }
 
-/// Evaluate arithmetic expression (supporting operators, parentheses, functions, and dynamic variables).
-pub fn eval_math_expr<F>(expr: &str, resolver: F) -> Result<f64, String>
-where
-    F: Fn(&str) -> Option<f64>,
-{
-    let tokens = tokenize_math(expr)?;
-    if tokens.is_empty() {
-        return Err("Empty math expression".to_string());
-    }
-    let mut parser = MathParser {
-        tokens: &tokens,
-        pos: 0,
-        resolver: &resolver,
-    };
-    let result = parser.parse_expr()?;
-    if parser.pos < parser.tokens.len() {
-        return Err(format!(
-            "Unexpected trailing tokens in math expression after position {}",
-            parser.pos
-        ));
-    }
-    Ok(result)
-}
-
+/// `{if: condition ? a : b}`. Values and compared texts may be written without quotes, so a name
+/// that means nothing here is text.
 fn eval_conditional_token(
     expr: &str,
     ctx: &TriggerContext,
-    runtime_opt: Option<&TriggerRuntime>,
-    item_opt: Option<&Map<String, Value>>,
+    runtime: Option<&TriggerRuntime>,
+    item: Option<&Map<String, Value>>,
 ) -> Option<String> {
-    let (cond_part, branches) = expr.split_once('?')?;
-    let (true_val, false_val) = branches.split_once(':')?;
-
-    let is_true = eval_boolean_condition(cond_part.trim(), ctx, runtime_opt, item_opt);
-    let chosen = if is_true { true_val.trim() } else { false_val.trim() };
-    Some(chosen.trim_matches('\'').trim_matches('"').to_string())
+    let scope = TriggerScope { ctx, runtime, item };
+    let words = |name: &str| {
+        use crate::nocode::expr::Scope;
+        Some(scope.get(name).unwrap_or_else(|| Value::String(name.to_string())))
+    };
+    if let Ok(v) = crate::nocode::expr::eval_value(expr, &words) {
+        return Some(json_val_to_str(&v));
+    }
+    // Branches with free text: `? Out of stock : Available`.
+    let (cond, branches) = expr.split_once('?')?;
+    let (yes, no) = branches.split_once(':')?;
+    let chosen = if crate::nocode::expr::eval_bool(cond, &words).unwrap_or(false) { yes } else { no };
+    Some(chosen.trim().trim_matches('\'').trim_matches('"').to_string())
 }
 
-fn eval_boolean_condition(
-    cond: &str,
-    ctx: &TriggerContext,
-    runtime_opt: Option<&TriggerRuntime>,
-    item_opt: Option<&Map<String, Value>>,
-) -> bool {
-    for op in &[">=", "<=", "!=", "==", ">", "<"] {
-        if let Some((left_raw, right_raw)) = cond.split_once(op) {
-            let left_num = resolve_numeric_var(left_raw.trim(), ctx, runtime_opt, item_opt)
-                .or_else(|| left_raw.trim().parse::<f64>().ok());
-            let right_num = resolve_numeric_var(right_raw.trim(), ctx, runtime_opt, item_opt)
-                .or_else(|| right_raw.trim().parse::<f64>().ok());
-
-            if let (Some(l), Some(r)) = (left_num, right_num) {
-                return match *op {
-                    ">=" => l >= r,
-                    "<=" => l <= r,
-                    "!=" => (l - r).abs() > 1e-9,
-                    "==" => (l - r).abs() <= 1e-9,
-                    ">" => l > r,
-                    "<" => l < r,
-                    _ => false,
-                };
-            }
-
-            let left_str = interpolate_string_full(left_raw.trim(), ctx, runtime_opt, item_opt);
-            let right_str = interpolate_string_full(right_raw.trim(), ctx, runtime_opt, item_opt);
-            return match *op {
-                "==" => left_str.trim() == right_str.trim(),
-                "!=" => left_str.trim() != right_str.trim(),
-                _ => false,
-            };
+/// Split `name|fallback` at the first `|` that is neither inside braces nor part of `||`.
+fn split_fallback(token: &str) -> (&str, Option<&str>) {
+    let bytes = token.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b'|' if bytes.get(i + 1) == Some(&b'|') => i += 1,
+            b'|' if depth == 0 => return (token[..i].trim(), Some(token[i + 1..].trim())),
+            _ => {}
         }
+        i += 1;
     }
-    false
+    (token.trim(), None)
 }
 
 /// Fully-featured template string interpolation with:
@@ -853,10 +531,7 @@ fn resolve_single_token(
     runtime_opt: Option<&TriggerRuntime>,
     item_opt: Option<&Map<String, Value>>,
 ) -> String {
-    let (expr, fallback) = match raw_token.split_once('|') {
-        Some((e, f)) => (e.trim(), Some(f.trim())),
-        None => (raw_token.trim(), None),
-    };
+    let (expr, fallback) = split_fallback(raw_token);
 
     // 1. Date interpolation: e.g. "now:YYYY-MM-DD" or "now+30d:YYYY-MM-DD"
     if expr == "now()" || expr.starts_with("now") || expr.starts_with("date:") {
@@ -865,24 +540,13 @@ fn resolve_single_token(
 
     // 2. Math formula: e.g. "{calc: item.qty * product.cost_price}"
     if (expr.starts_with("calc:") || expr.starts_with("math:") || expr.starts_with("eval:"))
-        && let Some((_, math_expr)) = expr.split_once(':') {
-            let clean = math_expr.trim().replace(['{', '}'], "");
-            match eval_math_expr(&clean, |ident| resolve_numeric_var(ident, ctx, runtime_opt, item_opt)) {
-                Ok(val) => {
-                    return if val.fract() == 0.0 {
-                        format!("{}", val as i64)
-                    } else {
-                        format!("{:.4}", val)
-                            .trim_end_matches('0')
-                            .trim_end_matches('.')
-                            .to_string()
-                    };
-                }
-                Err(e) => {
-                    return fallback.unwrap_or(&e).to_string();
-                }
-            }
-        }
+        && let Some((_, formula)) = expr.split_once(':')
+    {
+        return match eval_formula(formula, &TriggerScope { ctx, runtime: runtime_opt, item: item_opt }) {
+            Ok(val) => decimal_text(val),
+            Err(e) => fallback.unwrap_or(&e).to_string(),
+        };
+    }
 
     // 3. Conditional: e.g. "{if: item.qty_delivered >= item.qty ? 'COMPLETED' : 'PARTIAL'}"
     if (expr.starts_with("if:") || expr.starts_with("case:"))
@@ -919,14 +583,7 @@ fn resolve_single_token(
     } else if let Some(prop) = expr.strip_prefix("acc.").or_else(|| expr.strip_prefix("accumulated.")) {
         if let Some(runtime) = runtime_opt
             && let Some(v) = runtime.accumulated.get(prop) {
-                return if v.fract() == 0.0 {
-                    format!("{}", *v as i64)
-                } else {
-                    format!("{:.4}", v)
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_string()
-                };
+                return decimal_text(*v);
             }
     } else if let Some(prop) = expr.strip_prefix("lookup.") {
         if let Some(runtime) = runtime_opt {
@@ -957,14 +614,7 @@ fn resolve_single_token(
                 return json_val_to_str(&v);
             }
             if let Some(v) = runtime.accumulated.get(expr) {
-                return if v.fract() == 0.0 {
-                    format!("{}", *v as i64)
-                } else {
-                    format!("{:.4}", v)
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_string()
-                };
+                return decimal_text(*v);
             }
         }
         let parent_obj = Value::Object(ctx.new_record.clone());
@@ -1017,63 +667,31 @@ fn format_date_expression(expr: &str) -> String {
     }
 }
 
-/// Evaluate arithmetic set expression, supporting formulas and dynamic variables.
-fn compute_set_value_full(
-    target_col: &str,
-    current_val: f64,
-    set_expr: &str,
-    ctx: &TriggerContext,
-    runtime_opt: Option<&TriggerRuntime>,
-    item_opt: Option<&Map<String, Value>>,
-) -> Result<f64, String> {
-    let interpolated = interpolate_string_full(set_expr, ctx, runtime_opt, item_opt);
-    let trimmed = interpolated.trim();
-
-    // 1. Math evaluation resolving target column and "current" to current_val
-    let eval_res = eval_math_expr(trimmed, |ident| {
-        let clean = ident.trim();
-        if clean.eq_ignore_ascii_case(target_col)
-            || clean.eq_ignore_ascii_case("current")
-            || (target_col.is_empty() && trimmed.starts_with(clean))
-        {
-            Some(current_val)
-        } else {
-            resolve_numeric_var(clean, ctx, runtime_opt, item_opt)
-        }
-    });
-
-    if let Ok(val) = eval_res {
-        return Ok(val);
-    }
-
-    // 2. Backward compatibility fallback: "<col_name> - <val>"
-    if let Some((_col, right)) = trimmed.split_once('-')
-        && let Ok(deduct_val) = right.trim().parse::<f64>() {
-            return Ok(current_val - deduct_val);
-        }
-
-    // 3. Backward compatibility fallback: "<col_name> + <val>"
-    if let Some((_col, right)) = trimmed.split_once('+')
-        && let Ok(add_val) = right.trim().parse::<f64>() {
-            return Ok(current_val + add_val);
-        }
-
-    // 4. Fallback: direct number
-    if let Ok(num) = trimmed.parse::<f64>() {
-        return Ok(num);
-    }
-
-    Err(format!("Unsupported set expression: '{}' ({})", set_expr, eval_res.err().unwrap_or_default()))
-}
-
-#[allow(dead_code)]
+/// New value of a numeric column in an `update`: a formula in which the column's own name (or
+/// `current`) is its present value.
 fn compute_set_value(
-    current_val: f64,
+    target_col: &str,
+    current_val: Decimal,
     set_expr: &str,
     ctx: &TriggerContext,
-    item_opt: Option<&Map<String, Value>>,
-) -> Result<f64, String> {
-    compute_set_value_full("", current_val, set_expr, ctx, None, item_opt)
+    runtime: Option<&TriggerRuntime>,
+    item: Option<&Map<String, Value>>,
+) -> Result<Decimal, String> {
+    use crate::nocode::expr::{Scope, decimal_json, eval_number};
+    let scope = TriggerScope { ctx, runtime, item };
+    let with_current = |name: &str| {
+        if name.eq_ignore_ascii_case(target_col) || name.eq_ignore_ascii_case("current") {
+            Some(decimal_json(current_val))
+        } else {
+            scope.get(name)
+        }
+    };
+    eval_number(set_expr, &with_current).or_else(|_| {
+        // Formulas with nested templates (`qty - {calc: ...}`): resolve those first.
+        let resolved = interpolate_string_full(set_expr, ctx, runtime, item);
+        eval_number(resolved.trim(), &with_current)
+            .map_err(|e| format!("Unsupported set expression: '{}' ({})", set_expr, e))
+    })
 }
 
 /// Check if string matches a standard date/datetime format (e.g. `YYYY-MM-DD` or `YYYY/MM/DD`).
@@ -1632,7 +1250,10 @@ pub async fn execute_triggers_audited<'a>(
         }
 
         // Evaluate conditions
-        if !evaluate_condition(&trigger.condition, event_name, ctx.old_record, ctx.new_record) {
+        if !evaluate_condition(&trigger.condition, event_name, ctx.old_record, ctx.new_record)
+            || !expression_holds(trigger.condition.as_ref(), ctx, None, None)
+                .map_err(|e| format!("Trigger '{}': {}", trigger.name, e))?
+        {
             continue;
         }
 
@@ -1721,42 +1342,33 @@ fn resolve_update_set(
                     continue;
                 }
 
-                let current_col_val = match existing_row.get(col) {
-                    Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-                    Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
-                    _ => 0.0,
-                };
+                let current = existing_row.get(col);
+                let current_val = current.map(json_val_to_str).and_then(|s| s.trim().parse().ok()).unwrap_or_default();
+                let is_explicit_math = ["calc:", "math:", "eval:"].iter().any(|p| expr_str.contains(p));
+                // "A-1/B-2" in a text column is not a subtraction.
+                let is_text = crate::registry::schema_of_table(target_table)
+                    .as_ref()
+                    .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
+                    .is_some_and(|c| crate::nocode::repositories::data_read_repo::is_text_type(&c.type_data));
+                let maybe_math = !is_text && (trimmed.contains(['+', '-', '*', '/']) || current.is_some_and(Value::is_number));
 
-                let is_explicit_math = expr_str.contains("calc:") || expr_str.contains("math:") || expr_str.contains("eval:");
-                let contains_arithmetic = trimmed.contains('+') || trimmed.contains('-') || trimmed.contains('*') || trimmed.contains('/');
-                let is_existing_numeric = existing_row.get(col).is_some_and(|v| v.is_number());
-
-                if is_explicit_math || contains_arithmetic || is_existing_numeric {
-                    if let Ok(new_calculated) = compute_set_value_full(col, current_col_val, expr_str, ctx, Some(runtime), item_opt) {
+                if is_explicit_math || maybe_math {
+                    if let Ok(new_val) = compute_set_value(col, current_val, expr_str, ctx, Some(runtime), item_opt) {
                         // Enforce minimum validation constraint (e.g. preventing negative inventory)
                         if let Some(validate) = &action.validate
-                            && let Some(min_map) = &validate.min
-                                && let Some(min_val_json) = min_map.get(col) {
-                                    let min_threshold = min_val_json.as_f64().unwrap_or(0.0);
-                                    if new_calculated < min_threshold {
-                                        let default_msg = format!(
-                                            "Validation failed on '{}': resulting {} ({}) is below minimum allowed ({})",
-                                            target_table, col, new_calculated, min_threshold
-                                        );
-                                        let err_msg = validate
-                                            .error_message
-                                            .as_ref()
-                                            .map(|m| interpolate_string_full(m, ctx, Some(runtime), item_opt))
-                                            .unwrap_or(default_msg);
-                                        return Err(err_msg);
-                                    }
-                                }
-
-                        if new_calculated.fract() == 0.0 {
-                            update_params.push(DbParam::I64(new_calculated as i64));
-                        } else {
-                            update_params.push(DbParam::F64(new_calculated));
+                            && let Some(min) = validate.min.as_ref().and_then(|m| m.get(col))
+                            && let min = json_val_to_str(min).parse::<Decimal>().unwrap_or_default()
+                            && new_val < min
+                        {
+                            return Err(match &validate.error_message {
+                                Some(m) => interpolate_string_full(m, ctx, Some(runtime), item_opt),
+                                None => format!(
+                                    "Validation failed on '{}': resulting {} ({}) is below minimum allowed ({})",
+                                    target_table, col, new_val, min
+                                ),
+                            });
                         }
+                        update_params.push(decimal_param(new_val));
                         continue;
                     } else if is_explicit_math {
                         return Err(format!("Failed evaluating math expression for '{}': {}", col, expr_str));
@@ -1795,7 +1407,9 @@ fn execute_action<'a>(
     Box::pin(async move {
         // Evaluate condition guard on individual action if specified
         if let Some(cond) = &action.condition
-            && !evaluate_condition(&Some(cond.clone()), "on_update", ctx.old_record, ctx.new_record) {
+            && (!evaluate_condition(&action.condition, "on_update", ctx.old_record, ctx.new_record)
+                || !expression_holds(Some(cond), ctx, Some(runtime), item_opt.as_ref())?)
+            {
                 return Ok(item_opt);
             }
 
@@ -1859,19 +1473,11 @@ fn execute_action<'a>(
                 let source_map = action.accumulate.as_ref().or(action.fields.as_ref());
                 if let Some(acc_map) = source_map {
                     for (acc_key, formula_val) in acc_map {
-                        let formula_str = match formula_val {
-                            Value::String(s) => s.as_str(),
-                            other => other.as_str().unwrap_or(""),
-                        };
-                        let mut clean_formula = formula_str.trim().replace(['{', '}'], "");
-                        if let Some((_, inner)) = clean_formula.split_once(':')
-                            && (clean_formula.starts_with("calc:") || clean_formula.starts_with("math:") || clean_formula.starts_with("eval:")) {
-                                clean_formula = inner.trim().to_string();
-                            }
-                        let val = eval_math_expr(&clean_formula, |ident| {
-                            resolve_numeric_var(ident, ctx, Some(runtime), item_opt.as_ref())
-                        })?;
-                        *runtime.accumulated.entry(acc_key.clone()).or_insert(0.0) += val;
+                        let val = eval_formula(
+                            formula_val.as_str().unwrap_or(""),
+                            &TriggerScope { ctx, runtime: Some(runtime), item: item_opt.as_ref() },
+                        )?;
+                        *runtime.accumulated.entry(acc_key.clone()).or_default() += val;
                     }
                 }
                 Ok(item_opt)
@@ -1945,19 +1551,11 @@ fn execute_action<'a>(
                     // Evaluate iteration accumulator if specified on iterate_detail
                     if let Some(accumulate_map) = &action.accumulate {
                         for (acc_key, formula_val) in accumulate_map {
-                            let formula_str = match formula_val {
-                                Value::String(s) => s.as_str(),
-                                other => other.as_str().unwrap_or(""),
-                            };
-                            let mut clean_formula = formula_str.trim().replace(['{', '}'], "");
-                            if let Some((_, inner)) = clean_formula.split_once(':')
-                                && (clean_formula.starts_with("calc:") || clean_formula.starts_with("math:") || clean_formula.starts_with("eval:")) {
-                                    clean_formula = inner.trim().to_string();
-                                }
-                            let val = eval_math_expr(&clean_formula, |ident| {
-                                resolve_numeric_var(ident, ctx, Some(runtime), Some(&current_item))
-                            })?;
-                            *runtime.accumulated.entry(acc_key.clone()).or_insert(0.0) += val;
+                            let val = eval_formula(
+                                formula_val.as_str().unwrap_or(""),
+                                &TriggerScope { ctx, runtime: Some(runtime), item: Some(&current_item) },
+                            )?;
+                            *runtime.accumulated.entry(acc_key.clone()).or_default() += val;
                         }
                     }
                 }
@@ -2271,6 +1869,15 @@ fn execute_action<'a>(
                             request_id: runtime.audit.request_id.as_deref(),
                         },
                         depth: env.depth + 1,
+                        scope: match action.as_caller {
+                            Some(true) => crate::nocode::row_scope::WriteScope::of(
+                                env.state,
+                                &schema,
+                                ctx.claims,
+                                &[(&format!("/{}", route), "POST")],
+                            ),
+                            _ => Default::default(),
+                        },
                     },
                 };
                 let created = crate::nocode::services::data_create_service::create_in_tx(
@@ -2507,8 +2114,8 @@ mod tests {
         let mut item = Map::new();
         item.insert("qty".to_string(), serde_json::json!(5));
 
-        let res = compute_set_value(100.0, "qty - {item.qty}", &ctx, Some(&item)).unwrap();
-        assert_eq!(res, 95.0);
+        let res = compute_set_value("qty", Decimal::from(100), "qty - {item.qty}", &ctx, None, Some(&item)).unwrap();
+        assert_eq!(res, Decimal::from(95));
     }
 
     // ── Mock TxStore for end-to-end ERP trigger testing ─────────────────────
@@ -2982,41 +2589,6 @@ mod tests {
     }
 
     #[test]
-    fn test_eval_math_expr_operators_and_functions() {
-        let no_vars = |_name: &str| None;
-
-        // Basic arithmetic & precedence
-        assert_eq!(eval_math_expr("10 + 20 * 3", no_vars).unwrap(), 70.0);
-        assert_eq!(eval_math_expr("(10 + 20) * 3", no_vars).unwrap(), 90.0);
-        assert_eq!(eval_math_expr("100 - 50 / 2", no_vars).unwrap(), 75.0);
-        assert_eq!(eval_math_expr("10 % 3", no_vars).unwrap(), 1.0);
-        assert_eq!(eval_math_expr("-5 + 15", no_vars).unwrap(), 10.0);
-
-        // Math functions
-        assert_eq!(eval_math_expr("round(123.456, 2)", no_vars).unwrap(), 123.46);
-        assert_eq!(eval_math_expr("round(123.456)", no_vars).unwrap(), 123.0);
-        assert_eq!(eval_math_expr("floor(5.99)", no_vars).unwrap(), 5.0);
-        assert_eq!(eval_math_expr("ceil(5.01)", no_vars).unwrap(), 6.0);
-        assert_eq!(eval_math_expr("abs(-42.5)", no_vars).unwrap(), 42.5);
-        assert_eq!(eval_math_expr("min(10, 5)", no_vars).unwrap(), 5.0);
-        assert_eq!(eval_math_expr("max(10, 5)", no_vars).unwrap(), 10.0);
-
-        // Variables
-        let vars = |name: &str| match name {
-            "qty" => Some(5.0),
-            "cost_price" => Some(15000.0),
-            "discount_pct" => Some(10.0),
-            _ => None,
-        };
-        assert_eq!(eval_math_expr("qty * cost_price", vars).unwrap(), 75000.0);
-        assert_eq!(eval_math_expr("qty * cost_price * (1 - discount_pct / 100)", vars).unwrap(), 67500.0);
-
-        // Errors
-        assert!(eval_math_expr("10 / 0", no_vars).is_err(), "Division by zero should error");
-        assert!(eval_math_expr("unknown_var + 1", no_vars).is_err(), "Unknown variable should error");
-    }
-
-    #[test]
     fn test_interpolate_string_with_calc_and_nested_properties() {
         let mut old_rec = Map::new();
         old_rec.insert("customer_id".to_string(), serde_json::json!(3));
@@ -3043,7 +2615,7 @@ mod tests {
         }));
 
         let mut runtime = TriggerRuntime::default();
-        runtime.accumulated.insert("total_cogs".to_string(), 60000.0);
+        runtime.accumulated.insert("total_cogs".to_string(), Decimal::from(60000));
 
         // 1. Nested lookup property
         let res1 = interpolate_string_full("COGS Account: {product.cogs_account_code}", &ctx, Some(&runtime), Some(&item));
@@ -3618,6 +3190,7 @@ mod tests {
             cs: "00198801".to_string(),
             jti: None,
             typ: None,
+            ext: Default::default(),
         };
         let old_rec = Map::new();
         let new_rec = Map::new();
@@ -3672,6 +3245,7 @@ mod tests {
             cs: "00198801".to_string(),
             jti: None,
             typ: None,
+            ext: Default::default(),
         };
         let old_rec = Map::new();
         let mut new_rec = Map::new();
@@ -3717,6 +3291,7 @@ mod tests {
             cs: "00198801".to_string(),
             jti: None,
             typ: None,
+            ext: Default::default(),
         };
         let trigger: crate::model::ActionTrigger = serde_json::from_value(serde_json::json!({
             "name": "log_qa_actor",

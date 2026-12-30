@@ -11,6 +11,7 @@ use crate::crypt::protect_column;
 use crate::database::state::DbParam;
 use crate::helpers::get_client_ip;
 use crate::model::{ReferenceForeignKey, TableSchema, WebResponse};
+use crate::nocode::row_scope::WriteScope;
 use crate::nocode::field_rules;
 use crate::nocode::pk_utils::{
     bool_kind, dbparam_from_str_and_type, is_bool_type, json_value_from_str_and_type,
@@ -32,19 +33,9 @@ fn server_error(msg: impl Into<String>) -> HttpResponse {
     crate::error::ApiError::respond_message(&msg.into())
 }
 
-/// Status of a pipeline error, from its prefix or, for database errors, its kind.
+/// Status and code of a pipeline error, from its prefix or, for database errors, its kind.
 fn error_response(e: String) -> HttpResponse {
-    if e.starts_with(data_update_repo::FORBIDDEN_PREFIX) {
-        HttpResponse::Forbidden().json(web_err(e))
-    } else if let Some(msg) = e.strip_prefix(data_update_repo::BAD_REQUEST_PREFIX) {
-        bad_request(msg)
-    } else if e.starts_with(data_update_repo::NOT_FOUND_PREFIX) {
-        HttpResponse::NotFound().json(web_err(e))
-    } else if e.starts_with(data_update_repo::CONFLICT_PREFIX) {
-        HttpResponse::Conflict().json(web_err(e))
-    } else {
-        server_error(e)
-    }
+    crate::error::ApiError::respond_message(&e)
 }
 
 fn rejected(msg: impl AsRef<str>) -> String {
@@ -67,6 +58,7 @@ fn prepare_update(
     route: &str,
     body: &Value,
     actor_id: &str,
+    claims: Option<&Claims>,
 ) -> Result<PreparedUpdate, String> {
     // Prepare Update Fields
     let mut patch_fields = serde_json::Map::new();
@@ -100,6 +92,11 @@ fn prepare_update(
             let Some(raw_value) = body_obj.get(clean_column) else {
                 continue;
             };
+
+            // Computed in the transaction, whatever the client sends.
+            if table_schema.columns.iter().any(|c| c.name == clean_column && !c.compute.is_empty()) {
+                continue;
+            }
 
             // Metadata Check (ahead of null/FK handling so col.nullable/type_data are available)
             let Some(col) = table_schema.columns.iter().find(|c| c.name == clean_column) else {
@@ -269,8 +266,9 @@ fn prepare_update(
                     .filter(|c| {
                         !c.auto_increment
                             && !skip_columns.contains(c.name.as_str())
-                            && (detail_post_cols.is_empty() || detail_post_cols.contains(c.name.as_str()))
-                            && (detail_whitelist.is_empty() || detail_whitelist.contains(c.name.as_str()))
+                            && (!c.compute.is_empty()
+                                || (detail_post_cols.is_empty() || detail_post_cols.contains(c.name.as_str()))
+                                    && (detail_whitelist.is_empty() || detail_whitelist.contains(c.name.as_str())))
                     })
                     .map(|c| c.name.clone())
                     .collect();
@@ -326,6 +324,16 @@ fn prepare_update(
                 for (idx, item) in items_arr.iter().enumerate() {
                     let Some(item_obj) = item.as_object() else {
                         return Err(rejected(format!("Detail item #{} in '{}' must be an object", idx + 1, detail.field)));
+                    };
+                    let computed_item;
+                    let item_obj = if crate::nocode::computed::has_rules(detail_schema) {
+                        let mut line = item_obj.clone();
+                        let empty = serde_json::Map::new();
+                        crate::nocode::computed::new_lines(detail_schema, &mut line, body.as_object().unwrap_or(&empty), claims);
+                        computed_item = line;
+                        &computed_item
+                    } else {
+                        item_obj
                     };
                     if let Err(e) = field_rules::validate_body(&detail_schema.columns, item_obj) {
                         return Err(rejected(format!("Item #{} in '{}': {}", idx + 1, detail.field, e)));
@@ -413,18 +421,17 @@ fn prepare_update(
                                     ));
                                 }
                                 row_values.push(InsertValue::Param(param));
-                            } else if is_int {
-                                if let Ok(n) = value_for_db.parse::<i64>() {
-                                    row_values.push(InsertValue::Param(DbParam::I64(n)));
-                                } else {
-                                    row_values.push(InsertValue::Param(DbParam::Null));
-                                }
-                            } else if is_float {
-                                if let Ok(f) = value_for_db.parse::<f64>() {
-                                    row_values.push(InsertValue::Param(DbParam::F64(f)));
-                                } else {
-                                    row_values.push(InsertValue::Param(DbParam::Null));
-                                }
+                            } else if is_int || is_float {
+                                let param = crate::database::numeric::number_param(&value_for_db, is_int).ok_or_else(|| {
+                                    format!(
+                                        "Item #{} in '{}': Invalid field '{}': must be a {}",
+                                        idx + 1,
+                                        detail.field,
+                                        col_name,
+                                        if is_int { "whole number" } else { "number" }
+                                    )
+                                })?;
+                                row_values.push(InsertValue::Param(param));
                             } else if col_def_opt.map(|c| c.nullable).unwrap_or(false)
                                 && (matches!(raw_val, None | Some(Value::Null))
                                     || (str_val.is_empty() && is_temporal_type(&type_lower)))
@@ -637,7 +644,7 @@ pub async fn update_route_in_tx(
         caller.id = update.claims.map(|c| c.id.as_str()).filter(|s| !s.is_empty());
         caller.cs = update.claims.map(|c| c.cs.as_str()).filter(|s| !s.is_empty());
     }
-    let prepared = prepare_update(state, table_schema, route, &body, update.actor_id.unwrap_or(""))?;
+    let prepared = prepare_update(state, table_schema, route, &body, update.actor_id.unwrap_or(""), update.claims)?;
     let mut outcome = data_update_repo::update_in_tx(
         state,
         &mut *tx,
@@ -656,6 +663,10 @@ pub async fn update_route_in_tx(
             transition_caller: caller,
             audit_ctx: update.audit_ctx,
             depth: update.depth,
+            scope: match update.as_caller {
+                true => WriteScope::of(state, table_schema, update.claims, &[(&format!("/{}/{}", route, update.id), "PUT")]),
+                false => WriteScope::default(),
+            },
         },
     )
     .await?;
@@ -784,7 +795,7 @@ pub async fn process_update_request(
         return bad_request(e);
     }
 
-    let prepared = match prepare_update(state, table_schema, route, &body, &claims.id) {
+    let prepared = match prepare_update(state, table_schema, route, &body, &claims.id, auth_required.then_some(&claims)) {
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
@@ -853,6 +864,7 @@ pub async fn process_update_request(
         transition_caller,
         audit_ctx,
         depth: 0,
+        scope: WriteScope::of(state, table_schema, auth_required.then_some(&claims), &[(req.path(), req.method().as_str())]),
     };
     match data_update_repo::perform_update(state, table_schema, update).await {
         Ok(outcome) => {

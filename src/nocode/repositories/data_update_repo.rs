@@ -977,6 +977,7 @@ pub struct UpdateRequest<'a> {
     pub audit_ctx: crate::nocode::audit_trail::AuditContext<'a>,
     /// Nesting level of route actions fired by triggers (0 = the HTTP request itself).
     pub depth: usize,
+    pub scope: crate::nocode::row_scope::WriteScope,
 }
 
 /// Result of an update.
@@ -1038,6 +1039,7 @@ pub async fn update_in_tx(
         transition_caller,
         audit_ctx,
         depth,
+        scope,
     } = req;
 
     // Fetch pre-update record state for triggers, state machine, and conditional evaluation
@@ -1062,7 +1064,11 @@ pub async fn update_in_tx(
     }
 
     // A missing or soft-deleted row is a 404 whatever the guards below would say.
-    if old_record.is_empty() || old_record.get("deleted_at").is_some_and(|v| !v.is_null()) {
+    // So is a record outside the caller's rows: its existence is not disclosed.
+    if old_record.is_empty()
+        || old_record.get("deleted_at").is_some_and(|v| !v.is_null())
+        || scope.own.as_ref().is_some_and(|s| !s.allows(&old_record))
+    {
         return Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw));
     }
 
@@ -1078,7 +1084,9 @@ pub async fn update_in_tx(
             .get("__expected_version__")
             .or_else(|| body.get(&vc))
             .and_then(json_to_i64);
-        if let (Some(exp), Some(cur)) = (expected, current)
+        // A row that never had a version counts as 0.
+        let cur = current.unwrap_or(0);
+        if let Some(exp) = expected
             && exp != cur
         {
             return Err(format!(
@@ -1186,6 +1194,21 @@ pub async fn update_in_tx(
     fk_checks.retain(|(col, _, _, value, _)| old_record.get(col).map(json_val_to_pk_str).as_deref() != Some(value));
     validate_foreign_keys_batch_put(state, &mut *tx, &fk_checks, false).await?;
     validate_foreign_keys_batch_put(state, &mut *tx, &detail_fk_checks, true).await?;
+
+    let compute_env = crate::nocode::computed::Env { state, claims, audit: &audit_ctx };
+    {
+        let mut changed = old_record.clone();
+        changed.extend(patch_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let computed =
+            crate::nocode::computed::before_update(&compute_env, &mut *tx, table_schema, &old_record, &changed).await?;
+        patch_fields.extend(computed);
+    }
+
+    if scope.own.is_some() {
+        let mut changed = old_record.clone();
+        changed.extend(patch_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+        scope.check_new(&changed)?;
+    }
 
     // Lines of a locked document cannot be changed, nor moved into or out of one.
     if depth == 0 {
@@ -1332,6 +1355,9 @@ pub async fn update_in_tx(
                          })
                          .unwrap_or_else(|| id_raw.to_string());
 
+                     let line_key = Value::String(parent_key_str.clone());
+                     scope.check_lines(&mut *tx, state.db_type.as_str(), table_schema, &batch.field, &line_key).await?;
+
                      // CPOB audit trail for the detail entity: snapshot child rows
                      // before the sync, diff against the final rows afterwards.
                      let detail_audit = crate::nocode::audit_trail::audit_target_for_table(&batch.target_table);
@@ -1358,7 +1384,13 @@ pub async fn update_in_tx(
                      )
                      .await
                      {
-                         Ok(final_rows) => {
+                         Ok(mut final_rows) => {
+                             if let Some(detail) = table_schema.details.iter().find(|d| d.field == batch.field) {
+                                 let mut document = old_record.clone();
+                                 document.extend(final_patch.iter().filter(|(_, v)| !v.is_array()).map(|(k, v)| (k.clone(), v.clone())));
+                                 crate::nocode::computed::settle_lines(&compute_env, &mut *tx, detail, &document, &mut final_rows).await?;
+                             }
+                             scope.check_lines(&mut *tx, state.db_type.as_str(), table_schema, &batch.field, &line_key).await?;
                              if let Some(t) = &detail_audit
                                  && let Err(e) = crate::nocode::audit_trail::record_snapshot_diff_in_tx(
                                      &mut *tx,
@@ -1385,6 +1417,19 @@ pub async fn update_in_tx(
                      }
                  }
              }
+
+             // Computed columns that need the lines, `validations[]`, and the document this is a line of.
+             let rolled_up = {
+                 let mut document = old_record.clone();
+                 document.extend(final_patch.iter().map(|(k, v)| (k.clone(), v.clone())));
+                 let changed = crate::nocode::computed::after_write(
+                     &compute_env, &mut *tx, table_schema, id_raw, Some(&old_record), &document,
+                 )
+                 .await?;
+                 document.extend(changed.clone());
+                 final_patch.extend(changed);
+                 crate::nocode::computed::roll_up(&compute_env, &mut *tx, table_schema, &[&old_record, &document]).await?
+             };
 
              // `transitions[].guard`: SQL conditions over the updated record and its
              // (already synced) child rows. All failing messages are returned at once.
@@ -1545,6 +1590,8 @@ pub async fn update_in_tx(
              {
                  return Err(format!("Error recording signature audit trail: {}", e));
              }
+
+             effects.touched_routes.extend(rolled_up);
 
              // Written back by triggers (`then_set_parent`), audited there as TRIGGER_UPDATE.
              final_patch.extend(effects.parent_patch);

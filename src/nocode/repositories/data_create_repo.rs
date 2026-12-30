@@ -350,6 +350,7 @@ async fn fetch_next_number_from_endpoint(
 async fn query_next_number_from_max(
     tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table: &str,
+    column: &str,
     id_prefix: &str,
     len_id: usize,
 ) -> Result<i64, String> {
@@ -361,13 +362,13 @@ async fn query_next_number_from_max(
     };
 
     let q_max = Q::from(table.to_string())
-        .select(["id"])
-        .r#where(F::ILike("id".into(), like_pat))
-        .order_by("id", false)
+        .select([column])
+        .r#where(F::ILike(column.into(), like_pat))
+        .order_by(column, false)
         .limit(1);
 
     let rows = tx.query(&q_max).await.map_err(|e| format!("Error reading the last id: {}", e))?;
-    let max_id = rows.first().and_then(|r| r.get("id")).and_then(Value::as_str).unwrap_or("0");
+    let max_id = rows.first().and_then(|r| r.get(column)).and_then(Value::as_str).unwrap_or("0");
 
     // Extract numeric suffix (width = len_id) and increment
     let current_num = max_id
@@ -386,24 +387,32 @@ pub struct PreparedInsert {
     pub insert_fields: Vec<(String, InsertValue)>,
     pub doc_map: serde_json::Map<String, Value>,
     pub fk_checks: Vec<(String, String, String, String, String)>,
-    pub function_id_split: Vec<String>,
+    /// Columns whose `function` gives their value inside the transaction.
+    pub generated: Vec<String>,
     pub details: Vec<PreparedDetailBatch>,
 }
 
 impl PreparedInsert {
-    /// Use the id the client gives instead of the next generated one (import of existing records).
-    pub fn keep_given_id(&mut self, body: &Value) {
-        let id = match body.get("id") {
-            Some(Value::String(s)) => s.trim().to_string(),
-            Some(Value::Number(n)) => n.to_string(),
-            _ => return,
-        };
-        if id.is_empty() || self.function_id_split.is_empty() {
-            return;
+    /// Use the id and numbers the client gives instead of the next generated ones (import of
+    /// existing records).
+    pub fn keep_given(&mut self, body: &Value) {
+        let mut kept = Vec::new();
+        self.generated.retain(|name| {
+            let given = match body.get(name) {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            let generate = given.is_empty();
+            if !generate {
+                kept.push((name.clone(), given));
+            }
+            generate
+        });
+        for (name, given) in kept {
+            self.doc_map.insert(name.clone(), Value::String(given.clone()));
+            self.insert_fields.push((name, InsertValue::Param(DbParam::Str(given))));
         }
-        self.function_id_split.clear();
-        self.doc_map.insert("id".to_string(), Value::String(id.clone()));
-        self.insert_fields.push(("id".to_string(), InsertValue::Param(DbParam::Str(id))));
     }
 }
 
@@ -416,6 +425,7 @@ pub struct InsertRequest<'a> {
     pub audit_ctx: crate::nocode::audit_trail::AuditContext<'a>,
     /// Nesting level of `create_via_route` (0 = the HTTP request itself).
     pub depth: usize,
+    pub scope: crate::nocode::row_scope::WriteScope,
 }
 
 /// Result of an insert.
@@ -439,18 +449,19 @@ fn record_id_string(doc: &serde_json::Map<String, Value>) -> String {
 async fn max_existing_number(
     tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table: &str,
+    column: &str,
     id: &ResolvedId,
 ) -> Result<i64, String> {
     // LIKE wildcards inside the text only widen the match; `number_of` is exact. Comparing
     // numbers rather than text keeps 10000 above 9999 when a counter outgrows its padding.
     let q = Q::from(table.to_string())
-        .select(["id"])
-        .r#where(F::ILike("id".into(), format!("{}%{}", id.prefix, id.suffix)));
+        .select([column])
+        .r#where(F::ILike(column.into(), format!("{}%{}", id.prefix, id.suffix)));
     let rows = tx.query(&q).await
     .map_err(|e| format!("Error reading the last id: {}", e))?;
     Ok(rows
         .iter()
-        .filter_map(|r| r.get("id").and_then(Value::as_str))
+        .filter_map(|r| r.get(column).and_then(Value::as_str))
         .filter_map(|s| id.number_of(s))
         .max()
         .unwrap_or(0))
@@ -475,12 +486,12 @@ pub async fn generate_brace_id(
         };
         fetch_next_number_from_endpoint(&id_col.function_endpoint, path, &id.prefix, &id.suffix, body, auth_token).await?
     } else {
-        let scope = crate::nocode::sequences::id_scope(table, &id.scope());
+        let scope = crate::nocode::sequences::seq_scope(table, &id_col.name, &id.scope());
         let seq_err = |e: anyhow::Error| format!("Sequence error: {}", e);
         match crate::nocode::sequences::try_increment(&mut *tx, &scope).await.map_err(seq_err)? {
             Some(v) => v,
             None => {
-                let last = max_existing_number(&mut *tx, table, &id).await?;
+                let last = max_existing_number(&mut *tx, table, &id_col.name, &id).await?;
                 crate::nocode::sequences::seed_and_take(&mut *tx, state.db_type.as_str(), &scope, last)
                     .await
                     .map_err(seq_err)?
@@ -490,31 +501,24 @@ pub async fn generate_brace_id(
     Ok(id.format(number))
 }
 
-/// Build the custom id described by the `id` column's `function` tokens, taking the running
+/// Build the value described by the `function` of `col` (usually the `id`), taking the running
 /// number from `function_endpoint`, `flx_sequences` (SQL), seeded from MAX(id).
 pub async fn generate_custom_id(
     state: &AppState,
     tx: &mut (dyn crate::storage::traits::TxStore + '_),
     table_schema: &TableSchema,
     body: &Value,
-    function_id_split: &[String],
+    col: &Column,
     auth_token: Option<&str>,
 ) -> Result<String, String> {
-    // Resolve optional sequence endpoint configured on the id column. When set, the
-    // numeric `ID` token is fetched from this endpoint instead of MAX(id)+1.
-    let id_col = table_schema.columns.iter().find(|c| c.name == "id");
-    if let Some(col) = id_col
-        && let Some(pattern) = IdPattern::parse(&col.function)?
-    {
+    if let Some(pattern) = IdPattern::parse(&col.function)? {
         return generate_brace_id(state, tx, &table_schema.table, col, &pattern, body, auth_token).await;
     }
-    let seq_endpoint = id_col
-        .map(|c| c.function_endpoint.clone())
-        .filter(|s| !s.trim().is_empty());
-    let function_endpoint_path = id_col
-        .map(|c| c.function_endpoint_path.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "data".to_string());
+    // With an endpoint the numeric `ID` token comes from there instead of MAX(id)+1.
+    let seq_endpoint = Some(col.function_endpoint.clone()).filter(|s| !s.trim().is_empty());
+    let function_endpoint_path =
+        Some(col.function_endpoint_path.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "data".to_string());
+    let tokens: Vec<&str> = col.function.split('/').collect();
 
     // Build parts without leading slash; join with '/'
     let mut parts: Vec<String> = Vec::new();
@@ -522,7 +526,7 @@ pub async fn generate_custom_id(
     let mut loc_id: usize = 0;
     let mut len_id: usize = 0;
 
-    for (i_urut, token) in function_id_split.iter().enumerate() {
+    for (i_urut, token) in tokens.into_iter().enumerate() {
         if token == "%Y" {
             parts.push(chrono::Utc::now().format("%Y").to_string());
         } else if token == "%m" {
@@ -565,7 +569,7 @@ pub async fn generate_custom_id(
             }
         } else if !token.is_empty() {
             // literal segment
-            parts.push(token.clone());
+            parts.push(token.to_string());
         }
     }
 
@@ -577,14 +581,14 @@ pub async fn generate_custom_id(
     } else {
         // Atomic counter in flx_sequences (row-locked UPDATE). The first use
         // of a prefix is seeded from the legacy MAX(id) so numbering continues.
-        let scope = crate::nocode::sequences::id_scope(table, &id_prefix);
+        let scope = crate::nocode::sequences::seq_scope(table, &col.name, &id_prefix);
         match crate::nocode::sequences::try_increment(&mut *tx, &scope)
             .await
             .map_err(|e| format!("Sequence error: {}", e))?
         {
             Some(v) => v,
             None => {
-                let legacy_next = query_next_number_from_max(&mut *tx, table, &id_prefix, len_id).await?;
+                let legacy_next = query_next_number_from_max(&mut *tx, table, &col.name, &id_prefix, len_id).await?;
                 crate::nocode::sequences::seed_and_take(&mut *tx, state.db_type.as_str(), &scope, legacy_next - 1)
                     .await
                     .map_err(|e| format!("Sequence error: {}", e))?
@@ -662,9 +666,11 @@ pub async fn insert_in_tx(
     prepared: PreparedInsert,
     req: &InsertRequest<'_>,
 ) -> Result<InsertOutcome, String> {
-    let PreparedInsert { mut insert_fields, mut doc_map, fk_checks, function_id_split, details } = prepared;
-    let InsertRequest { route, auth_token, claims, audit_ctx, depth } = req;
+    let PreparedInsert { mut insert_fields, mut doc_map, fk_checks, generated, details } = prepared;
+    let InsertRequest { route, auth_token, claims, audit_ctx, depth, scope } = req;
     let (route, auth_token, claims) = (*route, *auth_token, *claims);
+
+    scope.check_new(&doc_map)?;
 
     // Batch validate all foreign keys in one query (inside the transaction).
     validate_foreign_keys_batch(state, &mut *tx, &fk_checks).await?;
@@ -687,10 +693,10 @@ pub async fn insert_in_tx(
     )
     .await?;
 
-    if !function_id_split.is_empty() {
-        let id = generate_custom_id(state, &mut *tx, table_schema, body, &function_id_split, auth_token).await?;
-        doc_map.insert("id".to_string(), Value::String(id.clone()));
-        insert_fields.push(("id".to_string(), InsertValue::Param(DbParam::Str(id))));
+    for col in table_schema.columns.iter().filter(|c| generated.contains(&c.name)) {
+        let value = generate_custom_id(state, &mut *tx, table_schema, body, col, auth_token).await?;
+        doc_map.insert(col.name.clone(), Value::String(value.clone()));
+        insert_fields.push((col.name.clone(), InsertValue::Param(DbParam::Str(value))));
     }
 
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
@@ -780,8 +786,19 @@ pub async fn insert_in_tx(
     for batch in details {
         let field = batch.field.clone();
         let items = insert_detail_batch(state, tx, &ds, batch, &inserted_id, route, audit_ctx).await?;
+        scope.check_lines(&mut *tx, state.db_type.as_str(), table_schema, &field, &inserted_id).await?;
         doc_map.insert(field, Value::Array(items));
     }
+
+    // Computed columns that read the document this record is a line of, and documents that read
+    // their lines.
+    let env = crate::nocode::computed::Env { state, claims, audit: audit_ctx };
+    if crate::nocode::computed::waits_for_parent(table_schema) {
+        let id = record_id_string(&doc_map);
+        let changed = crate::nocode::computed::after_write(&env, &mut *tx, table_schema, &id, None, &doc_map).await?;
+        doc_map.extend(changed);
+    }
+    let mut touched_routes = crate::nocode::computed::roll_up(&env, &mut *tx, table_schema, &[&doc_map]).await?;
 
     // POST-PROCESS (SQL based): request body overlaid with the stored values
     if table_schema.post.post_process.contains("SQL:") {
@@ -867,7 +884,8 @@ pub async fn insert_in_tx(
             .map_err(|e| format!("Error queueing webhook: {}", e))?;
     }
 
-    Ok(InsertOutcome { data: doc_map, touched_routes: effects.touched_routes })
+    touched_routes.extend(effects.touched_routes);
+    Ok(InsertOutcome { data: doc_map, touched_routes })
 }
 
 /// Bulk insert one `details[]` batch under `header_id`; returns the items for the response.

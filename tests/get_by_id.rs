@@ -41,6 +41,7 @@ fn token(role: &str) -> String {
         cs: "NIP-1".into(),
         jti: Some(format!("jti-{}-{}", role, now)),
         typ: None,
+        ext: Default::default(),
     };
     encode(&Header::default(), &claims, &EncodingKey::from_secret(TEST_SECRET.as_bytes())).unwrap()
 }

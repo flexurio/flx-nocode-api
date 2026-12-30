@@ -98,38 +98,39 @@ impl SqlStore {
         sql
     }
 
-    fn compile_create_table_separate(&self, ct: &CreateTable) -> (String, Vec<String>) {
-        // Column lines
-        let mut col_lines: Vec<String> = Vec::with_capacity(ct.columns.len());
-        for c in &ct.columns {
-            let mut line = format!("{} ", c.name);
-            match &c.col_type {
-                ColumnType::Raw(t) => line.push_str(t),
-            }
-            if let Some(coll) = &c.collate
-                && !coll.trim().is_empty() {
-                    line.push_str(" COLLATE ");
-                    line.push_str(coll.trim());
-                }
-            if !c.nullable { line.push_str(" NOT NULL"); }
-            if let Some(def) = &c.default {
-                line.push_str(" DEFAULT ");
-                line.push_str(&self.compile_default_expr(def));
-            }
-            if c.auto_increment {
-                // best-effort: most dialects encode autoinc in type; for MySQL we may append AUTO_INCREMENT
-                if self.db_type == "mysql" {
-                    line.push_str(" AUTO_INCREMENT");
-                }
-            }
-            if c.primary_key_inline {
-                line.push_str(" PRIMARY KEY");
-                if self.db_type == "sqlite" && matches!(c.col_type, ColumnType::Raw(ref t) if t.eq_ignore_ascii_case("INTEGER")) {
-                    // If caller wants AUTOINCREMENT they should specify it in col_type raw
-                }
-            }
-            col_lines.push(line);
+    /// One column as in `CREATE TABLE` or `ALTER TABLE ... ADD`.
+    pub fn column_ddl(&self, c: &crate::storage::ddl::ColumnDef) -> String {
+        let mut line = format!("{} ", c.name);
+        match &c.col_type {
+            ColumnType::Raw(t) => line.push_str(t),
         }
+        if let Some(coll) = &c.collate
+            && !coll.trim().is_empty() {
+                line.push_str(" COLLATE ");
+                line.push_str(coll.trim());
+            }
+        if !c.nullable { line.push_str(" NOT NULL"); }
+        if let Some(def) = &c.default {
+            line.push_str(" DEFAULT ");
+            line.push_str(&self.compile_default_expr(def));
+        }
+        if c.auto_increment {
+            // best-effort: most dialects encode autoinc in type; for MySQL we may append AUTO_INCREMENT
+            if self.db_type == "mysql" {
+                line.push_str(" AUTO_INCREMENT");
+            }
+        }
+        if c.primary_key_inline {
+            line.push_str(" PRIMARY KEY");
+            if self.db_type == "sqlite" && matches!(c.col_type, ColumnType::Raw(ref t) if t.eq_ignore_ascii_case("INTEGER")) {
+                // If caller wants AUTOINCREMENT they should specify it in col_type raw
+            }
+        }
+        line
+    }
+
+    fn compile_create_table_separate(&self, ct: &CreateTable) -> (String, Vec<String>) {
+        let mut col_lines: Vec<String> = ct.columns.iter().map(|c| self.column_ddl(c)).collect();
 
         // Table constraints
         let mut indexes_to_emit: Vec<(Option<String>, Vec<String>, bool)> = vec![];

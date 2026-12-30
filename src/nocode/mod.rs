@@ -1,4 +1,5 @@
 pub mod audit_trail;
+pub mod expr;
 pub mod foreign_key;
 pub mod generate;
 pub mod id_pattern;
@@ -20,3 +21,6 @@ pub mod parent_lock;
 pub mod sequences;
 pub mod scheduler;
 pub mod transition_guard;
+pub mod row_scope;
+pub mod computed;
+pub mod migrate;

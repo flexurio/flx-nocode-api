@@ -155,6 +155,7 @@ fn admin_token() -> String {
         cs: String::new(),
         jti: Some(format!("cjc-admin-{}", now)),
         typ: None,
+        ext: Default::default(),
     };
     encode(&Header::default(), &claims, &EncodingKey::from_secret(TEST_SECRET.as_bytes())).unwrap()
 }

@@ -1353,7 +1353,7 @@ async fn delete_record(
     .await;
     let outcome = match res {
         Ok(r) => ServiceOutcome::from_web_response(enqueued_status(&r.message), &r),
-        Err(msg) => failed(crate::error::ApiError::from_delete_error(&msg)),
+        Err(msg) => failed(crate::error::ApiError::from_route_error(&msg)),
     };
     if !outcome.is_success() {
         return Err(service_error(&outcome));
@@ -1651,7 +1651,7 @@ mod tests {
         assert_eq!(status("Unauthorized: rule"), 401);
         assert_eq!(status("Missing required field: x"), 400);
         assert_eq!(status("boom"), 500);
-        let deleted = |msg: &str| failed(crate::error::ApiError::from_delete_error(msg)).status;
+        let deleted = |msg: &str| failed(crate::error::ApiError::from_route_error(msg)).status;
         assert_eq!(deleted("Entity x not found"), 424);
         assert_eq!(deleted("Record not found: 1"), 404);
         assert_eq!(deleted("id mismatch"), 400);

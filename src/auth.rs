@@ -7,7 +7,7 @@ use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, 
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{database::state::DbParam, helpers::get_client_ip, AppState};
 
@@ -42,6 +42,10 @@ pub struct Claims {
     /// `"refresh"` for refresh tokens; absent/other for access tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typ: Option<String>,
+    /// Further claims, read with `{user.<claim>}`: every column of `CUSTOM_JWT_QUERY`,
+    /// or the whole payload of an external (`converter_token`) token.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub ext: Map<String, Value>,
 }
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ClaimsConverter {
@@ -69,6 +73,17 @@ impl Claims {
             .filter(|e| !e.is_empty())
             .collect::<Vec<_>>()
             .join(",")
+    }
+
+    /// A claim of `ext` by name, or by dotted path (`org.id`). NULL and "" count as absent.
+    pub fn extra(&self, key: &str) -> Option<&Value> {
+        self.ext
+            .get(key)
+            .or_else(|| {
+                let (first, rest) = key.split_once('.')?;
+                crate::database::state::get_by_path_value(self.ext.get(first)?, rest)
+            })
+            .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
     }
 
     /// True when the caller holds `target` in `self.rl` (comma-separated list of
@@ -101,6 +116,7 @@ impl Default for Claims {
             cs: "".to_string(),
             jti: None,
             typ: None,
+            ext: Default::default(),
         }
     }
 }
@@ -347,6 +363,7 @@ pub fn create_refresh_token(id_user: &str, name: &str) -> (String, usize) {
         cs: String::new(),
         jti: Some(new_jti()),
         typ: Some("refresh".to_string()),
+        ext: Map::new(),
     };
     (encode(&Header::default(), &claims, &JWT_ENCODING_KEY).unwrap_or_default(), exp)
 }
@@ -638,7 +655,7 @@ fn custom_jwt_query() -> Option<String> {
 /// Run the `cs` claim query for one user. `Ok("")` means no row or a NULL value.
 /// The query text is kept as written (lowercasing broke case-sensitive identifiers
 /// and string literals); the user id is always bound, never interpolated.
-async fn run_custom_jwt_query(state: &AppState, sql: &str, id_user: &str) -> Result<String, String> {
+async fn run_custom_jwt_query(state: &AppState, sql: &str, id_user: &str) -> Result<(String, Map<String, Value>), String> {
     let sql = sql.replace("{:?}", "?");
     let as_text = || vec![DbParam::Str(id_user.to_string())];
     let query = async {
@@ -662,7 +679,11 @@ async fn run_custom_jwt_query(state: &AppState, sql: &str, id_user: &str) -> Res
     };
     // Bounded so a slow query cannot hang logins.
     match tokio::time::timeout(std::time::Duration::from_millis(500), query).await {
-        Ok(Ok(rows)) => Ok(rows.first().map(custom_claim_value).unwrap_or_default()),
+        Ok(Ok(rows)) => Ok(rows
+            .into_iter()
+            .next()
+            .map(|row| (custom_claim_value(&row), row.as_object().cloned().unwrap_or_default()))
+            .unwrap_or_default()),
         Ok(Err(e)) => Err(e),
         Err(_) => Err("timeout after 500ms".to_string()),
     }
@@ -680,7 +701,7 @@ pub async fn check_custom_jwt_query(state: &AppState) {
     let rows = state.store.query(&q).await.unwrap_or_default();
     let Some(id) = rows.first().and_then(|row| claim_as_string(row, "id")) else { return };
     match run_custom_jwt_query(state, &sql, &id).await {
-        Ok(cs) if cs.is_empty() => eprintln!(
+        Ok((cs, _)) if cs.is_empty() => eprintln!(
             "WARNING: CUSTOM_JWT_QUERY returned no value for the admin user (id {}); its `cs` claim \
              will be empty. Ignore this if admin has no such value, otherwise check the query.",
             id
@@ -702,10 +723,12 @@ pub async fn create_token(
         .expect("valid timestamp")
         .timestamp() as usize;
 
-    let mut addjwt = String::new();
+    let mut custom = (String::new(), Map::new());
     if let Some(sql) = custom_jwt_query() {
         match run_custom_jwt_query(&state, &sql, &id_user).await {
-            Ok(cs) => addjwt = cs,
+            // This value marks tokens of an external issuer, which `rules.json` does not restrict.
+            Ok((cs, _)) if cs == "converter_token" => eprintln!("CUSTOM_JWT_QUERY returned the reserved value 'converter_token'"),
+            Ok(row) => custom = row,
             Err(e) => eprintln!("Error executing custom JWT query: {}", e),
         }
     }
@@ -713,12 +736,13 @@ pub async fn create_token(
     let claims = Claims {
         jti: Some(new_jti()),
         typ: None,
+        ext: custom.1,
         id: id_user,
         nm: name,
         exp: expiration,
         at: Utc::now().timestamp() as usize,
         rl: roles,
-        cs: addjwt,
+        cs: custom.0,
     };
 
     match encode(&Header::default(), &claims, &JWT_ENCODING_KEY) {
@@ -799,6 +823,7 @@ fn claims_from_converter(json: &Value, converter: &ClaimsConverter) -> Claims {
     Claims {
         jti: None,
         typ: None,
+        ext: json.as_object().cloned().unwrap_or_default(),
         id: claim_as_string(json, &converter.id).unwrap_or_default(),
         nm: claim_as_string(json, &converter.nm).unwrap_or_default(),
         exp: claim_as_usize(json, &converter.exp).unwrap_or(0),
@@ -905,6 +930,9 @@ pub struct AllowDef {
     #[serde(default)]
     #[allow(dead_code)] // read by `allowed_fields_in`; flagged until services are wired
     pub allowed_fields: Vec<String>,
+    /// Rows this entry grants (same form as `row_scope.filter` of an entity); absent = all.
+    #[serde(default)]
+    pub row_scope: Option<Value>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -1196,6 +1224,17 @@ pub fn check_update_access(claims: &Claims, route: &str, id: &str, body: &Value)
     }
 }
 
+/// Row filters of the entries that grant `method` on `path`; a row needs to match one of them.
+/// `None` = no restriction (one entry without a filter grants every row).
+pub fn row_scopes_at(claims: &Claims, path: &str, method: &str) -> Option<Vec<Value>> {
+    if claims.cs == "converter_token" {
+        return None;
+    }
+    let rules = load_rules();
+    let granted = match_allows(&rules, claims, path, method).ok()?;
+    granted.iter().map(|a| a.row_scope.clone()).collect()
+}
+
 /// Fields two restrictions leave over; `None` is "no restriction".
 pub fn intersect_fields(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option<Vec<String>> {
     match (a, b) {
@@ -1253,12 +1292,14 @@ mod tests {
                         permission_id: "perm1".to_string(),
                         condition: None,
                         allowed_fields: vec![],
+                        row_scope: None,
                     },
                     AllowDef {
                         method: "POST".to_string(),
                          permission_id: "perm2".to_string(),
                         condition: Some(Conditions::Eq { eq: ("$user.role".to_string(), "admin".to_string()) }),
                         allowed_fields: vec![],
+                        row_scope: None,
                     }
                 ],
             },
@@ -1273,6 +1314,7 @@ mod tests {
                             Conditions::Eq { eq: ("$user.id".to_string(), "123".to_string()) }
                         ]}),
                         allowed_fields: vec![],
+                        row_scope: None,
                     }
                 ]
             }
@@ -1283,6 +1325,7 @@ mod tests {
         let mut claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             id: id.to_string(),
             ..Claims::default()
         };
@@ -1602,6 +1645,7 @@ mod tests {
         let claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             rl: "admin/1".to_string(),
             ..Claims::default()
         };
@@ -1614,6 +1658,7 @@ mod tests {
         let claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             rl: "admin/1,editor/2,viewer/3".to_string(),
             ..Claims::default()
         };
@@ -1626,6 +1671,7 @@ mod tests {
         let claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             rl: "".to_string(),
             ..Claims::default()
         };
@@ -1759,6 +1805,7 @@ mod tests {
             cs: "0012345".to_string(),
             jti: None,
             typ: None,
+            ext: Default::default(),
         };
         assert!(claims.has_role("plant_qa_manager"));
         assert!(claims.has_role("PLANT_QA_MANAGER"));
@@ -1783,6 +1830,7 @@ mod tests {
             cs: "0012345".to_string(),
             jti: Some(new_jti()),
             typ: None,
+            ext: Default::default(),
         };
 
         let (tok, exp, ttl) = create_signature_token(&claims, "  APPROVED  ", None).unwrap();

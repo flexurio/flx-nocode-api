@@ -355,6 +355,7 @@ static RE_IDENT: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*
 /// - `custom` -> `claims.cs` (`Str` to preserve leading zeros / NIP; `Null` if missing/empty)
 /// - `roles` -> role names from `claims.rl` without `/bitmask` suffix (`Str`, comma-separated; `""` if missing)
 /// - `has_role:<role>` -> `I64(1)` if caller has `<role>`, else `I64(0)`
+/// - any other name -> that claim of the token (`claims.ext`); a list is joined by `,`; `Null` if missing
 pub fn resolve_user_placeholder_param(
     key: &str,
     claims: Option<&crate::auth::Claims>,
@@ -393,9 +394,32 @@ pub fn resolve_user_placeholder_param(
                 let has = claims.is_some_and(|c| c.has_role(role));
                 Ok(DbParam::I64(if has { 1 } else { 0 }))
             } else {
-                Err(anyhow!("Unknown user placeholder: {{user.{}}}", key))
+                check_claim_name(key)?;
+                Ok(match claims.and_then(|c| c.extra(key)) {
+                    None => DbParam::Null,
+                    Some(serde_json::Value::Bool(b)) => DbParam::Bool(*b),
+                    Some(serde_json::Value::Number(n)) => match n.as_i64() {
+                        Some(i) => DbParam::I64(i),
+                        None => DbParam::F64(n.as_f64().unwrap_or_default()),
+                    },
+                    Some(v) => DbParam::Str(claim_text(v)),
+                })
             }
         }
+    }
+}
+
+fn check_claim_name(key: &str) -> Result<()> {
+    let ok = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+    if ok { Ok(()) } else { Err(anyhow!("Unknown user placeholder: {{user.{}}}", key)) }
+}
+
+/// Text of a claim; the entries of a list are joined by `,`.
+pub fn claim_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => items.iter().map(claim_text).collect::<Vec<_>>().join(","),
+        other => other.to_string(),
     }
 }
 
@@ -431,7 +455,8 @@ pub fn resolve_user_placeholder_str(
                 let has = claims.is_some_and(|c| c.has_role(role));
                 Ok(Some(if has { "1" } else { "0" }.to_string()))
             } else {
-                Err(anyhow!("Unknown user placeholder: {{user.{}}}", key))
+                check_claim_name(key)?;
+                Ok(claims.and_then(|c| c.extra(key)).map(claim_text))
             }
         }
     }
@@ -741,6 +766,7 @@ mod tests {
             cs: "00198765".to_string(),
             jti: None,
             typ: None,
+            ext: Default::default(),
         }
     }
 
@@ -836,7 +862,7 @@ mod tests {
         let claims = sample_claims();
         let body = json!({});
         assert!(build_sql_and_params_from_formula_with_claims(
-            "SQL:SELECT {user.unknown}",
+            "SQL:SELECT {user.un-known}",
             &body,
             Some(&claims),
         )

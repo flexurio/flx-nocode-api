@@ -121,6 +121,7 @@ pub async fn process_delete_request(
         audit_ctx,
         req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
         expected_version.as_deref(),
+        crate::nocode::row_scope::Scope::of(&table_schema, auth_required.then_some(&claims), &[(req.path(), "DELETE")]).as_ref(),
     ).await?;
 
     // 5. Invalidate cached GET pages (L1 + L2) in O(1) via the route version.

@@ -320,6 +320,12 @@ pub async fn process_import_request(
             request_id: request_id.as_deref(),
         },
         depth: 0,
+        scope: crate::nocode::row_scope::WriteScope::of(
+            &state,
+            &table_schema,
+            (!anonymous).then_some(&claims),
+            &[(req.path(), req.method().as_str()), (&format!("/{}", route), "POST")],
+        ),
     };
     let actor_id = Some(claims.id.as_str()).filter(|s| !s.is_empty());
     let mut attempt = 0u32;
@@ -370,9 +376,10 @@ async fn import_rows(
     let mut touched: Vec<String> = Vec::new();
     for (i, body) in bodies.iter().enumerate() {
         let mut body = body.clone();
-        let inserted = match prepare_insert(state, table_schema, route, &mut body, actor_id) {
+        insert_req.scope.fill(&mut body);
+        let inserted = match prepare_insert(state, table_schema, route, &mut body, actor_id, insert_req.claims) {
             Ok(mut prepared) => {
-                prepared.keep_given_id(&body);
+                prepared.keep_given(&body);
                 data_create_repo::insert_in_tx(state, &mut *tx, table_schema, &body, prepared, insert_req).await
             }
             Err(e) => Err(e.message),

@@ -56,6 +56,7 @@ fn mint_token(id: &str, name: &str, role: &str, custom: &str) -> String {
         cs: custom.to_string(),
         jti: Some(format!("jti-{}-{}", id, now)),
         typ: None,
+        ext: Default::default(),
     };
     encode(
         &Header::default(),

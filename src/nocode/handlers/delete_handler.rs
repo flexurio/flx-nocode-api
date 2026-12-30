@@ -22,6 +22,6 @@ pub async fn delete(
         } else {
              HttpResponse::Ok().json(res)
         },
-        Err(err) => crate::error::ApiError::from_delete_error(&err).respond(),
+        Err(err) => crate::error::ApiError::from_route_error(&err).respond(),
     }
 }

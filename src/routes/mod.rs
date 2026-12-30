@@ -142,7 +142,21 @@ async fn audit_trail_get(
                     format!("Forbidden: role is not permitted to read audit trail for entity '{}'", req_entity),
                 );
             }
-            allowed_entities = Some(readable);
+            let param = |name: &str| {
+                let v = params_map.get(&format!("{}.eq", name)).or_else(|| params_map.get(name))?;
+                v.as_str().map(str::trim).filter(|s| !s.is_empty())
+            };
+            let scoped = crate::nocode::row_scope::audit_entities(&state, &claims, readable, param("entity"), param("record_id"));
+            match scoped.await {
+                Ok(entities) if entities.is_empty() => {
+                    return json_err(
+                        actix_web::http::StatusCode::FORBIDDEN,
+                        "Forbidden: row_scope limits this caller to the audit trail of its own records; pass entity and record_id",
+                    );
+                }
+                Ok(entities) => allowed_entities = Some(entities),
+                Err(e) => return crate::error::ApiError::respond_message(&e),
+            }
         }
     }
 
@@ -428,6 +442,37 @@ async fn admin_reload(state: web::Data<AppState>, req: HttpRequest) -> HttpRespo
     }
 }
 
+/// `POST /admin/migrate?dry_run=false&allow_destructive=true`: compare the entity files in service
+/// with the database; without `dry_run=false` nothing is changed.
+async fn admin_migrate(state: web::Data<AppState>, req: HttpRequest, query: web::Query<std::collections::HashMap<String, String>>) -> HttpResponse {
+    use actix_web::HttpMessage;
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    let flag = |name: &str| query.get(name).map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let dry_run = flag("dry_run") != Some(false);
+    let actor = req.extensions().get::<crate::auth::Claims>().map(|c| c.id.clone()).unwrap_or_default();
+    let schemas = registry::current().schemas.clone();
+    let run = crate::nocode::migrate::run(&state.db, state.db_type.as_str(), &schemas, &actor, dry_run, flag("allow_destructive") == Some(true));
+    match run.await {
+        Ok(report) => {
+            let done = report.failed.is_none();
+            let message = match (&report.failed, dry_run) {
+                (Some((step, _)), _) => format!("Migration stopped at '{}' of '{}'", step.name, step.table),
+                (None, true) => format!("{} step(s) pending", report.pending.len()),
+                (None, false) => format!("{} step(s) applied, {} pending", report.applied.len(), report.pending.len()),
+            };
+            let total = report.applied.len() + if dry_run { report.pending.len() } else { 0 };
+            let body = WebResponse { success: done, message, total_data: total as i32, data: serde_json::to_value(report).unwrap_or(Value::Null) };
+            if done { HttpResponse::Ok().json(body) } else { HttpResponse::UnprocessableEntity().json(body) }
+        }
+        Err(e) => {
+            log_output("ERROR", "MIGRATE", "admin", e.clone(), true);
+            crate::error::ApiError::respond_message(&e)
+        }
+    }
+}
+
 async fn admin_registry(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
     if !is_admin(&state, &req) {
         return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
@@ -637,6 +682,7 @@ pub fn configure_routes(
 
     // ── Admin: live configuration & schedules ────────────────────────────────
     cfg.service(web::resource("/admin/reload").route(web::post().to(admin_reload)));
+    cfg.service(web::resource("/admin/migrate").route(web::post().to(admin_migrate)));
     cfg.service(web::resource("/admin/registry").route(web::get().to(admin_registry)));
     cfg.service(web::resource("/admin/schedules").route(web::get().to(admin_list_schedules)));
     cfg.service(web::resource("/admin/schedules/{name}/run").route(web::post().to(admin_run_schedule)));
