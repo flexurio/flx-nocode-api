@@ -1375,10 +1375,13 @@ pub async fn update_in_tx(
         scope.check_new(&changed)?;
     }
 
+    let mut moved = old_record.clone();
+    moved.extend(patch_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let lines: Vec<&str> = prepared_details.iter().map(|d| d.field.as_str()).collect();
+    crate::nocode::period_lock::check_change(&mut *tx, state.db_type.as_str(), table_schema, &old_record, &moved, &lines).await?;
+
     // Lines of a locked document cannot be changed, nor moved into or out of one.
     if depth == 0 {
-        let mut moved = old_record.clone();
-        moved.extend(patch_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
         crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record, &moved]).await?;
     }
 

@@ -207,8 +207,8 @@ pub async fn ensure_table(app_state: &web::Data<AppState>, schema: &crate::model
 /// Tables that numbers, keys, approvals, the audit trail, files and messages rely on: without one
 /// of them requests would fail later, one by one.
 pub async fn ensure_system_tables(app_state: &web::Data<AppState>) -> anyhow::Result<()> {
-    use crate::nocode::{approval, audit_trail, config_admin, idempotency, outbox, scheduler};
-    let mut schemas = vec![idempotency::table_schema(), audit_trail::table_schema(), config_admin::table_schema(), outbox::table_schema()];
+    use crate::nocode::{approval, audit_seal, audit_trail, config_admin, idempotency, outbox, scheduler};
+    let mut schemas = vec![idempotency::table_schema(), audit_trail::table_schema(), audit_seal::table_schema(), config_admin::table_schema(), outbox::table_schema()];
     schemas.extend([crate::api_keys::table_schema(), crate::files::table_schema(), scheduler::runs_table_schema()]);
     schemas.extend(approval::table_schemas());
     for schema in &schemas {

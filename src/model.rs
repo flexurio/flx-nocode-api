@@ -654,6 +654,9 @@ pub struct TableSchema {
     /// Immutability rules, first match wins.
     #[serde(default, deserialize_with = "de_locked_when", serialize_with = "ser_locked_when")]
     pub locked_when: Vec<LockedWhen>,
+    /// Records dated in a closed period do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_lock: Option<crate::nocode::period_lock::PeriodLock>,
     #[serde(default)]
     pub state_machine: Option<StateMachine>,
     /// Structured CPOB/GxP column-level audit trail into `flx_audit_trail`.
@@ -776,6 +779,7 @@ impl Default for TableSchema {
             locked_when: vec![],
             state_machine: None,
             audit_trail: None,
+            period_lock: None,
             auto_generate: false,
             seed: false,
             collate: "".to_string(),

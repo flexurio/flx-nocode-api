@@ -695,6 +695,8 @@ pub async fn insert_in_tx(
     // Batch validate all foreign keys in one query (inside the transaction).
     validate_foreign_keys_batch(state, &mut *tx, &fk_checks).await?;
 
+    crate::nocode::period_lock::check(&mut *tx, state.db_type.as_str(), table_schema, &[&doc_map]).await?;
+
     // A line cannot be added to a locked document.
     if *depth == 0 {
         crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&doc_map]).await?;

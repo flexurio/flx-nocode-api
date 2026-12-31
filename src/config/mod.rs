@@ -124,6 +124,9 @@ pub fn load_config_from(dir: &str, db_type: &str) -> Result<LoadedConfig, String
         let mut schema: TableSchema = serde_json::from_value(raw.clone())
             .map_err(|e| format!("entity/{}.json is not a valid entity schema: {}", route, e))?;
         crate::nocode::report::prepare(route, &mut schema);
+        if schema.audit_trail.is_none() && schema.report.is_none() {
+            schema.audit_trail = crate::nocode::audit_trail::default_config();
+        }
         // A password hash is never shown, whoever asks and by whatever route.
         let own = schema.table == "flx_users";
         schema.get.columns.retain(|c| {

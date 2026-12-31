@@ -206,6 +206,7 @@ async fn restore_in_tx(
         Some(Value::Object(row)) if row.get("deleted_at").is_some_and(|v| !v.is_null()) && req.scope.is_none_or(|s| s.allows(&row)) => row,
         _ => return Err(format!("{}{} not found or not deleted", NOT_FOUND_PREFIX, req.id_raw)),
     };
+    crate::nocode::period_lock::check(&mut *tx, dialect, schema, &[&old]).await?;
     crate::nocode::parent_lock::check_owners(&mut *tx, dialect, schema, &[&old]).await?;
 
     // What it refers to may have been deleted as well.

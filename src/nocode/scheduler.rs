@@ -1247,6 +1247,8 @@ async fn execute_single_action(
                     m
                 });
 
+                crate::nocode::period_lock::check_change(tx, ctx.state.db_type.as_str(), schema, old, &new_record, &[]).await?;
+
                 // `transitions[].guard` SQL conditions, same rules as PUT.
                 let failed = crate::nocode::transition_guard::failed_messages(
                     tx, ctx.state.db_type.as_str(), schema, &guards, &new_record, &request_body, None,
@@ -1440,6 +1442,8 @@ async fn execute_single_action(
                 params.push(value_to_db_param(&resolve(tmpl)));
             }
             if let Some((_, schema)) = schema_hit {
+                let row = fields_map.iter().map(|(col, tmpl)| (col.clone(), resolve(tmpl))).collect();
+                crate::nocode::period_lock::check(tx, dialect, schema, &[&row]).await?;
                 if has_column(schema, "created_at") && !fields_map.contains_key("created_at") {
                     cols.push("created_at".into());
                     values.push(ctx.state.query_converter.datetime_now.clone());

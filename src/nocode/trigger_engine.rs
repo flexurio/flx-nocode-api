@@ -374,6 +374,10 @@ async fn trigger_insert_row(
     runtime: &TriggerRuntime,
 ) -> Result<(), String> {
     let audit_t = crate::nocode::audit_trail::audit_target_for_table(target_table);
+    if let Some(schema) = crate::registry::schema_of_table(target_table).filter(|s| s.period_lock.is_some()) {
+        let row: Map<String, Value> = cols.iter().cloned().zip(resolved.iter().cloned().map(Value::String)).collect();
+        crate::nocode::period_lock::check(tx, db_type.as_str(), &schema, &[&row]).await?;
+    }
     let params: Vec<DbParam> = cols
         .iter()
         .zip(params)
@@ -1874,11 +1878,25 @@ fn execute_action<'a>(
                 }
 
                 // CPOB audit trail: diff locked pre-image rows against their post-image.
-                if let Some(t) = crate::nocode::audit_trail::audit_target_for_table(target_table) {
+                let audited = crate::nocode::audit_trail::audit_target_for_table(target_table);
+                let dated = schema.as_ref().is_some_and(|s| s.period_lock.is_some());
+                let target = audited.clone().or_else(|| dated.then(|| crate::nocode::audit_trail::target_for_table(target_table)).flatten());
+                if let Some(t) = target {
                     let after = crate::nocode::audit_trail::reselect_by_pks(tx, &t, &rows)
                         .await
-                        .map_err(|e| format!("Error recording audit trail: {}", e))?;
-                    audit_trigger_snapshot(tx, &t, &rows, &after, ctx, runtime).await?;
+                        .map_err(|e| format!("Error reading '{}': {}", target_table, e))?;
+                    if dated {
+                        let key = |row: &Value| row.as_object().and_then(|m| crate::nocode::audit_trail::row_pk(m, &t.pk_cols));
+                        for old in &rows {
+                            let new = after.iter().find(|n| key(n) == key(old)).unwrap_or(old);
+                            if let (Some(old), Some(new)) = (old.as_object(), new.as_object()) {
+                                crate::nocode::period_lock::check_change(tx, db_type.as_str(), &t.schema, old, new, &[]).await?;
+                            }
+                        }
+                    }
+                    if audited.is_some() {
+                        audit_trigger_snapshot(tx, &t, &rows, &after, ctx, runtime).await?;
+                    }
                 }
 
                 touched_table(ctx, target_table);
@@ -2203,12 +2221,18 @@ fn execute_action<'a>(
                 let schema = crate::registry::schema_of_table(target_table);
                 let audited = crate::nocode::audit_trail::audit_target_for_table(target_table);
                 let mut before = Vec::new();
-                if audited.is_some() {
+                let dated = schema.as_ref().filter(|s| s.period_lock.is_some());
+                if audited.is_some() || dated.is_some() {
                     let select = crate::nocode::pk_utils::select_for_update_sql(target_table, &where_sql, db_type.as_str());
                     before = tx
                         .raw_sql(&select, params.clone())
                         .await
                         .map_err(|e| format!("Error querying record in '{}': {}", target_table, e))?;
+                }
+                for row in before.iter().filter_map(Value::as_object) {
+                    if let Some(schema) = dated {
+                        crate::nocode::period_lock::check(tx, db_type.as_str(), schema, &[row]).await?;
+                    }
                 }
                 let soft = schema.as_ref().is_some_and(|s| s.del.type_delete == "soft") && has_column(schema.as_ref(), "deleted_at");
                 let (sql, params) = if soft {

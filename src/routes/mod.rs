@@ -74,7 +74,7 @@ fn method_disabled(route: &str, method: &Method) -> HttpResponse {
 fn is_audit_trail_target(route: &str, schema: &TableSchema) -> bool {
     route.eq_ignore_ascii_case(crate::nocode::audit_trail::TABLE)
         || route.eq_ignore_ascii_case("audit_trail")
-        || schema.table.eq_ignore_ascii_case(crate::nocode::audit_trail::TABLE)
+        || [crate::nocode::audit_trail::TABLE, crate::nocode::audit_seal::TABLE].iter().any(|t| schema.table.eq_ignore_ascii_case(t))
 }
 
 fn audit_trail_immutable_err() -> HttpResponse {
@@ -881,6 +881,16 @@ async fn api_key_revoke(state: web::Data<AppState>, req: HttpRequest, path: Path
     }
 }
 
+/// `GET /admin/audit/verify?from=<seal>`: does the audit trail still match its seals?
+async fn audit_verify(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    let from = query.get("from").and_then(|v| v.parse().ok()).unwrap_or(0);
+    match crate::nocode::audit_seal::verify(&state, from).await {
+        Ok(report) => envelope(if report["valid"] == true { "The audit trail matches its seals" } else { "The audit trail was changed" }, 1, report),
+        Err(e) => json_err(actix_web::http::StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    }
+}
+
 // ── Queues ────────────────────────────────────────────────────────────────────
 
 fn queue_failed(e: anyhow::Error) -> HttpResponse {
@@ -1238,6 +1248,7 @@ pub fn configure_routes(
     cfg.service(web::resource("/admin/config/doc/{document:.+}").route(web::get().to(config_document)));
     cfg.service(web::resource("/admin/api-keys").route(web::get().to(api_key_list)).route(web::post().to(api_key_create)));
     cfg.service(web::resource("/admin/api-keys/{id}").route(web::delete().to(api_key_revoke)));
+    cfg.service(web::resource("/admin/audit/verify").route(web::get().to(audit_verify)));
     cfg.service(web::resource("/admin/queues").route(web::get().to(queues_get)));
     cfg.service(web::resource("/admin/queues/{queue}/dead").route(web::get().to(dead_list)));
     cfg.service(web::resource("/admin/queues/{queue}/dead/replay").route(web::post().to(dead_replay_all)));

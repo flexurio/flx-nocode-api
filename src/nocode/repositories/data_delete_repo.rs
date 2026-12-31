@@ -200,6 +200,7 @@ pub async fn delete_in_tx(
     // locked document stay as well.
     check_expected_version(table_schema, &old_record, id_raw, expected_version)?;
     check_delete_allowed(table_schema, &old_record)?;
+    crate::nocode::period_lock::check(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record]).await?;
     crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record]).await?;
 
     if table_schema.del.pre_process.contains("SQL:") {

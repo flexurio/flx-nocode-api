@@ -584,6 +584,7 @@ Each `entity/<route>.json` deserializes into a `TableSchema` (see [src/model.rs]
 | `details[]` | Array of `DetailSchema` for transactional master‑detail orchestration (see [§9](#9-master-detail-header-detail-transactional-orchestration)). |
 | `action_triggers[]` | Array of `ActionTrigger` for declarative, multi‑table cascading ERP workflows, lot stock deductions, AR/GL posting, and state‑change triggers (see [§10](#10-declarative-action-triggers--erp-cascading-workflows-action_triggers)). Also accepts alias `"triggers"`. |
 | `locked_when` | Document immutability lock: `{ status: ["SHIPPED", "PAID"], except_columns: ["notes"] }`. Prevents updating or deleting records once locked. Also accepts an ordered array of rules for tiered locks (see [§11](#11-document-immutability--state-machine-governance-locked_when--state_machine)). |
+| `period_lock` | Records dated in a closed accounting period cannot be made, changed or deleted (see [§11.4](#114-closed-periods-period_lock)). |
 | `state_machine` | Declarative state machine transition matrix: `{ field: "status", initial: "DRAFT", transitions: [...] }` with role-based transition guards (see [§11](#11-document-immutability--state-machine-governance-locked_when--state_machine)). |
 | `indexes[]` | `{ name, columns[], unique }`. Unique indexes are enforced on insert/update. |
 | `redis` | `{ keys[], ttl }` — cache blueprint. |
@@ -2142,6 +2143,34 @@ A transition with `approval` is not taken by one person's `PUT`. The people name
 
 ---
 
+### 11.4 Closed periods (`period_lock`)
+
+Once January is reported, nothing may be booked into it any more. The periods are an ordinary entity; `period_lock` on journals, invoices or stock movements refers to it:
+
+```json
+"period_lock": {
+  "date": "posting_date",
+  "table": "fiscal_periods", "from": "start_date", "to": "end_date",
+  "closed_when": { "status": "CLOSED" },
+  "match": { "company_id": "company_id" },
+  "except_columns": ["paid_amount", "attachments"]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `date` | Column of this entity that decides the period. Use a `date`; of a timestamp only the first ten characters count. A record without a date belongs to no period. |
+| `table`, `from`, `to` | Table of the periods, and its columns with the first and the last day. |
+| `closed_when` | Column values of a closed period, as in `locked_when`. |
+| `match` | *(optional)* Column of the period table → column of this entity, where each company closes on its own. |
+| `except_columns` | *(optional)* Columns and `details[]` fields that may still change, such as what has been paid. |
+| `allow_missing` | *(optional)* `true` accepts a date for which there is no period. By default it is refused. |
+
+* A refused write answers `400` with `The period of posting_date 2026-01-31 is closed`.
+* It holds for `POST`, `PUT`, `PATCH`, `DELETE`, restore, import, lines (also through their own route), triggers and schedules. A document can be moved neither into nor out of a closed period.
+* Closing is a `PATCH` of the period. It waits for bookings that are under way, and those that come later see it. Put a `state_machine` on the period entity to decide who may close and reopen.
+* Not covered: statements of your own (`type: "sql"`, `SQL:` hooks, `TRACE` and procedures) and rows removed by a cascading foreign key.
+
 ## 11b. Scheduled jobs & time-based workflows (`schedules`)
 
 Many regulated workflows change state **because time passes**, not because a user clicked something:
@@ -2580,7 +2609,30 @@ Indirect writes (the last four rows) are recorded only when the **affected** ent
 - **Validation**: the schema lint (run at startup and on `POST /admin/reload`) reports an error when `audit_trail.columns` or `require_reason_when` names a column the entity does not have.
 - The legacy file log (`LOC_AUDIT`, `write_audit`) is still written; `flx_audit_trail` is the reviewable, queryable record.
 
-### 11c.4 Current limitations
+Values of columns named `password`, `secret`, `token` or `api_key`, also as the last part of a name such as `door_token`, are recorded as `***`.
+
+### 11c.4 For all entities, seals and retention
+
+| Variable | Default | Description |
+|---|---|---|
+| `AUDIT_TRAIL_DEFAULT` | `false` | `true`: every entity without an `audit_trail` of its own is audited in all its columns. Turn it off for one with `"audit_trail": { "enabled": false }`. `init` sets it in new installations. |
+| `AUDIT_SEAL_KEY` | `ENCRYPT_KEY` | Key of the seals. Keep it where database administrators cannot read it. `AUDIT_SEAL_KEY_PREVIOUS` lists earlier ones. |
+| `AUDIT_SEAL_EVERY_SECS` / `AUDIT_SEAL_DELAY_SECS` | `60` / `3600` | How often rows are sealed, and how old they are by then. The delay must be longer than the longest transaction, such as a large import. |
+| `AUDIT_KEEP_DAYS` | `0` | Remove rows this many days after they were sealed. `0` keeps them for ever. Export them first if the law asks for it. |
+
+The API cannot change audit rows, but whoever has access to the database can. So the server seals the rows in blocks: `flx_audit_seals` holds an HMAC over the content of each block and the seal before it. `GET /admin/audit/verify` compares them:
+
+```json
+{ "valid": false, "seals": 412, "purged_seals": 0, "rows": 401233, "unsealed": true,
+  "last_seal": { "id": 412, "last_row": 401233, "seal": "9f2c…", "sealed_at": "2026-03-01T02:00:00.000Z" },
+  "problems": [ { "seal": 88, "after_row": 87000, "last_row": 88000, "problem": "the content of a row was changed" } ] }
+```
+
+* `?from=<seal>` starts after a seal, for a daily check of what is new.
+* Rows younger than the delay are not protected yet.
+* Cutting off the newest seals together with their rows leaves a chain that is shorter but correct. Each seal is also written to the log and to `LOC_AUDIT`: ship those elsewhere, and compare the last one with `last_seal`.
+
+### 11c.5 Current limitations
 
 - **`action_triggers` `type: "sql"`** (free-form SQL statements) and `pre_process`/`post_process` `SQL:` formulas are **not** audited, because their effect cannot be determined generically. For GxP-relevant entities, use the `update` / `insert` / `insert_batch` / `create_via_route` actions instead.
 - `require_reason_when` applies to `PUT`/`PATCH` (including child rows changed through them); `POST`/`DELETE`/`IMPORT` record a reason when sent but never require one.
@@ -2938,6 +2990,7 @@ Core / system endpoints:
 | `GET /livez` / `GET /readyz` | Liveness (no dependencies) / readiness (`503` without a database or while stopping). |
 | `GET /healthz` | Health check: `{ "status": "ok", "db": "up\|down", "db_type": "…" }`. Returns `503` if the DB is unreachable. |
 | `GET /metrics` | Prometheus‑format metrics. |
+| `GET /admin/audit/verify` | Does the audit trail still match its seals (admin)? See [§11c.4](#11c4-for-all-entities-seals-and-retention). |
 | `POST /admin/reload` / `GET /admin/registry` | Hot reload / inspect the live configuration (admin). See [§5b](#5b-operations-offline-init-hot-reload-queues-webhooks-tokens). |
 | `POST /admin/migrate` | Compare the tables with the entity files; `?dry_run=false` applies the difference (admin). See [§25.7](#257-schema-migration-migrate). |
 | `GET /admin/outbox`, `POST /admin/outbox/replay` | Webhook and e-mail deliveries, and sending them again (admin). See [§5b](#webhooks-and-e-mails-via-transactional-outbox). |
@@ -3292,6 +3345,9 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | Dates in document numbers follow `BUSINESS_TIMEZONE` | Set it, e.g. `Asia/Jakarta`. Numbers used UTC; without the setting the zone of the machine counts, as in `today()`. |
 | The server does not start without its system tables or without any route | It started and failed later. The database user needs the right to create tables, or create them first. |
 | `SIGTERM` takes 5 seconds longer | `SHUTDOWN_DELAY_SECS=0` where no load balancer is used. Raise the grace period of the container to 70 s. |
+| An audit row never shows a password hash or token | `***` instead. Rows written before keep what they have. |
+| The audit trail is sealed | One small table more, `flx_audit_seals`. Nothing to do; consider `AUDIT_TRAIL_DEFAULT=true`. |
+| The lint knows more mistakes | Warnings only: amounts in `float`, foreign keys without an index, states that cannot be reached, stock without a floor. |
 | A schedule that was cut short runs again | It was lost. Rows that were done are skipped; an action outside the database may repeat. |
 
 ### Upgrading to 0.7.0
@@ -3331,6 +3387,8 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 * Rotate keys periodically (reissue tokens; re‑encrypt data if `ENCRYPT_KEY` changes).
 * Grant the database user least privilege.
 * Keep the audit log (`LOC_AUDIT`) outside the publicly served `static/` directory.
+* Record every entity with `AUDIT_TRAIL_DEFAULT=true`, call `GET /admin/audit/verify` regularly, and ship the seals in the log to another system.
+* With several companies in one database, set `TENANT_COLUMN`.
 * Terminate TLS at a reverse proxy (nginx / traefik / Caddy).
 * In converter‑token mode, always configure signature verification — avoid `CONVERTER_JWT_INSECURE_SKIP_VERIFY=true` in production.
 * Validate any externally‑supplied formula inputs.
@@ -3349,6 +3407,8 @@ Every entity file is linted before the server binds. Errors (invalid identifiers
 | `strict` (default) | errors abort startup |
 | `warn` | errors are logged, startup continues |
 | `off` | lint skipped |
+
+With `TENANT_COLUMN=company_id` an entity that has this column but no `row_scope` on it is an error, and one without the column a warning. This way no new entity shows the rows of one company to another by mistake.
 
 ### 25.2 GET query syntax
 

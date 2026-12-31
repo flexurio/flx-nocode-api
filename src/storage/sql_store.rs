@@ -911,6 +911,18 @@ impl TxStore for SqlTxStore {
         Ok(serde_json::Value::Null)
     }
 
+    async fn insert_all(&mut self, collection: &str, docs: Vec<serde_json::Value>) -> anyhow::Result<()> {
+        let Some(columns) = docs.first().and_then(Value::as_object).map(|o| o.keys().cloned().collect::<Vec<_>>()) else { return Ok(()) };
+        // SQL Server takes at most 2100 parameters.
+        for chunk in docs.chunks((2000 / columns.len().max(1)).max(1)) {
+            let params: Vec<DbParam> = chunk.iter().flat_map(|d| columns.iter().map(|c| json_to_param(&d[c]))).collect();
+            let row = format!("({})", vec!["?"; columns.len()].join(","));
+            let sql = format!("INSERT INTO {} ({}) VALUES {}", collection, columns.join(","), vec![row; chunk.len()].join(","));
+            self.tx.execute(&crate::database::state::rehydrate_placeholders(&sql, &self.db_type), params).await?;
+        }
+        Ok(())
+    }
+
     async fn update(&mut self, collection: &str, filter: Option<Filter>, patch: serde_json::Value) -> anyhow::Result<u64> {
         let (sql, params) = build_update_with_dialect(&self.db_type, collection, filter.as_ref(), &patch)?;
         self.tx.execute(&sql, params).await

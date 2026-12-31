@@ -273,6 +273,7 @@ async fn main() -> anyhow::Result<()> {
     flx_nocode_api::nocode::idempotency::start_cleanup(app_state.clone().into_inner());
     flx_nocode_api::api_keys::start(app_state.clone()).await;
     flx_nocode_api::files::start_sweep(app_state.clone());
+    flx_nocode_api::nocode::audit_seal::start(app_state.clone().into_inner());
 
     // ── CUSTOM_JWT_QUERY sanity check (after table generation) ───────────────
     if require_auth {

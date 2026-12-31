@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod audit_seal;
 pub mod audit_trail;
 pub mod expr;
 pub mod foreign_key;
@@ -21,6 +22,7 @@ pub mod dead_jobs;
 pub mod idempotency;
 pub mod outbox;
 pub mod parent_lock;
+pub mod period_lock;
 pub mod sequences;
 pub mod scheduler;
 pub mod transition_guard;
