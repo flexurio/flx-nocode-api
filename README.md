@@ -3338,6 +3338,7 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | Filters on text columns compare text | `code.eq=12` no longer finds `0012` on MySQL. |
 | A decimal of more than about 15 digits is a JSON string | It was a rounded number. Clients should accept both. |
 | PostgreSQL and MySQL times show fractions of a second when stored | `2026-01-31T08:00:00.123456Z`. `TIMESTAMPTZ` columns are no longer `null`. |
+| MySQL: `DATE`, `SMALLINT`, `MEDIUMINT`, `YEAR` and `JSON` columns show their value | They always read as `null`. `CHAR` with a `_bin` collation is text, no longer base64. |
 | A malformed `API:` validation refuses the write | It was skipped. Check `validate_data`. |
 | Queued jobs that are refused are set aside at once | They were tried three times. See `GET /admin/queues/write/dead`. |
 | Finished jobs leave the Redis stream | `flx_write_queue_len` is the real backlog now, and so is what `WRITE_QUEUE_MAX_LEN` limits. |

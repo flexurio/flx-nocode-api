@@ -2,7 +2,7 @@ use base64::Engine;
 use serde_json::{Map, Value};
 use sqlx::{
     mysql::{MySql, MySqlRow},
-    Column, MySqlPool, Row, Transaction,
+    Column, MySqlPool, Row, Transaction, TypeInfo,
 };
 
 use super::numeric::decimal_to_json;
@@ -21,6 +21,7 @@ enum MySqlColType {
     Decimal,
     Datetime,
     Timestamp,
+    Date,
     Time,
     Binary,
     Blob,
@@ -36,6 +37,14 @@ struct MySqlColMeta {
 }
 
 fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
+    // These carry the BINARY flag too, and were taken for binary data, which reads as null.
+    match column.type_info().name() {
+        "DATE" => return MySqlColType::Date,
+        "JSON" => return MySqlColType::Json,
+        "SMALLINT" | "MEDIUMINT" => return MySqlColType::LongSigned,
+        "SMALLINT UNSIGNED" | "MEDIUMINT UNSIGNED" | "YEAR" => return MySqlColType::LongUnsigned,
+        _ => {}
+    }
     let type_info_debug = format!("{:?}", column.type_info()).to_uppercase();
     let is_unsigned = type_info_debug.contains("UNSIGNED");
     let has_binary_flag = type_info_debug.contains("BINARY");
@@ -56,6 +65,9 @@ fn determine_mysql_col_type(column: &sqlx::mysql::MySqlColumn) -> MySqlColType {
     } else if (type_info_debug.contains("VARSTRING") || type_info_debug.contains("VARCHAR"))
         && has_binary_flag
     {
+        MySqlColType::VarcharBinary
+    } else if column.type_info().name() == "BINARY" && !is_binary_collation {
+        // CHAR with a `_bin` collation.
         MySqlColType::VarcharBinary
     } else if type_info_debug.contains("DECIMAL") || type_info_debug.contains("NUMERIC") {
         // sqlx 0.9 decodes DECIMAL only as rust_decimal (not String/bytes); reading it
@@ -213,6 +225,14 @@ pub fn mysqlrows_to_json(rows: Vec<MySqlRow>) -> Vec<Value> {
                         },
                     }
                 }
+                MySqlColType::Date => match row.try_get::<Option<chrono::NaiveDate>, _>(idx) {
+                    Ok(Some(d)) => Value::String(d.to_string()),
+                    Ok(None) => Value::Null,
+                    Err(e) => {
+                        eprintln!("DATE Failed to get {} as Option<chrono::NaiveDate>: {:?}", name, e);
+                        Value::Null
+                    }
+                },
                 MySqlColType::Time => match row.try_get::<Option<chrono::NaiveTime>, _>(idx) {
                     Ok(Some(t)) => Value::String(t.to_string()),
                     Ok(None) => Value::Null,
@@ -257,11 +277,15 @@ pub fn mysqlrows_to_json(rows: Vec<MySqlRow>) -> Vec<Value> {
                         Value::Null
                     }
                 },
-                MySqlColType::Json => row
-                    .try_get::<String, _>(idx)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .unwrap_or(Value::Null),
+                // Unchecked: the text of a JSON column does not count as a string to sqlx.
+                MySqlColType::Json => match row.try_get_unchecked::<Option<String>, _>(idx) {
+                    Ok(Some(s)) => serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s)),
+                    Ok(None) => Value::Null,
+                    Err(e) => {
+                        eprintln!("JSON Failed to get {}: {:?}", name, e);
+                        Value::Null
+                    }
+                },
                 MySqlColType::Fallback => row
                     .try_get::<String, _>(idx)
                     .map(Value::String)

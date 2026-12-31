@@ -383,8 +383,8 @@ pub async fn log_out(state: &AppState, claims: &Claims) -> anyhow::Result<()> {
 /// Read the logouts of every replica, and those from before a restart.
 async fn read_logouts(state: &AppState) -> anyhow::Result<()> {
     let sql = crate::database::state::rehydrate_placeholders(
-        // ';' follows ':', so this is every key that starts with "jwt:".
-        &format!("SELECT idem_key, expires_at FROM {} WHERE idem_key >= 'jwt:' AND idem_key < 'jwt;' AND expires_at > ?", crate::nocode::idempotency::TABLE),
+        // Not a range of keys: most collations do not sort ':' before ';' in front of other text.
+        &format!("SELECT idem_key, expires_at FROM {} WHERE idem_key LIKE 'jwt:%' AND expires_at > ?", crate::nocode::idempotency::TABLE),
         state.db_type.as_str(),
     );
     for row in state.db.query_with_params(&sql, vec![DbParam::I64(Utc::now().timestamp())]).await? {
