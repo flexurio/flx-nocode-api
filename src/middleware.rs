@@ -239,6 +239,22 @@ where
             match validate_token(req.request(), &app_state) {
                 Ok(claims) => {
                     use actix_web::HttpMessage;
+                    if crate::auth::has_account(app_state, &claims) {
+                        let (service, state) = (self.service.clone(), app_state.clone());
+                        return Box::pin(async move {
+                            match crate::auth::account_is_active(&state, &claims).await {
+                                Ok(true) => {
+                                    req.extensions_mut().insert(claims);
+                                    service.call(req).await
+                                }
+                                Ok(false) => Ok(refuse(req, HttpResponse::Unauthorized().json("User disabled or removed"))),
+                                Err(e) => {
+                                    crate::log::log_output("ERROR", "AUTH", "account", e.to_string(), true);
+                                    Ok(refuse(req, HttpResponse::ServiceUnavailable().json("Service temporarily unavailable")))
+                                }
+                            }
+                        });
+                    }
                     req.extensions_mut().insert(claims);
                     let fut = self.service.call(req);
                     Box::pin(fut)

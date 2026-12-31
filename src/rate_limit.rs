@@ -68,10 +68,11 @@ impl RateLimiter {
         if map.len() >= self.max_keys_per_shard {
             let window = self.window;
             map.retain(|_, e| now.duration_since(e.window_start) < window);
-            // If still full, remove arbitrary key to make room
+            // Still full: forget a key with the fewest uses, so that a flood of new keys does not
+            // wipe out the counters that are about to block somebody.
             if map.len() >= self.max_keys_per_shard
-                && let Some(first_key) = map.keys().next().cloned() {
-                    map.remove(&first_key);
+                && let Some(least) = map.iter().min_by_key(|(_, e)| e.count).map(|(k, _)| k.clone()) {
+                    map.remove(&least);
                 }
         }
 

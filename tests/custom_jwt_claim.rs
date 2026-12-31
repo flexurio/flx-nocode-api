@@ -134,6 +134,7 @@ async fn start_server(query: &str) -> Server {
         .env("ENCRYPT_KEY", "0123456789abcdef0123456789abcdef")
         .env("PORT", port.to_string())
         .env("REQUIRE_AUTH", "true")
+        .env("JWT_USER_CHECK_SECS", "0")
         .env("ADMIN_ROLES", "admin")
         .env("RATE_LIMIT_ALL_PER_SEC", "0")
         .env("OUTBOX_ENABLED", "false")

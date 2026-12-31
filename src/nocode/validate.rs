@@ -1666,6 +1666,7 @@ pub async fn validate_api_formula(
         Ok(url) => {
             // log_output untuk debug
             log_output("DEBUG", "API VALIDATION","URL", url.to_string(), true);
+            crate::helpers::check_outbound(&url)?;
             let client = &*crate::helpers::OUTBOUND_HTTP;
             let mut builder = match method.as_str() {
                 "GET" => client.get(&url),

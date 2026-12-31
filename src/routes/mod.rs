@@ -511,7 +511,12 @@ async fn entity_seed(state: web::Data<AppState>, req: HttpRequest, path: Path<St
 
 fn is_admin(state: &AppState, req: &HttpRequest) -> bool {
     use actix_web::HttpMessage;
-    !state.require_auth || req.extensions().get::<crate::auth::Claims>().is_some_and(crate::auth::is_admin)
+    // Without logins nobody can prove to be an administrator: only this machine may.
+    let local = || {
+        let proxied = ["x-forwarded-for", "x-real-ip", "forwarded"].iter().any(|h| req.headers().contains_key(*h));
+        !proxied && req.peer_addr().is_some_and(|a| a.ip().to_canonical().is_loopback())
+    };
+    (!state.require_auth && local()) || req.extensions().get::<crate::auth::Claims>().is_some_and(crate::auth::is_admin)
 }
 
 async fn admin_reload(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
@@ -983,6 +988,21 @@ async fn record_approvals(state: web::Data<AppState>, req: HttpRequest, path: Pa
 
 // ── Public registration function ──────────────────────────────────────────────
 
+/// Uploads may lie below `/static`: a browser must not guess a type, nor run the scripts of a picture.
+async fn harmless_files(
+    req: actix_web::dev::ServiceRequest,
+    next: actix_web::middleware::Next<impl actix_web::body::MessageBody>,
+) -> Result<actix_web::dev::ServiceResponse<impl actix_web::body::MessageBody>, actix_web::Error> {
+    use actix_web::http::header::{CONTENT_SECURITY_POLICY, HeaderValue, X_CONTENT_TYPE_OPTIONS};
+    let svg = req.path().to_ascii_lowercase().ends_with(".svg");
+    let mut res = next.call(req).await?;
+    res.headers_mut().insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if svg {
+        res.headers_mut().insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("script-src 'none'; sandbox"));
+    }
+    Ok(res)
+}
+
 /// Register all routes — static (core) and dynamic (nocode) — on `cfg`.
 ///
 /// Called once per Actix worker from inside `HttpServer::new(move || { ... })`.
@@ -1000,11 +1020,8 @@ pub fn configure_routes(
     {
         let static_loc = std::env::var("LOC_STATIC").unwrap_or_else(|_| "static".to_string());
         let static_files = Files::new("/static", static_loc);
-        if *ISDEBUG {
-            cfg.service(static_files.show_files_listing());
-        } else {
-            cfg.service(static_files);
-        }
+        let static_files = if *ISDEBUG { static_files.show_files_listing() } else { static_files };
+        cfg.service(web::scope("").guard(actix_web::guard::fn_guard(|ctx| matches!(ctx.head().uri.path().strip_prefix("/static"), Some(rest) if rest.is_empty() || rest.starts_with('/')))).wrap(actix_web::middleware::from_fn(harmless_files)).service(static_files));
         log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "static");
     }
 

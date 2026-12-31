@@ -15,6 +15,9 @@ pub async fn insert(
     payload: web::Payload,
     req: HttpRequest,
 ) -> impl Responder {
+    if let Some(refusal) = crate::auth::refused_early(&state, &route, &req) {
+        return crate::error::ApiError::respond_message(&refusal);
+    }
     let caller = {
         use actix_web::HttpMessage;
         req.extensions().get::<crate::auth::Claims>().map(|c| c.id.clone())

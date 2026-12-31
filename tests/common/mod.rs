@@ -207,6 +207,8 @@ impl TestServer {
             .env("ENCRYPT_KEY", "0123456789abcdef0123456789abcdef")
             .env("PORT", port.to_string())
             .env("REQUIRE_AUTH", "true")
+            // Most tests sign tokens for people who have no account.
+            .env("JWT_USER_CHECK_SECS", "0")
             .env("ADMIN_ROLES", "admin")
             .env("ACTIX_WORKERS", "2")
             .env("MIN_POOL", "1")

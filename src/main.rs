@@ -395,7 +395,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── JWT revocation list (cross-replica via Redis when available) ─────────
-    flx_nocode_api::auth::spawn_denylist_sync(app_state.is_cachedb);
+    flx_nocode_api::auth::spawn_denylist_sync(app_state.clone()).await;
 
     // ── Live registry (hot reload via POST /admin/reload or SIGHUP) ──────────
     let _ = &*flx_nocode_api::registry::current();
@@ -410,6 +410,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let _ = &*ISDEBUG;
+
+    for warning in startup::security_warnings(&app_state) {
+        log_output("WARN", "BOOT", "security", warning, true);
+    }
 
     log_output(
         "BOOT",

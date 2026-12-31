@@ -39,6 +39,10 @@ pub struct Provider {
     /// known only by the token.
     #[serde(default = "email")]
     pub link: String,
+    /// `link: "email"` for providers that never say `email_verified` (Microsoft Entra) and whose
+    /// addresses are given out by your organisation.
+    #[serde(default)]
+    pub trust_email: bool,
     /// Claims to read, as dotted paths.
     #[serde(default)]
     pub claims: ClaimNames,
@@ -248,8 +252,11 @@ pub async fn authenticate(state: &AppState, presented: Presented) -> Result<Clai
     if provider.link == "email" {
         let email = text(&payload, &provider.claims.email);
         // Some providers send it as text.
-        let unverified = payload.get("email_verified").is_some_and(|v| v == false || v == "false");
-        if email.is_empty() || unverified {
+        let verified = match payload.get("email_verified") {
+            Some(v) => v == true || v == "true",
+            None => provider.trust_email,
+        };
+        if email.is_empty() || !verified {
             return Err("The token names no verified e-mail address".into());
         }
         let account = account(state, &email).await?.ok_or("There is no active account for this e-mail address")?;

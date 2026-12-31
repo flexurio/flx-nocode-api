@@ -14,7 +14,7 @@ use crate::storage::sql_store::SqlStore;
 use crate::{
     AppState,
     auth::create_token,
-    crypt::{decrypt, hash_password, hash_password_async, is_argon2_hash, verify_password_async},
+    crypt::{decrypt_any, hash_password, hash_password_async, is_argon2_hash, verify_password_async},
     helpers::{get_client_ip, multipart_to_json},
     log::log_output,
     model::WebResponse,
@@ -42,6 +42,13 @@ static RATE_LIMIT_LOGIN_FAIL_USER: once_cell::sync::Lazy<i64> = once_cell::sync:
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| std::cmp::max(5_i64, *RATE_LIMIT_LOGIN_PER_MIN_BASE))
+});
+/// Failures of one account from all addresses together.
+static RATE_LIMIT_LOGIN_FAIL_USER_ALL: once_cell::sync::Lazy<i64> = once_cell::sync::Lazy::new(|| {
+    std::env::var("RATE_LIMIT_LOGIN_FAIL_USER_ALL")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| RATE_LIMIT_LOGIN_FAIL_USER.saturating_mul(20))
 });
 static RATE_LIMIT_LOGIN_FAIL_IP: once_cell::sync::Lazy<i64> = once_cell::sync::Lazy::new(|| {
     std::env::var("RATE_LIMIT_LOGIN_FAIL_IP")
@@ -196,12 +203,14 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         ("".to_string(), String::new(), "".to_string())
     };
 
-    // Failure limits within a 5-minute window, per user and per IP. Checked before the
+    // Failure limits within a 5-minute window, per user and address, per user, and per IP. Checked before the
     // password: once exhausted, even the right one is refused, otherwise guessing
     // could simply continue. A value <= 0 disables that limiter.
     let as_limit = |v: i64| u32::try_from(v.min(u32::MAX as i64)).ok().filter(|l| *l > 0);
     let fail_limits: Vec<(String, u32)> = [
-        as_limit(*RATE_LIMIT_LOGIN_FAIL_USER).map(|l| (format!("loginfail:user:{}", email.to_lowercase()), l)),
+        as_limit(*RATE_LIMIT_LOGIN_FAIL_USER).map(|l| (format!("loginfail:user:{}|{}", email.to_lowercase(), ip_key), l)),
+        // Counted apart, or anyone who knows an e-mail address could keep its owner out.
+        as_limit(*RATE_LIMIT_LOGIN_FAIL_USER_ALL).map(|l| (format!("loginfail:user:{}", email.to_lowercase()), l)),
         as_limit(*RATE_LIMIT_LOGIN_FAIL_IP).map(|l| (format!("loginfail:ip:{}", ip_key), l)),
     ]
     .into_iter()
@@ -229,7 +238,7 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         verify_password_async(pass_in.to_string(), password_db.clone()).await
     } else if stored_is_legacy {
         // Legacy reversible format: compare against the decrypted value.
-        decrypt(&state.encrypt_key, &password_db).is_ok_and(|p| p == pass_in)
+        decrypt_any(&state.encrypt_key, &password_db).is_ok_and(|p| p == pass_in)
     } else {
         // No stored credential (user absent/disabled). Run a dummy verify so the
         // response time is comparable to the valid-user path.
@@ -316,7 +325,7 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
 
     let roles_data = roles_for_user(&state, &id_user_str).await;
 
-    let (refresh, _refresh_exp) = crate::auth::create_refresh_token(&id_user_str, &name);
+    let (refresh, _refresh_exp) = crate::auth::create_refresh_token(&id_user_str, &name, None);
     let token = create_token(id_user_str, name, state.clone(), roles_data).await;
     HttpResponse::Ok()
         // Access token stays in `data` (unchanged contract); the refresh token
@@ -427,9 +436,18 @@ pub async fn refresh_token(state: web::Data<AppState>, req: actix_web::HttpReque
     }
     let name = rows[0].get("name").and_then(|v| v.as_str()).unwrap_or(&claims.nm).to_string();
     let roles = roles_for_user(&state, &claims.id).await;
-    // Rotate: the old refresh token is dead from now on.
-    crate::auth::revoke(&claims);
-    let (new_refresh, _) = crate::auth::create_refresh_token(&claims.id, &name);
+    // Rotate: the old refresh token is dead from now on, on every replica.
+    match crate::auth::use_refresh_token(&state, &claims).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return HttpResponse::Unauthorized().json(WebResponse { success: false, message: "Refresh token has already been used or revoked".into(), total_data: 0, data: Value::Null });
+        }
+        Err(e) => {
+            log_output("ERROR", "core.rs/refresh_token", "rotate", e.to_string(), true);
+            return HttpResponse::ServiceUnavailable().json(WebResponse { success: false, message: "Service temporarily unavailable".into(), total_data: 0, data: Value::Null });
+        }
+    }
+    let (new_refresh, _) = crate::auth::create_refresh_token(&claims.id, &name, Some(&claims));
     let access = create_token(claims.id.clone(), name, state.clone(), roles).await;
     HttpResponse::Ok()
         .insert_header(("X-Refresh-Token", new_refresh))
@@ -439,21 +457,26 @@ pub async fn refresh_token(state: web::Data<AppState>, req: actix_web::HttpReque
 
 /// `POST /logout` — revokes the presented access token; an optional
 /// `X-Refresh-Token` header revokes the matching refresh token too.
-pub async fn logout(req: actix_web::HttpRequest) -> impl Responder {
+pub async fn logout(state: web::Data<AppState>, req: actix_web::HttpRequest) -> impl Responder {
     use actix_web::HttpMessage;
-    let mut revoked = 0;
+    let mut tokens = Vec::new();
     if let Some(claims) = req.extensions().get::<crate::auth::Claims>().cloned()
         && claims.jti.is_some()
     {
-        crate::auth::revoke(&claims);
-        revoked += 1;
+        tokens.push(claims);
     }
     if let Some(rt) = req.headers().get("X-Refresh-Token").and_then(|h| h.to_str().ok())
         && let Ok(rc) = crate::auth::verify_refresh_token(rt)
     {
-        crate::auth::revoke(&rc);
-        revoked += 1;
+        tokens.push(rc);
     }
+    for claims in &tokens {
+        if let Err(e) = crate::auth::log_out(&state, claims).await {
+            log_output("ERROR", "core.rs/logout", "revoke", e.to_string(), true);
+            return HttpResponse::ServiceUnavailable().json(WebResponse { success: false, message: "Service temporarily unavailable".into(), total_data: 0, data: Value::Null });
+        }
+    }
+    let revoked = tokens.len() as i32;
     HttpResponse::Ok().json(WebResponse { success: true, message: "Logged out".into(), total_data: revoked, data: Value::Null })
 }
 
@@ -627,7 +650,7 @@ pub async fn verify_password(
     let password_ok = if is_argon2_hash(&password_db) {
         verify_password_async(pass_in, password_db).await
     } else if stored_is_legacy {
-        decrypt(&state.encrypt_key, &password_db).is_ok_and(|p| p == pass_in)
+        decrypt_any(&state.encrypt_key, &password_db).is_ok_and(|p| p == pass_in)
     } else {
         let _ = verify_password_async(pass_in, DUMMY_PASSWORD_HASH.clone()).await;
         false
@@ -920,11 +943,16 @@ pub async fn generate_users(
 
     if id_user == 0 {
         id_user = 1;
-        let random_pass = crate::cli::generate_random_password();
+        // A password from the environment never appears in the log.
+        let given = std::env::var("ADMIN_PASSWORD").ok().filter(|p| !p.trim().is_empty());
+        let random_pass = given.clone().unwrap_or_else(crate::cli::generate_random_password);
         let encrypt_password = hash_password(&random_pass);
 
         println!("==========================================");
-        println!("Your admin Password: {:?}", random_pass);
+        match given {
+            Some(_) => println!("The admin password is the one in ADMIN_PASSWORD"),
+            None => println!("Your admin Password: {:?} (change it after the first login)", random_pass),
+        }
         println!("==========================================");
 
         // Insert admin using AST insert_with for cross-db NOW()

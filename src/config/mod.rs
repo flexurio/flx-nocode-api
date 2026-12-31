@@ -124,6 +124,12 @@ pub fn load_config_from(dir: &str, db_type: &str) -> Result<LoadedConfig, String
         let mut schema: TableSchema = serde_json::from_value(raw.clone())
             .map_err(|e| format!("entity/{}.json is not a valid entity schema: {}", route, e))?;
         crate::nocode::report::prepare(route, &mut schema);
+        // A password hash is never shown, whoever asks and by whatever route.
+        let own = schema.table == "flx_users";
+        schema.get.columns.retain(|c| {
+            let c = c.to_lowercase();
+            !(c.contains("flx_users.password") || own && c.split_whitespace().next().is_some_and(|name| name == "password"))
+        });
 
         // ── Early TRACE upsert validation (Postgres / MSSQL) ─────────────
         let trace_active =

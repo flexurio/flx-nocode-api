@@ -312,6 +312,13 @@ pub async fn process_export_request(
 
 }
 
+/// A spreadsheet runs a cell that starts like a formula. An apostrophe makes it text; the import
+/// takes it away again.
+fn harmless_cell(cell: &str) -> std::borrow::Cow<'_, str> {
+    let formula = cell.len() > 1 && cell.starts_with(super::FORMULA_START) && cell.parse::<f64>().is_err();
+    if formula { format!("'{}", cell).into() } else { cell.into() }
+}
+
 pub fn write_csv(headers: &[String], rows: &[Vec<String>]) -> Result<Vec<u8>, anyhow::Error> {
     let mut wtr = csv::WriterBuilder::new()
         .has_headers(true)
@@ -320,7 +327,7 @@ pub fn write_csv(headers: &[String], rows: &[Vec<String>]) -> Result<Vec<u8>, an
         wtr.write_record(headers)?;
     }
     for r in rows.iter() {
-        wtr.write_record(r)?;
+        wtr.write_record(r.iter().map(|cell| harmless_cell(cell).into_owned()))?;
     }
     wtr.flush()?;
     Ok(wtr.into_inner()?)

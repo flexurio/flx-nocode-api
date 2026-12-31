@@ -82,6 +82,9 @@ pub fn refuse_hidden_columns(
     }
 }
 
+/// What makes a spreadsheet read a cell as a formula.
+pub(crate) const FORMULA_START: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
+
 /// Encrypted columns whose plaintext `claims` may read (`decrypt_roles`). Never the
 /// user password, which older installations stored reversibly.
 pub fn decryptable_columns<'a>(
@@ -104,7 +107,7 @@ pub fn decrypt_rows(key: &str, columns: &[&str], rows: &mut [Value]) {
     for row in rows.iter_mut().filter_map(Value::as_object_mut) {
         for col in columns {
             if let Some(Value::String(s)) = row.get_mut(*col)
-                && let Ok(plain) = crate::crypt::decrypt(key, s)
+                && let Ok(plain) = crate::crypt::decrypt_any(key, s)
             {
                 *s = plain;
             }

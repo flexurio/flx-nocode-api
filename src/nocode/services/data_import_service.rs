@@ -29,7 +29,9 @@ fn parse_csv(bytes: Vec<u8>) -> anyhow::Result<Vec<Map<String, Value>>> {
         let mut map = Map::new();
         for (i, field) in rec.iter().enumerate() {
             if let Some(h) = headers.get(i) {
-                map.insert(h.trim().to_string(), Value::String(field.to_string()));
+                // Our own export marks text that looks like a formula.
+                let text = field.strip_prefix('\'').filter(|t| t.starts_with(super::FORMULA_START)).unwrap_or(field);
+                map.insert(h.trim().to_string(), Value::String(text.to_string()));
             }
         }
         rows.push(map);
@@ -187,6 +189,9 @@ pub async fn process_import_request(
                     total_data: 0,
                     data: Value::Null,
                 })?;
+                if field_value.len() + data.len() > 64 * 1024 || additional_columns.len() >= 200 {
+                    return Err(web_err(format!("Field '{}' is too large, or there are too many fields", name)));
+                }
                 field_value.push_str(&String::from_utf8_lossy(&data));
             }
             additional_columns.insert(name.to_string(), json!(field_value));
@@ -248,6 +253,13 @@ pub async fn process_import_request(
             total_data: 0,
             data: Value::Null,
         });
+    }
+
+    // All rows are one transaction: a file without end would hold its locks without end.
+    static MAX_ROWS: once_cell::sync::Lazy<usize> =
+        once_cell::sync::Lazy::new(|| std::env::var("IMPORT_MAX_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(50_000));
+    if rows.len() > *MAX_ROWS {
+        return Err(web_err(format!("The file has {} rows, at most {} are accepted (IMPORT_MAX_ROWS)", rows.len(), *MAX_ROWS)));
     }
 
     // 6. One POST body per row: multipart fields override the file, empty cells count as absent.

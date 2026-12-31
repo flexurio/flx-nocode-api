@@ -243,10 +243,16 @@ cp .env.example .env
 |----------|-------------|
 | `CUSTOME_JWT_QUERY` | SQL run at login to enrich the JWT `cs` claim. Use `{:?}` as the user‑id placeholder, e.g. `SELECT email FROM flx_users WHERE id = {:?}`. (`CUSTOM_JWT_QUERY` is also accepted.) The first row is used: its `cs` column if present, otherwise the first column; keep the column textual to preserve leading zeros. The query runs once at boot for the `admin` user and logs a warning if it fails or returns nothing. |
 | `IDEMPOTENCY_TTL_HOURS` | How long an `Idempotency-Key` is remembered (default `24`). See [§25.5b](#255b-safe-retries-idempotency-key). |
-| `WHITE_LIST_IP` | Comma‑separated IPs / CIDR ranges that bypass JWT validation. They never count as admin (`/admin/*`, `/seed`). For programs, an [API key](#api-keys) is safer. Do not list your reverse proxy's address. |
+| `WHITE_LIST_IP` | Comma‑separated IPs / CIDR ranges that bypass JWT validation. They never count as admin (`/admin/*`, `/seed`). For programs, an [API key](#api-keys) is safer. A listed address that forwards for others (`X-Forwarded-For`, `X-Real-IP`) does need a token unless `TRUST_PROXY_HEADERS` is set. |
 | `TRUST_PROXY_HEADERS` | `true` to take the client address from `X-Forwarded-For` / `X-Real-IP`. Default `false`: the address of the TCP connection is used. Set it only when every request passes through your proxy. |
 | `TRUSTED_PROXIES` | IPs / CIDR ranges of your proxies. The client address is the last `X-Forwarded-For` hop that is not one of them. |
 | `ADMIN_ROLES` | Roles that may call `/admin/*` and `/seed`. Default `admin,Super Admin,Administrator`. |
+| `USER_ADMIN_ROLES` | Further roles that may write `flx_users` and `flx_roles`. A rule in `rules.json` alone does not open them: whoever writes roles can make anyone an administrator. |
+| `ADMIN_PASSWORD` | Password of the `admin` account created on the first start. Without it one is generated and printed. |
+| `JWT_ACCESS_TTL_SECS` / `JWT_REFRESH_TTL_SECS` | Lifetime of access tokens (default `900`) and refresh tokens (default 7 days). |
+| `JWT_USER_CHECK_SECS` | A disabled or deleted account is locked out within this time (default `30`; `0` = at its next refresh). |
+| `ENCRYPT_KEY_PREVIOUS` | Earlier values of `ENCRYPT_KEY`, comma‑separated. They still decrypt; whatever is saved again uses the current key. |
+| `OUTBOUND_ALLOWED_HOSTS` | Hosts that `API:` validations and `function_endpoint` may call, e.g. `erp.local,*.example.com`. They receive the caller's token. Default: any. |
 | `API_KEY_SYNC_SECS` | How often each process reads the [API keys](#api-keys) again (default `30`). |
 | `ALLOW_REGISTER` | `true` to open `POST /register`. Default `false` (`403`). |
 | `OUTBOUND_HTTP_TIMEOUT_SECS` | Timeout of calls to `function_endpoint` and external validations. Redirects are not followed. |
@@ -254,6 +260,7 @@ cp .env.example .env
 | `CONVERTER_JWT_PUBLIC_KEY` | PEM public key (RS*/ES*/EdDSA) to verify external JWTs. Use literal `\n` for newlines. |
 | `CONVERTER_JWT_ALG` | Algorithm for external JWT verification (e.g. `HS256`, `RS256`). |
 | `CONVERTER_JWT_ISSUER` / `CONVERTER_JWT_AUDIENCE` | Optional issuer / audience claim checks (comma‑separated). |
+| `CONVERTER_SKIP_RULES` | `true` if the external issuer decides what a caller may do, and `rules.json` shall not apply to its tokens. |
 | `CONVERTER_JWT_INSECURE_SKIP_VERIFY` | `true` to accept external JWTs **without** signature verification (only if an upstream gateway already validates them). |
 
 > Converter‑token mode is **fail‑closed**: if it is active and none of the verification variables are set, all converter‑token requests are rejected. See [§16](#16-authentication--authorization).
@@ -444,7 +451,9 @@ For a designer screen or a deployment script. The files in `LOC_CONFIG` stay the
 
 ### Access + refresh tokens, revocation
 
-`POST /login` returns the access token in `data` (unchanged) and a refresh token in the `X-Refresh-Token` header (`X-Token-Expires-In` gives the access TTL). `POST /token/refresh` with `Authorization: Bearer <refresh token>` returns a new access token (roles re-read from the database) and rotates the refresh token. `POST /logout` revokes the presented access token and, if sent in `X-Refresh-Token`, the refresh token. Revocations propagate to other replicas through Redis within `JWT_DENYLIST_SYNC_SECS`. Set `JWT_ACCESS_TTL_SECS=900` for short-lived access tokens.
+`POST /login` returns the access token in `data` (unchanged) and a refresh token in the `X-Refresh-Token` header (`X-Token-Expires-In` gives the access TTL). `POST /token/refresh` with `Authorization: Bearer <refresh token>` returns a new access token (roles re-read from the database) and rotates the refresh token. An access token lives 15 minutes (`JWT_ACCESS_TTL_SECS`), so a client renews it when a request answers `401`, or shortly before `X-Token-Expires-In` has passed.
+
+A refresh token works once. If a used one is presented again more than 30 seconds later, somebody else has a copy, and every token of that login stops being renewed. `POST /logout` revokes the presented access token and, if sent in `X-Refresh-Token`, the login it belongs to. Revocations are stored in the database: they survive a restart and reach other replicas within `JWT_DENYLIST_SYNC_SECS` (default 5), with or without Redis.
 
 `POST /auth/verify-password` (Bearer required, body `{ "password", "meaning" }`) re-checks the current user's password for GxP electronic signatures and returns a single-use `signature_token` (`JWT_SIGNATURE_TTL_SECS`, default 120 s). It does not count toward `RATE_LIMIT_LOGIN_PER_MIN`, has its own per-user limit `RATE_LIMIT_VERIFY_PASSWORD_PER_MIN` (default 10/min), and does not issue new access/refresh tokens. A signature token is rejected as a Bearer or refresh token. See [Electronic Signature Flow](#electronic-signature-flow-cpob--21-cfr-part-11).
 
@@ -2924,13 +2933,15 @@ curl -X POST http://localhost:8080/login \
 * Success returns a JWT with claims such as `id`, `nm` (name), `rl` (roles), and optional `cs` (custom claim from `CUSTOME_JWT_QUERY`).
 * Send it on every protected request: `Authorization: Bearer <token>`.
 
-The default admin (email `admin`) is seeded on first start; its generated password is printed to the console.
+The default admin (email `admin`) is seeded on first start; its password is `ADMIN_PASSWORD`, or a generated one that is printed to the console.
 
 ### Authorization
 
 * Routes in `route_publics` are public for `GET`, or for the `methods` listed there. `/login` is public; `/register` only with `ALLOW_REGISTER=true`.
 * All other routes require a valid `Bearer` token.
 * IPs/CIDRs in `WHITE_LIST_IP` bypass token checks.
+* `/admin/*` needs a role of `ADMIN_ROLES`. With `REQUIRE_AUTH=false` nobody can show one, so only requests from the machine itself are accepted.
+* Writing `flx_users` or `flx_roles` needs a role of `ADMIN_ROLES` or `USER_ADMIN_ROLES`, besides the rule. The password hash is never returned.
 * Fine‑grained, role‑/endpoint‑based rules can be defined in `LOC_CONFIG/rules.json` (per‑method `permission_id`, `allowed_fields`, and `if` conditions such as `$user.role` / `$user.id`). Several `allows` entries may name the same method, e.g. one per role: access needs one entry whose `if` holds, and the `allowed_fields` of all such entries are combined (an entry without `allowed_fields` allows every field).
 
 ### Row-level security (`row_scope`)
@@ -2998,7 +3009,7 @@ The client signs in at the provider and sends the token it gets as `Authorizatio
 | `jwks_url` | The keys, if the provider has no `/.well-known/openid-configuration`. |
 
 * All claims of the token can be read as `{user.<claim>}`, e.g. in `row_scope`.
-* With `link: "email"`, use only providers where people cannot choose any e-mail address themselves. A token that says `email_verified: false` is refused. For Microsoft Entra, use the issuer of your own tenant.
+* With `link: "email"`, use only providers where people cannot choose any e-mail address themselves. A token must say `email_verified: true`. Microsoft Entra never says it: use the issuer of your own tenant and set `"trust_email": true`.
 * Changes to an account (roles, `enabled`) take effect within a minute.
 * Electronic signatures ask for the password in `flx_users`; an account without one cannot sign.
 
@@ -3007,6 +3018,8 @@ The client signs in at the provider and sends the token it gets as `Authorizatio
 For one provider with a fixed key and claims in Flexurio's own form. Prefer [`oidc`](#single-sign-on-oidc) for anything new.
 
 When `routes.json` defines a non‑default `converter_token` mapping, JWTs are issued by an external identity provider and Flexurio **verifies their signature** using the `CONVERTER_JWT_*` variables ([§5](#5-environment-variables-env)). This is fail‑closed: with no verification key configured, converter‑token requests are rejected (unless `CONVERTER_JWT_INSECURE_SKIP_VERIFY=true`).
+
+`rules.json` applies to these tokens with the roles in their `rl` claim, unless `CONVERTER_SKIP_RULES=true`. Set `CONVERTER_JWT_AUDIENCE`, or tokens the issuer made for other applications are accepted too.
 
 ---
 
@@ -3047,7 +3060,7 @@ Flexurio ships a built‑in [MCP](https://modelcontextprotocol.io) server so AI 
 
 The write tools take the optional arguments `reason` (`X-Change-Reason`), `if_match`, `signature_token` and, for `create_record`, `idempotency_key`; they work like the headers of the REST call.
 
-Every tool publishes an `inputSchema` (JSON Schema 2020‑12, `entity` restricted to valid names), an `outputSchema`, and returns `structuredContent`. Mistakes the model can fix (unknown entity, bad arguments, validation or authorization failures) come back as results with `isError: true` plus a hint; only unknown tool names are JSON‑RPC errors. Write tools are hidden when `MCP_WRITE_TOOLS_ENABLED=false`, and a tool is hidden when no entity enables its operation.
+Every tool publishes an `inputSchema` (JSON Schema 2020‑12, `entity` restricted to valid names), an `outputSchema`, and returns `structuredContent`. Mistakes the model can fix (unknown entity, bad arguments, validation or authorization failures) come back as results with `isError: true` plus a hint; only unknown tool names are JSON‑RPC errors. Write tools are hidden unless `MCP_WRITE_TOOLS_ENABLED=true`, and a tool is hidden when no entity enables its operation.
 
 **Resources:** `flexurio://guide` (usage guide), `flexurio://entities` (catalogue), `flexurio://entity/{name}` (template, one per entity), `flexurio://rules` (`rules.json`, only for roles in `MCP_ADMIN_ROLES`).
 
@@ -3095,7 +3108,7 @@ MCP Inspector: `make mcp-inspect` (HTTP) or `npx @modelcontextprotocol/inspector
 |----------|---------|-------------|
 | `MCP_ENABLED` | `true` | Mount the Streamable HTTP endpoint. |
 | `MCP_PATH` | `/mcp` | Endpoint path (takes precedence over an entity with the same name). |
-| `MCP_WRITE_TOOLS_ENABLED` | `true` | Expose create/update/patch/delete/run_procedure tools. |
+| `MCP_WRITE_TOOLS_ENABLED` | `false` | Expose create/update/patch/delete/run_procedure tools. |
 | `MCP_MAX_ROWS` | `200` | Max rows returned by one `query_records` call. |
 | `MCP_REDACT_FIELDS` | `password,secret,token,api_key,apikey` | Field names masked in tool output (`none` disables). |
 | `MCP_ADMIN_ROLES` | `admin,Super Admin,Administrator` | Roles (JWT `rl`) allowed to read `flexurio://rules`. |
@@ -3224,6 +3237,15 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | Trigger mistakes stop the transaction | A failed `{calc:}`, an unknown `{parent.x}` / `{item.x}` and an empty value in a calculation were stored as text, `NULL` or 0. Add a fallback (`{item.qty\|0}`) where empty is meant. |
 | `on_delete` loops see the lines | They found none before. Remove workarounds that gave stock back in another way, or it is given back twice. |
 | A field set to the same text in another case does not fire a trigger | `shipped` over `SHIPPED` is no change. |
+| Access tokens live 15 minutes instead of 24 hours | Clients must renew them with `POST /token/refresh`. To gain time, set `JWT_ACCESS_TTL_SECS=86400`. |
+| `rules.json` applies to converter tokens | They were let through everywhere. Add rules for the roles in their `rl` claim, or set `CONVERTER_SKIP_RULES=true`. |
+| Writing `flx_users` / `flx_roles` needs an administrator | Name other roles in `USER_ADMIN_ROLES`. |
+| `/admin/*` with `REQUIRE_AUTH=false` answers only the machine itself | Turn logins on, or call it locally. |
+| `WHITE_LIST_IP` ignores a proxy that forwards for others | `.env.example` no longer lists `127.0.0.1`; check your own `.env`. |
+| `oidc` with `link: "email"` needs `email_verified: true` | For Microsoft Entra set `"trust_email": true`. |
+| MCP write tools are off | Set `MCP_WRITE_TOOLS_ENABLED=true`. |
+| CSV exports write `'` before text that looks like a formula | The import removes it again. |
+| An import takes at most 50 000 rows | `IMPORT_MAX_ROWS`. |
 
 ### Upgrading to 0.7.0
 
@@ -3265,7 +3287,7 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 * Terminate TLS at a reverse proxy (nginx / traefik / Caddy).
 * In converter‑token mode, always configure signature verification — avoid `CONVERTER_JWT_INSECURE_SKIP_VERIFY=true` in production.
 * Validate any externally‑supplied formula inputs.
-* MCP: set `MCP_ALLOWED_HOSTS` to your public hostname(s), keep `MCP_WRITE_TOOLS_ENABLED=false` for read‑only assistants, and give AI clients a dedicated low‑privilege user whose `rules.json` rules grant only what they need.
+* MCP: set `MCP_ALLOWED_HOSTS` to your public hostname(s), set `MCP_WRITE_TOOLS_ENABLED=true` only for assistants that shall write, and give AI clients a dedicated low‑privilege user whose `rules.json` rules grant only what they need.
 
 ---
 

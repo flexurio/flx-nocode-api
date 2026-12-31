@@ -280,6 +280,7 @@ async fn fetch_next_number_from_endpoint(
 
     log_output("DEBUG", "ID ENDPOINT", "GET", url.clone(), true);
 
+    crate::helpers::check_outbound(&url)?;
     let client = &*crate::helpers::OUTBOUND_HTTP;
     let mut builder = client.get(&url);
     if let Some(token) = auth_token {
