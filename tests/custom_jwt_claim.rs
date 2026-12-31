@@ -69,7 +69,7 @@ fn rules() -> Value {
     let rule = |path: &str| json!({ "match": path, "allows": [allow("GET"), allow("POST"), allow("PATCH")] });
     json!({
         "role": ["admin", "staff"],
-        "rule": [rule("/cjc_profiles"), rule("/cjc_capas"), rule("/cjc_capas/{id}"), rule("/flx_roles")]
+        "rule": [rule("/cjc_profiles"), rule("/cjc_capas"), rule("/cjc_capas/{id}"), rule("/flx_users"), rule("/flx_roles")]
     })
 }
 
@@ -86,8 +86,26 @@ async fn start_server(query: &str) -> Server {
     )
     .unwrap();
     std::fs::write(dir.join("config").join("rules.json"), rules().to_string()).unwrap();
-    // The embedded entity does not open POST; this test assigns roles through it.
-    let mut roles: Value = serde_json::from_str(include_str!("../src/embedded/flx_roles.json")).unwrap();
+    // The embedded core entities with portable types (flx_users uses MySQL-only ones,
+    // which PostgreSQL rejects) and with POST enabled.
+    let core = |raw: &str| -> Value {
+        serde_json::from_str(&raw.replace("tinyint", "smallint").replace("datetime", "timestamp")).unwrap()
+    };
+    let mut users = core(include_str!("../src/embedded/flx_users.json"));
+    users["post"]["enable_method"] = json!(true);
+    for col in users["columns"].as_array_mut().unwrap() {
+        match col["name"].as_str().unwrap() {
+            "password" => col["type_data"] = json!("text"),
+            "enabled" => {
+                col["type_data"] = json!("boolean");
+                col["default_value"] = Value::Null;
+            }
+            "created_by_id" | "updated_by_id" | "deleted_by_id" => col["type_data"] = json!("bigint"),
+            _ => {}
+        }
+    }
+    std::fs::write(cfg.join("flx_users.json"), users.to_string()).unwrap();
+    let mut roles = core(include_str!("../src/embedded/flx_roles.json"));
     roles["post"]["enable_method"] = json!(true);
     std::fs::write(cfg.join("flx_roles.json"), roles.to_string()).unwrap();
     let profiles = entity(
@@ -117,7 +135,6 @@ async fn start_server(query: &str) -> Server {
         .env("PORT", port.to_string())
         .env("REQUIRE_AUTH", "true")
         .env("ADMIN_ROLES", "admin")
-        .env("ALLOW_REGISTER", "true")
         .env("RATE_LIMIT_ALL_PER_SEC", "0")
         .env("OUTBOX_ENABLED", "false")
         .env("SCHEDULER_ENABLED", "false")
@@ -129,11 +146,14 @@ async fn start_server(query: &str) -> Server {
         .stderr(Stdio::from(log))
         .spawn()
         .expect("spawn flx-nocode-api");
-    let srv = Server { child, base: format!("http://127.0.0.1:{}", port), log_path };
+    let mut srv = Server { child, base: format!("http://127.0.0.1:{}", port), log_path };
 
     let client = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
+        if let Ok(Some(status)) = srv.child.try_wait() {
+            panic!("server exited during boot with {}", status);
+        }
         if let Ok(r) = client.get(format!("{}/livez", srv.base)).send().await
             && r.status().is_success()
         {
@@ -174,24 +194,6 @@ async fn login(c: &reqwest::Client, base: &str, email: &str) -> (String, String)
     (body["data"].as_str().unwrap().to_string(), refresh)
 }
 
-async fn register(c: &reqwest::Client, base: &str, email: &str) {
-    let b = "cjcboundary";
-    let mut body = String::new();
-    for (k, v) in [("email", email), ("password", "s3cret-pass"), ("name", "PIC Budi"), ("phone", "0800")] {
-        body += &format!("--{b}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n");
-    }
-    body += &format!("--{b}--\r\n");
-    let r = c
-        .post(format!("{}/register", base))
-        .header("content-type", format!("multipart/form-data; boundary={b}"))
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    let (status, text) = (r.status(), r.text().await.unwrap());
-    assert_eq!(status, 200, "register: {}", text);
-}
-
 async fn create(c: &reqwest::Client, base: &str, route: &str, body: Value) -> Value {
     let r = c.post(format!("{}/{}", base, route)).bearer_auth(admin_token()).json(&body).send().await.unwrap();
     let (status, text) = (r.status(), r.text().await.unwrap());
@@ -208,7 +210,15 @@ async fn custom_jwt_query_fills_cs_claim() {
     let email = format!("pic{}@example.test", chrono::Utc::now().timestamp_micros());
 
     // No profile yet: login works and `cs` is empty.
-    register(&c, base, &email).await;
+    let phone = chrono::Utc::now().timestamp_millis().to_string();
+    let user = json!({ "email": email, "phone": phone, "name": "PIC Budi", "password": "s3cret-pass", "enabled": true });
+    // The seeded admin takes id 1 without advancing PostgreSQL's sequence, so the first
+    // insert into a fresh database collides there (409) and the second one works.
+    let r = c.post(format!("{}/flx_users", base)).bearer_auth(admin_token()).json(&user).send().await.unwrap();
+    if r.status() != 200 {
+        assert_eq!(r.status(), 409, "POST /flx_users: {}", r.text().await.unwrap());
+        create(&c, base, "flx_users", user).await;
+    }
     let (token, _) = login(&c, base, &email).await;
     let user_id: i64 = claims_of(&token)["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(claims_of(&token)["cs"], "");
