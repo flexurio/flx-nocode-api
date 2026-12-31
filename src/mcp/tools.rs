@@ -1065,7 +1065,7 @@ pub fn describe(name: &str, s: &TableSchema) -> DescribeEntityOutput {
                 update_strategy: d
                     .update_strategy
                     .clone()
-                    .unwrap_or_else(|| "replace".into()),
+                    .unwrap_or_else(|| "upsert".into()),
                 delete_missing: d.delete_missing.unwrap_or(true),
                 cascade_delete: d.cascade_delete.unwrap_or(true),
             })

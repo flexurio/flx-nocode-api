@@ -139,7 +139,7 @@ struct Slot;
 
 impl Slot {
     fn take() -> Option<Slot> {
-        OPEN.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < *MAX_OPEN).then_some(n + 1)).ok().map(|_| Slot)
+        OPEN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < *MAX_OPEN).then_some(n + 1)).ok().map(|_| Slot)
     }
 }
 

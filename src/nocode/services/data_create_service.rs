@@ -580,6 +580,7 @@ pub(super) fn prepare_insert(
     let prepared_details = prepare_details(state, table_schema, body, actor_id, &mut fk_checks)?;
 
     Ok(data_create_repo::PreparedInsert {
+        given: Vec::new(),
         insert_fields,
         doc_map,
         fk_checks,
@@ -973,13 +974,7 @@ fn is_generated_id_collision(e: &str, table: &str) -> bool {
     dup && pk
 }
 
-/// Whole-transaction failures that are safe to retry: an InnoDB deadlock (the server already rolled the
-/// transaction back) or a `{seq:}` scope whose first-use row could not be created because a concurrent
-/// creator won the race inside a transaction that was then rolled back.
-pub(super) fn is_retryable_tx_failure(e: &str) -> bool {
-    let m = e.to_ascii_lowercase();
-    m.contains("1213") || m.contains("deadlock") || m.contains("could not be initialised")
-}
+pub(super) use crate::nocode::repositories::is_retryable_tx_failure;
 
 #[cfg(test)]
 mod formula_value_tests {

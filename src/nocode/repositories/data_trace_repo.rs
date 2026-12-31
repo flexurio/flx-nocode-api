@@ -32,8 +32,8 @@ pub async fn perform_trace_execution(
 
     for param in table_schema.trace.parameters.iter() {
         for (key, value) in params_obj.iter() {
-            if key.contains("deleted_at") { is_deleted_at = false; }
             if param == key {
+                if key.contains("deleted_at") { is_deleted_at = false; }
                 let val_str = value.as_str().unwrap_or("");
                 if val_str.is_empty() { continue; }
                 let (column, operator, v_raw) = split_column_operator(param, &table_schema.table, val_str);
@@ -74,7 +74,7 @@ pub async fn perform_trace_execution(
     }
 
     if is_deleted_at {
-        filters.push(F::IsNull(format!("{}.deleted_at", route)));
+        filters.push(F::IsNull(format!("{}.deleted_at", table_schema.table)));
     }
     if !filters.is_empty() {
         q = q.r#where(F::And(filters));
@@ -167,7 +167,7 @@ pub async fn perform_trace_execution(
 
     match tx.raw_sql(&s_sql, compiled_params).await {
         Ok(_) => {
-            tx.commit().await.ok();
+            tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
             Ok("Data inserted".to_string())
         }
         Err(err) => {

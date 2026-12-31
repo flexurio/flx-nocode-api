@@ -218,6 +218,7 @@ pub fn code_for(status: StatusCode, msg: &str) -> &'static str {
         422 if msg.contains("foreign key") => "reference_invalid",
         422 => "unprocessable",
         424 => "not_configured",
+        428 => "version_required",
         429 => "rate_limited",
         503 => "unavailable",
         s if s >= 500 => "internal",
@@ -287,6 +288,9 @@ impl ApiError {
         }
         if msg.starts_with(guards::CONFLICT_PREFIX) {
             return plain(StatusCode::CONFLICT);
+        }
+        if msg.starts_with(guards::VERSION_REQUIRED_PREFIX) {
+            return plain(StatusCode::PRECONDITION_REQUIRED);
         }
         if msg.starts_with(guards::NOT_FOUND_PREFIX) {
             return plain(StatusCode::NOT_FOUND);

@@ -73,6 +73,17 @@ pub async fn try_increment(tx: &mut (dyn TxStore + '_), scope: &str) -> Result<O
     Ok(Some(v))
 }
 
+/// Move an existing counter up to `value`, so that a number given by hand (import) is not handed
+/// out again. Never lowers it. An unused scope needs nothing: its first use reads the table.
+pub async fn raise_to(tx: &mut (dyn TxStore + '_), scope: &str, value: i64) -> Result<()> {
+    tx.raw_execute(
+        &format!("UPDATE {t} SET {c} = ? WHERE scope = ? AND {c} < ?", t = TABLE, c = VALUE_COL),
+        vec![DbParam::I64(value), DbParam::Str(scope.to_string()), DbParam::I64(value)],
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Rename the pre-0.5.1 `last_value` column to [`VALUE_COL`] on databases
 /// where the table could be created (PostgreSQL/SQLite/MSSQL). Best effort:
 /// fails harmlessly when the table does not exist or is already migrated.

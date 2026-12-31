@@ -150,6 +150,10 @@ impl IdPattern {
 }
 
 impl ResolvedId {
+    pub fn new(prefix: String, suffix: String, width: usize) -> Self {
+        Self { prefix, suffix, width }
+    }
+
     pub fn format(&self, number: i64) -> String {
         format!("{}{:0width$}{}", self.prefix, number, self.suffix, width = self.width)
     }

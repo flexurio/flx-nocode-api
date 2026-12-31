@@ -532,6 +532,19 @@ fn lint_trigger_actions(
             }
         }
         let what = format!("action_triggers '{}' action '{}'", trigger_name, label);
+        if let Some(lines) = action.lines.as_deref()
+            && !matches!(lines.trim().to_ascii_lowercase().as_str(), "old" | "new")
+        {
+            report.error(route, format!("{} has unknown lines '{}' (expected 'new' or 'old')", what, lines));
+        }
+        if let Some(min) = action.validate.as_ref().and_then(|v| v.min.as_ref()) {
+            for (col, value) in min {
+                let text = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+                if text.trim().parse::<rust_decimal::Decimal>().is_err() {
+                    report.error(route, format!("{} validate.min of '{}' is not a number: '{}'", what, col, text));
+                }
+            }
+        }
         match action_type.as_str() {
             "email" => action.email.lint().into_iter().for_each(|e| report.error(route, format!("{} {}", what, e))),
             "webhook" => {

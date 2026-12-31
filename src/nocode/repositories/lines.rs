@@ -176,17 +176,20 @@ const RESTORE_ACTIONS: audit::SnapshotActions<'static> = audit::SnapshotActions 
 /// Undo a soft delete, in a transaction of its own. Returns the record and the other routes that
 /// changed.
 pub async fn restore(state: &AppState, schema: &TableSchema, req: Restore<'_>) -> Result<(Map<String, Value>, Vec<String>), String> {
-    let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
-    match restore_in_tx(state, &mut *tx, schema, &req).await {
-        Ok(done) => {
-            tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
-            Ok(done)
+    super::retry_tx(async || {
+        let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
+        match restore_in_tx(state, &mut *tx, schema, &req).await {
+            Ok(done) => {
+                tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
+                Ok(done)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
         }
-        Err(e) => {
-            let _ = tx.rollback().await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 async fn restore_in_tx(

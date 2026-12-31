@@ -93,18 +93,19 @@ pub const FORBIDDEN_PREFIX: &str = "Forbidden: ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DetailUpdateStrategy {
+    /// Lines keep their id. The default: other documents refer to them.
     #[default]
-    Replace,
     Upsert,
+    Replace,
     Append,
 }
 
 impl DetailUpdateStrategy {
     pub fn from_opt(raw: Option<&str>) -> Self {
         match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
-            "upsert" => Self::Upsert,
+            "replace" => Self::Replace,
             "append" => Self::Append,
-            _ => Self::Replace,
+            _ => Self::Upsert,
         }
     }
 }
@@ -1085,7 +1086,11 @@ pub(crate) async fn consume_signature(
     }
 }
 
+/// Prefix of the refusal of a change without `version` (`put.require_version`); mapped to HTTP 428.
+pub const VERSION_REQUIRED_PREFIX: &str = "Version required: ";
+
 /// Everything [`update_in_tx`] needs besides the row's schema.
+#[derive(Clone)]
 pub struct UpdateRequest<'a> {
     pub route: &'a str,
     pub id_raw: &'a str,
@@ -1123,21 +1128,24 @@ pub async fn perform_update(
     table_schema: &TableSchema,
     req: UpdateRequest<'_>,
 ) -> Result<UpdateOutcome, String> {
-    let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
-    match update_in_tx(state, &mut *tx, table_schema, req).await {
-        Ok(outcome) => {
-            tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
-            // Other replicas and later requests refuse the token without a database round-trip.
-            if let Some((jti, exp)) = &outcome.signature {
-                crate::auth::revoke_jti(jti, *exp);
+    super::retry_tx(async || {
+        let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
+        match update_in_tx(state, &mut *tx, table_schema, req.clone()).await {
+            Ok(outcome) => {
+                tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
+                // Other replicas and later requests refuse the token without a database round-trip.
+                if let Some((jti, exp)) = &outcome.signature {
+                    crate::auth::revoke_jti(jti, *exp);
+                }
+                Ok(outcome)
             }
-            Ok(outcome)
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
         }
-        Err(e) => {
-            let _ = tx.rollback().await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 /// The whole update pipeline of a route inside a transaction the caller owns: row lock, version
@@ -1213,6 +1221,14 @@ pub async fn update_in_tx(
             .and_then(json_to_i64);
         // A row that never had a version counts as 0.
         let cur = current.unwrap_or(0);
+        // GET shows a row that never had a version with `null`: sending that back names it too.
+        let named = expected.is_some() || (current.is_none() && body.get(&vc).is_some_and(Value::is_null));
+        if !named && depth == 0 && table_schema.put.require_version {
+            return Err(format!(
+                "{}send the 'version' of record {} you edited (If-Match header or '{}' in the body)",
+                VERSION_REQUIRED_PREFIX, id_raw, vc
+            ));
+        }
         if let Some(exp) = expected
             && exp != cur
         {
@@ -1433,6 +1449,9 @@ pub async fn update_in_tx(
         filter = QF::And(vec![filter, QF::Eq(vc.clone(), QV::I64(*cur))]);
     }
     
+    let trigger_lines =
+        crate::nocode::trigger_engine::snapshot_lines(&state.db_type, &mut *tx, table_schema, &old_record, id_raw, "on_update").await?;
+
     // Convert Map to json Value for DB update
     let doc_json = Value::Object(patch_fields.clone()); 
     
@@ -1527,7 +1546,7 @@ pub async fn update_in_tx(
                      new_record.insert(k.clone(), v.clone());
                  }
 
-                 let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, depth);
+                 let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, depth).with_lines(trigger_lines, false);
                  let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
                      parent_table: &table_schema.table,
                      parent_pk: id_raw,
@@ -1713,14 +1732,14 @@ mod tests {
 
     #[test]
     fn test_detail_update_strategy_parse() {
-        assert_eq!(DetailUpdateStrategy::from_opt(None), DetailUpdateStrategy::Replace);
-        assert_eq!(DetailUpdateStrategy::from_opt(Some("")), DetailUpdateStrategy::Replace);
+        assert_eq!(DetailUpdateStrategy::from_opt(None), DetailUpdateStrategy::Upsert);
+        assert_eq!(DetailUpdateStrategy::from_opt(Some("")), DetailUpdateStrategy::Upsert);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("replace")), DetailUpdateStrategy::Replace);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("upsert")), DetailUpdateStrategy::Upsert);
         assert_eq!(DetailUpdateStrategy::from_opt(Some(" UPSERT ")), DetailUpdateStrategy::Upsert);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("append")), DetailUpdateStrategy::Append);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("Append")), DetailUpdateStrategy::Append);
-        assert_eq!(DetailUpdateStrategy::from_opt(Some("unknown")), DetailUpdateStrategy::Replace);
+        assert_eq!(DetailUpdateStrategy::from_opt(Some("unknown")), DetailUpdateStrategy::Upsert);
     }
 
     #[test]

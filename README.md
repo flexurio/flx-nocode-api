@@ -708,7 +708,7 @@ Everything outside the braces is literal text, as in the trigger token `{seq:KEY
 
 ### Where the running number comes from
 
-By default the `…ID` token is computed as **`MAX(id) + 1`** for ids sharing the same prefix, inside the same transaction as the insert. You can instead fetch it from an **external endpoint** — useful when sequence numbers are owned by another service.
+By default the `…ID` token comes from the counter of its prefix in `flx_sequences`, inside the same transaction as the insert. The first use of a prefix continues after the highest number in the table. An import that brings its own numbers moves the counter up with them. You can instead fetch it from an **external endpoint** — useful when sequence numbers are owned by another service.
 
 Add `function_endpoint` (and optionally `function_endpoint_path`) to the same column:
 
@@ -738,9 +738,9 @@ Expected response shape (with the default path `data`):
 
 → produces `SO/2026/01/0001`.
 
-> **No fallback:** if the endpoint times out, returns a non‑2xx status, or the field is missing/non‑numeric, the insert is aborted with an error. Leave `function_endpoint` empty to use the built‑in `MAX(id)+1` strategy.
+> **No fallback:** if the endpoint times out, returns a non‑2xx status, or the field is missing/non‑numeric, the insert is aborted with an error. Leave `function_endpoint` empty to use the built‑in counter.
 
- Implementation: [src/nocode/repositories/data_create_repo.rs](src/nocode/repositories/data_create_repo.rs) (`fetch_next_number_from_endpoint` and `query_next_number_from_max`).
+ Implementation: [src/nocode/repositories/data_create_repo.rs](src/nocode/repositories/data_create_repo.rs) (`generate_custom_id`).
 
 ---
 
@@ -807,7 +807,7 @@ Configure one or more detail relationships inside `LOC_CONFIG/entity/<parent_rou
 | `foreign_key_column` | *(required)* | Column in the child table referencing the parent header's primary key (e.g. `"po_id"`). |
 | `parent_key_column` | `"id"` | Column on the parent table whose value is injected into child records. |
 | `columns` | `[]` | *(optional)* Column whitelist for child records. If specified, any extra keys in detail items are safely ignored. |
-| `update_strategy` | `"replace"` | Strategy on `PUT`/`PATCH /<route>/{id}`: `"replace"` (delete all existing child rows & insert new), `"upsert"` (update rows matching `id`, insert rows without `id`, and delete or keep omitted rows per `delete_missing`), or `"append"` (insert new rows only; existing rows are untouched). |
+| `update_strategy` | `"upsert"` | Strategy on `PUT`/`PATCH /<route>/{id}`: `"upsert"` (update rows matching `id`, insert rows without `id`, and delete or keep omitted rows per `delete_missing`), `"replace"` (delete all existing child rows & insert new), or `"append"` (insert new rows only; existing rows are untouched). |
 | `delete_missing` | `true` | Only applies when `update_strategy` is `"upsert"`. When `true` (default), existing child rows omitted from the payload are soft-deleted (if `del.type_delete == "soft"` and the child table has `deleted_at`) or hard-deleted. Set to `false` to leave omitted child rows untouched. |
 | `lock_with_parent` | `true` | The lines share the lock of their document: while the parent matches [`locked_when`](#111-document-immutability-lock-locked_when), they cannot be changed through `PUT /<route>/{id}` or through the child's own route. `false` turns this off. |
 | `cascade_delete` | `true` | Deleting the document deletes its lines, and theirs, in the same transaction. Lines of a soft-deleted document are soft-deleted; without a `deleted_at` column they stay. An `on_delete` of the line's own `foreign_keys[]` (`restrict`, `set null`, `cascade`) takes precedence. |
@@ -869,14 +869,14 @@ Send `PUT /<parent_route>/{id}` with the updated header fields and new/modified 
 
 | Strategy | Existing rows in the payload (with `id`) | New rows (without `id`) | Existing rows **not** in the payload | Child `id` / `created_at` preserved? | Typical use |
 |---|---|---|---|---|---|
-| `"replace"` *(default)* | Deleted, then re-inserted as new rows | Inserted | **Hard-deleted** | No, new `id` on every save | Simple documents whose lines nothing else refers to: drafts, quotations, carts |
-| `"upsert"` + `delete_missing: true` *(default)* | **UPDATE in place** | Inserted | **Soft-deleted** (`del.type_delete = "soft"` and `deleted_at` exists), otherwise hard-deleted | Yes | GxP/audited documents where the editor sends the full list: CAPA actions, affected batches, test parameters, audit items |
+| `"replace"` | Deleted, then re-inserted as new rows | Inserted | **Hard-deleted** | No, new `id` on every save | Simple documents whose lines nothing else refers to: drafts, quotations, carts |
+| `"upsert"` + `delete_missing: true` *(default strategy)* | **UPDATE in place** | Inserted | **Soft-deleted** (`del.type_delete = "soft"` and `deleted_at` exists), otherwise hard-deleted | Yes | GxP/audited documents where the editor sends the full list: CAPA actions, affected batches, test parameters, audit items |
 | `"upsert"` + `delete_missing: false` | **UPDATE in place** | Inserted | **Left untouched** | Yes | Partial edits: the client sends only the lines that changed or were added |
 | `"append"` | Not updated (treated as new inserts) | Inserted | **Left untouched** | Yes | Append-only logs: deviation notes, investigation timeline, comments, sampling records |
 
 All strategies run **inside the parent's ACID transaction**: header update, child UPDATE/INSERT/DELETE, `action_triggers` and the outbox either all commit or all roll back.
 
-#### 9.3.2 `"replace"`: delete all and re-insert (default)
+#### 9.3.2 `"replace"`: delete all and re-insert
 
 ```json
 "details": [{ "field": "items", "target_table": "transaction_purchase_order_items",
@@ -956,6 +956,17 @@ Every item in the payload is INSERTed as a new line. Existing lines are **never*
 
 - **GET** (`GET /<parent_route>` and `/{id}`) embeds only active child rows: soft-deleted lines (`deleted_at IS NOT NULL`) are hidden automatically. Embedding uses `parent_key_column` when it is set.
 - **`action_triggers` with `iterate_detail`** read the child rows from the database inside the same transaction, after the detail sync, and skip soft-deleted rows. Totals, stock movements and similar actions therefore always use the **final** rows (old lines that were kept + updated lines + new lines, minus deleted lines).
+- With **`"lines": "old"`** the loop runs over the lines as they were *before* the update. Together with the normal loop this moves only the difference:
+
+  ```json
+  { "event": "on_update", "actions": [
+      { "type": "iterate_detail", "detail_table": "do_item", "lines": "old",
+        "actions": [{ "type": "update", "target_table": "stock", "filter": { "sku": "{item.sku}" }, "set": { "qty": "qty + {item.qty}" } }] },
+      { "type": "iterate_detail", "detail_table": "do_item",
+        "actions": [{ "type": "update", "target_table": "stock", "filter": { "sku": "{item.sku}" }, "set": { "qty": "qty - {item.qty}" }, "validate": { "min": { "qty": 0 } } }] }
+  ] }
+  ```
+- In an **`on_delete`** trigger the loop runs over the lines the document had, so stock can be given back.
 - The **`PUT`/`PATCH` response** and the outbox/webhook payload contain the final rows as stored in the database (with real `id`s, `created_at`, `updated_at`), not a copy of the request.
 - The GET cache for the parent route **and** for the child `target_table` is invalidated after commit.
 - `validate` / lint reports an error for an unknown `update_strategy` value (anything other than `replace`, `upsert`, `append`, case-insensitive).
@@ -1186,7 +1197,7 @@ Add an `"action_triggers"` (or `"triggers"`) array to `LOC_CONFIG/entity/<route>
 
 | Action Type | Key Attributes | Purpose |
 |-------------|----------------|---------|
-| `iterate_detail` (or `loop_detail`) | `target_table`, `actions[]` | Queries relational detail line items matching the parent header and executes nested actions for each line item. |
+| `iterate_detail` (or `loop_detail`) | `target_table`, `foreign_key`, `lines`, `actions[]` | Queries relational detail line items matching the parent header and executes nested actions for each line item. `foreign_key` defaults to the one of the matching `details[]`. `lines: "old"` uses the lines as they were before an update; `on_delete` always uses the lines the document had. |
 | `lookup` | `target_table`, `filter`, `as`, `optional` | Queries master reference data (e.g. product catalog, currency rates) by key and injects the row attributes into the trigger evaluation context under the specified alias (e.g. `{product.cost_price}`). If `optional: false` (default) and the record is not found, the transaction aborts with an HTTP 400 error. |
 | `accumulate` | `accumulate: { "<metric>": "<expression>" }` | Evaluates arithmetic expressions per detail line and accumulates a running total in the runtime context (accessible via `{acc.<metric>}`). |
 | `update` | `target_table`, `filter`, `set`, `validate`, `atomic` | Updates records in `target_table`. Supports dynamic arithmetic (`set`), boundary validations (`validate.min`), and row-level locking (`atomic: true`). |
@@ -1356,6 +1367,8 @@ Strings inside `filter`, `set`, `values`, `rows`, and `error_message` support dy
 | `{now:FORMAT}` | Current timestamp formatted with date tokens | `{now:YYYY-MM-DD}` $\to$ `2026-09-05` |
 | `{seq:KEY:PATTERN}` or `{seq:KEY}` | Atomic running sequence number generator (e.g. `{seq:INV:INV/{YYYY}/{MM}/{0000ID}}`). Downstream steps can reuse `{seq:KEY}` to share the exact same number across documents. | `{seq:AR_INVOICE:INV/{YYYY}/{MM}/{0000ID}}` $\to$ `INV/2026/09/0001` |
 | `{token|default}` | Fallback syntax if the variable is null or absent | `{request.notes|No notes provided}` |
+
+> **Mistakes stop the transaction.** A `{calc:}` that cannot be calculated, `{parent.x}` / `{item.x}` naming a column that does not exist, a `set` that takes an empty value into a calculation, and a `validate.assert_balanced` amount that is not a number are errors: nothing is saved. Where an empty value is meant, write a fallback: `{item.qty|0}`.
 
 > **Note on Action `update`**: The `set` dictionary in `update` actions supports arithmetic modifications (`"qty": "qty - {item.qty}"`), as well as non-numeric column assignments including status transitions (`"status": "FULFILLED"`), dates (`"closed_at": "{now:YYYY-MM-DD}"`), booleans (`"is_closed": true`), and null.
 >
@@ -3203,6 +3216,15 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 
 ## 24. Security checklist
 
+### Upgrading from 0.7.0
+
+| Change | What to do |
+|--------|------------|
+| `details[]` without `update_strategy` is `upsert` | It was `replace`, which gave every line a new id on each save. Clients should send the `id` of existing lines. Lines without `id` are added and the missing ones deleted, as before, but softly where the line table has `deleted_at`: a unique index such as `(po_id, line_no)` then needs `"update_strategy": "replace"` or the `id`s. |
+| Trigger mistakes stop the transaction | A failed `{calc:}`, an unknown `{parent.x}` / `{item.x}` and an empty value in a calculation were stored as text, `NULL` or 0. Add a fallback (`{item.qty\|0}`) where empty is meant. |
+| `on_delete` loops see the lines | They found none before. Remove workarounds that gave stock back in another way, or it is given back twice. |
+| A field set to the same text in another case does not fire a trigger | `shipped` over `SHIPPED` is no change. |
+
 ### Upgrading to 0.7.0
 
 0.7.0 changes defaults that were unsafe. Check these before deploying:
@@ -3302,6 +3324,8 @@ Related behaviour changes:
 
 If an entity has an integer column named `version`, every `PUT`/`PATCH` increments it and the `UPDATE` is guarded with `AND version = <current>`. Send `If-Match: <version>` (or `version` in the body) to assert the version you read; a mismatch or a concurrent write returns `409 Conflict`. `DELETE` accepts `If-Match` or `?version=` in the same way.
 
+Without a version the last writer wins. `"put": { "require_version": true }` refuses such a request with `428` (`version_required`); recommended for documents that several people edit.
+
 ### 25.5b Safe retries (`Idempotency-Key`)
 
 Send `Idempotency-Key: <unique text>` (up to 200 characters) with `POST /<route>`. Repeating the request with the same key returns the first response and creates nothing. The same key with a different body returns `422`. Keys belong to one user and one route, and are kept for `IDEMPOTENCY_TTL_HOURS` (default 24) in `flx_idempotency`. A failed request does not use up its key. Queued creates always carry a key, so a job delivered twice is applied once.
@@ -3347,6 +3371,7 @@ Decide on `code`; `message` is for people and may change. `request_id` finds the
 | 403 | `forbidden` |
 | 404 / 405 | `not_found` / `method_not_allowed` |
 | 409 | `duplicate`, `version_conflict` (read again and retry) |
+| 428 | `version_required` (`put.require_version`) |
 | 413 | `payload_too_large` |
 | 422 | `reference_invalid`, `idempotency_mismatch`, `unprocessable` |
 | 424 | `not_configured` |

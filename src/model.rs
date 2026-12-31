@@ -132,7 +132,7 @@ pub struct DetailSchema {
     /// Optional column whitelist/mapping for the detail table
     #[serde(default)]
     pub columns: Vec<String>,
-    /// Update strategy on PUT: "replace" (default), "upsert", "append"
+    /// Update strategy on PUT: "upsert" (default), "replace", "append"
     #[serde(default)]
     pub update_strategy: Option<String>,
     /// For "upsert": delete existing child rows omitted from payload (default: true).
@@ -313,6 +313,9 @@ pub struct TriggerAction {
     /// Foreign key column in detail table pointing to parent (e.g. "sales_order_id")
     #[serde(default)]
     pub foreign_key: Option<String>,
+    /// Lines an "iterate_detail" of an update runs over: "new" (default) or "old", as they were before it
+    #[serde(default)]
+    pub lines: Option<String>,
     /// Filter condition for update (e.g. { "product_id": "{item.product_id}" })
     #[serde(default)]
     pub filter: Option<serde_json::Map<String, serde_json::Value>>,
@@ -743,6 +746,7 @@ impl Default for TableSchema {
                 pre_process: "".to_string(),
                 columns: vec![],
                 post_process: "".to_string(),
+                require_version: false,
             },
             del: OperationDelete {
                 enable_method: false,
@@ -989,6 +993,9 @@ pub struct OperationPut {
     pub columns: Vec<String>,
     #[serde(default)]
     pub post_process: String,
+    /// Refuse a change (428) that does not say which `version` of the record it is based on.
+    #[serde(default)]
+    pub require_version: bool,
 }
 
 
