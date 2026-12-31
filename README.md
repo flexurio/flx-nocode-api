@@ -577,7 +577,7 @@ Each `entity/<route>.json` deserializes into a `TableSchema` (see [src/model.rs]
 | `get` | Read pipeline (see below). |
 | `post` / `put` | Create / update behavior + hooks (see [§13](#13-hooks--validation)). Suffix a name in `columns` with `*` to make that field required — e.g. `"columns": ["name*", "phone"]`. |
 | `del` | `{ enable_method, columns, type_delete, allowed_when, pre_process, post_process }`; `type_delete` = `soft` or `hard`. `allowed_when` limits which records may be deleted (see [§11.1](#111-document-immutability-lock-locked_when)). |
-| `patch` | Stored‑procedure / parameterized op: `{ enable_method, pre_process_sp, parameters[], return_mode }`. `return_mode` = `""` / `rows` / `affected`. For partial updates by id, see `PATCH /<route>/{id}` in [§15](#15-endpoint-reference). |
+| `patch` | Stored‑procedure / parameterized op: `{ enable_method, pre_process_sp, parameters[], return_mode, touches[] }`. `return_mode` = `""` / `rows` / `affected`. `touches` names other routes whose data the procedure changes, so their cached pages are dropped. For partial updates by id, see `PATCH /<route>/{id}` in [§15](#15-endpoint-reference). |
 | `trace` | Advanced insert + select / upsert pipeline for journaling & change capture. |
 | `seed` | If `true`, registers `POST /seed/<route>` and `POST /generate/seed/<route>` for database seeding (see [§12](#12-database-seeding-seed)). |
 | `auto_generate` | If `true`, the `POST /generate/table/<route>` endpoint is exposed. |
@@ -3042,8 +3042,8 @@ When `routes.json` defines a non‑default `converter_token` mapping, JWTs are i
 
 ## 17. Import & export
 
-* **Import** — `POST /import/<route>` with a multipart file. CSV and XLSX are supported; column headers must match `post.columns`. Every row passes the same pipeline as `POST /<route>` (required fields, field rules, `allowed_fields`, foreign keys, unique indexes, initial state, generated ids, triggers, webhooks, audit trail). All rows are saved in one transaction: the first bad row cancels the import and the error names it. Rows with an `id` keep it, also when the column has a `function`; the others get the next number. With `?isqueue=true` each row becomes its own queued `POST`.
-* **Export** — `GET /export/<route>?type=csv|xlsx` returns the route's data in the requested format (defaults to CSV; falls back to CSV if XLSX generation fails). It is the same query as `GET /<route>` (filters, `?filter=`, `?search=`, `?sort=`, `get.where_clause`, joins, `allowed_fields`, `decrypt_roles`), without paging; `?limit=` is capped by `EXPORT_LIMIT_MAX`.
+* **Import** — `POST /import/<route>` with a multipart file. CSV and XLSX are supported; column headers must match `post.columns`. Every row passes the same pipeline as `POST /<route>` (required fields, field rules, `allowed_fields`, foreign keys, unique indexes, initial state, generated ids, triggers, webhooks, audit trail). All rows are saved in one transaction: a bad row cancels the import. Rows that can be refused without the database are all named in the error (up to 100), otherwise the first one. CSV may be separated by `,`, `;` or tab. A row with more or fewer cells than the header, a column that occurs twice and a file without any known column are refused; other unknown columns are listed in `data.ignored_columns`. Rows with an `id` keep it, also when the column has a `function`; the others get the next number. With `?isqueue=true` each row becomes its own queued `POST`.
+* **Export** — `GET /export/<route>?type=csv|xlsx` returns the route's data in the requested format (default CSV). It is the same query as `GET /<route>` (filters, `?filter=`, `?search=`, `?sort=`, `get.where_clause`, joins, `allowed_fields`, `decrypt_roles`), without paging. When more rows match than `EXPORT_LIMIT_DEFAULT` (10 000) it answers `400` instead of an incomplete file. With `?limit=` (at most `EXPORT_LIMIT_MAX`) you get the first rows, and the header `X-Export-Truncated: true` when there are more. In XLSX a text column stays text, also when it looks like a number.
 
 ---
 
@@ -3263,6 +3263,12 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | MCP write tools are off | Set `MCP_WRITE_TOOLS_ENABLED=true`. |
 | CSV exports write `'` before text that looks like a formula | The import removes it again. |
 | An import takes at most 50 000 rows | `IMPORT_MAX_ROWS`. |
+| An export that would be incomplete answers `400` | Pass `limit`, or raise `EXPORT_LIMIT_DEFAULT`. |
+| An import checks its columns | Fix files with double columns or rows of unequal length. |
+| Filters on text columns compare text | `code.eq=12` no longer finds `0012` on MySQL. |
+| A decimal of more than about 15 digits is a JSON string | It was a rounded number. Clients should accept both. |
+| PostgreSQL and MySQL times show fractions of a second when stored | `2026-01-31T08:00:00.123456Z`. `TIMESTAMPTZ` columns are no longer `null`. |
+| A malformed `API:` validation refuses the write | It was skipped. Check `validate_data`. |
 | Queued jobs that are refused are set aside at once | They were tried three times. See `GET /admin/queues/write/dead`. |
 | Finished jobs leave the Redis stream | `flx_write_queue_len` is the real backlog now, and so is what `WRITE_QUEUE_MAX_LEN` limits. |
 | Delivered outbox rows are removed after 30 days | `OUTBOX_KEEP_DAYS=0` keeps them. |
@@ -3329,14 +3335,15 @@ All of the following work even when `get.parameters` is empty; filters still req
 
 | Parameter | Meaning |
 |-----------|---------|
-| `?<col>.<op>=<v>` | Filter. `op` ∈ `eq` (comma list ⇒ IN), `ne`/`neq`, `lt`, `lte`, `gt`, `gte`, `in`, `nin`, `between` (`a,b`), `is` (`NULL`/`NOT NULL`), `isnull`, `notnull`, `like`/`ilike` (case-insensitive, `%v%`), `nlike`, `startswith`, `endswith`, `contains` (user `%`/`_` escaped). |
+| `?<col>.<op>=<v>` | Filter. `op` ∈ `eq` (comma list ⇒ IN; on a text column the whole value counts too, so `PT Maju, Tbk` is found), `ne`/`neq`, `lt`, `lte`, `gt`, `gte`, `in`, `nin`, `between` (`a,b`), `is` (`NULL`/`NOT NULL`), `isnull`, `notnull`, `like`/`ilike` (case-insensitive, `%v%`), `nlike`, `startswith`, `endswith`, `contains` (user `%`/`_` escaped). |
 | `?<col>->path.<op>=<v>` | JSON column filter. Declare `col->path.op` or `col->*.op`. Compiles to `->>` (Postgres), `JSON_EXTRACT` (MySQL), `json_extract` (SQLite), `JSON_VALUE` (MSSQL). |
 | `?filter=<json>` | Nested boolean groups: `{"or":[{"status.eq":"open"},{"and":[{"qty.gt":5},{"name.like":"a"}]}]}`. Max depth 5, max 50 leaves. Columns must appear in `get.parameters` with any operator. |
 | `?fields=a,b` | Client projection, intersected with `get.columns`; primary key always included. |
 | `?search=term` | ILIKE on text columns only; numeric columns use `=` when the term is numeric. |
 | `?sort=a,-b` | Multi-column sort (allow-listed). |
 | `?page=&limit=` | Offset paging (`LIMIT_DEFAULT` / `LIMIT_MAX`). |
-| `?after=<cursor>` | Keyset paging. The response header `X-Next-Cursor` carries the cursor for the next page (only on uncached responses and only when the page is full). `page` is ignored when `after` is set. Sort on real columns, not aliases. |
+| `?after=<cursor>` | Keyset paging. The response header `X-Next-Cursor` carries the cursor for the next page (only when the page is full). The primary key completes every sort order, so rows with equal or empty sort values are neither skipped nor repeated. `page` is ignored when `after` is set. Sort on real columns, not aliases. |
+| Values | Bound by the type of the column: on a text column `0012` and `true` are text. |
 | `?count=true` | Adds a `COUNT(*)` total (ignores the cursor). |
 
 ### 25.3 Column validation rules
@@ -3377,7 +3384,7 @@ Send `Idempotency-Key: <unique text>` (up to 200 characters) with `POST /<route>
 * `202 Accepted` is returned only after the job is durably added to a Redis Stream (`XADD`). `WRITE_QUEUE_FAST_ACK` is deprecated and ignored.
 * Workers read through a consumer group (`XREADGROUP`) and `XACK` after execution; entries left pending by a crashed process are claimed by another worker after `WRITE_CLAIM_IDLE_MS`. What cannot be applied is set aside: see [Queues on Redis Streams](#queues-on-redis-streams).
 * Read-cache operations against Redis are bounded by `REDIS_CACHE_TIMEOUT_MS` (default 100 ms) and the connection reconnects automatically.
-* L1 cache capacity is a byte budget (`L1_CACHE_MAX_BYTES`, default 256 MB) and is invalidated per route on writes, together with the routes that embed the table in `details[]`.
+* L1 cache capacity is a byte budget (`L1_CACHE_MAX_BYTES`, default 256 MB) and is invalidated per route on writes, together with the routes that read the table: `details[]`, joins, conditions and reports. A database view or a procedure is not followed; name the routes a `patch` procedure changes in `patch.touches`.
 * Exports: `EXPORT_LIMIT_DEFAULT`, `EXPORT_LIMIT_MAX`, `EXPORT_CONCURRENCY` (excess requests get `503` + `Retry-After`).
 
 ### 25.7 Schema migration (`migrate`)

@@ -320,8 +320,9 @@ pub fn pgrows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
                     .unwrap_or(Value::Null),
                 PgColType::Timestamp => row
                     .try_get::<Option<chrono::NaiveDateTime>, _>(idx)
+                    .or_else(|_| row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(idx).map(|v| v.map(|dt| dt.naive_utc())))
                     .map(|opt| {
-                        opt.map(|dt| Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+                        opt.map(|dt| Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.fZ").to_string()))
                             .unwrap_or(Value::Null)
                     })
                     .unwrap_or(Value::Null),

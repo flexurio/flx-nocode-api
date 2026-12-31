@@ -936,6 +936,13 @@ fn param_value(value: &InsertValue) -> Option<Value> {
     }
 }
 
+/// Rows of one `INSERT`: SQL Server takes 2100 parameters and 1000 rows, SQLite 32766 parameters,
+/// the others 65535.
+fn rows_per_insert(db_type: &str, columns: usize) -> usize {
+    let params = if db_type == "mssql" { 2000 } else { 30_000 };
+    (params / columns.max(1)).clamp(1, 1000)
+}
+
 /// Insert new lines: together, or one by one when they have lines of their own, which need the id
 /// of theirs. Returns the key and the nested lists of each row in the second case.
 pub(super) async fn insert_lines(
@@ -952,14 +959,16 @@ pub(super) async fn insert_lines(
     }
     let child = crate::registry::schema_of_table(table).filter(|_| children.iter().any(|c| !c.is_empty()));
     let Some(child) = child else {
-        let (sql, params) =
-            w.ds.preview_insert_bulk(table, columns, &rows).map_err(|e| format!("Error building bulk insert for {}: {}", table, e))?;
-        if *crate::ISDEBUG {
-            log_output("QUERY", "POST DETAIL BULK", w.route, sql.clone(), true);
-            log_output_lazy("PARAMS", "POST DETAIL BULK", w.route, || format!("{:?}", params), true);
+        for rows in rows.chunks(rows_per_insert(w.state.db_type.as_str(), columns.len())) {
+            let (sql, params) =
+                w.ds.preview_insert_bulk(table, columns, rows).map_err(|e| format!("Error building bulk insert for {}: {}", table, e))?;
+            if *crate::ISDEBUG {
+                log_output("QUERY", "POST DETAIL BULK", w.route, sql.clone(), true);
+                log_output_lazy("PARAMS", "POST DETAIL BULK", w.route, || format!("{:?}", params), true);
+            }
+            let sql = crate::database::state::rehydrate_placeholders(&sql, w.state.db_type.as_str());
+            tx.raw_sql(&sql, params).await.map_err(|e| format!("Error inserting detail items into {}: {}", table, e))?;
         }
-        let sql = crate::database::state::rehydrate_placeholders(&sql, w.state.db_type.as_str());
-        tx.raw_sql(&sql, params).await.map_err(|e| format!("Error inserting detail items into {}: {}", table, e))?;
         return Ok(Vec::new());
     };
     let key_column = child.primary_key.columns.first().map_or("id", String::as_str);

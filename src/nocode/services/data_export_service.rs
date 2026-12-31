@@ -111,11 +111,14 @@ pub async fn process_export_request(
 
     // 2. From multipart body if provided
     if let Some(mp) = multipart {
-        if let Ok(body_val) = multipart_to_json(mp, None).await {
-            if let Some(obj) = body_val.as_object() {
-                for (k, v) in obj {
-                    merged_map.insert(k.clone(), v.clone());
-                }
+        // Without its filters the file would hold every row.
+        let body_val = match multipart_to_json(mp, None).await {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::BadRequest().json(super::web_err(format!("Failed to read the form: {}", e))),
+        };
+        if let Some(obj) = body_val.as_object() {
+            for (k, v) in obj {
+                merged_map.insert(k.clone(), v.clone());
             }
         }
     }
@@ -149,15 +152,15 @@ pub async fn process_export_request(
     }
 
     // AST Params
-    let i_limit = body_json
+    let asked_limit = body_json
         .get("limit")
         .and_then(|v| match v {
             Value::Number(n) => n.as_i64().map(|i| i as i32),
             Value::String(s) => s.parse::<i32>().ok(),
             _ => None,
         })
-        .map(|v| v.clamp(1, *EXPORT_LIMIT_MAX))
-        .unwrap_or((*EXPORT_LIMIT_DEFAULT).clamp(1, *EXPORT_LIMIT_MAX));
+        .map(|v| v.clamp(1, *EXPORT_LIMIT_MAX));
+    let i_limit = asked_limit.unwrap_or((*EXPORT_LIMIT_DEFAULT).clamp(1, *EXPORT_LIMIT_MAX));
 
     // Bound concurrent exports; each one materialises its full result set.
     let _export_slot = match EXPORT_SLOTS.try_acquire() {
@@ -216,7 +219,8 @@ pub async fn process_export_request(
     if totals && let Err(e) = crate::nocode::report::check_fields(&params_map, field_filter.as_deref()) {
         return crate::error::ApiError::respond_message(&e);
     }
-    q.limit = Some(i_limit as u32);
+    // One more, to know whether the file is complete.
+    q.limit = Some(i_limit as u32 + 1);
     q.offset = None;
 
     // Execute
@@ -224,6 +228,14 @@ pub async fn process_export_request(
         Ok(r) => r,
         Err(e) => return crate::error::ApiError::respond_message(&e),
     };
+    let truncated = rows.len() > i_limit as usize;
+    if truncated && asked_limit.is_none() {
+        return HttpResponse::BadRequest().json(super::web_err(format!(
+            "More than {} rows match. Narrow the filter, or pass 'limit' (at most {}) to export the first rows",
+            i_limit, *EXPORT_LIMIT_MAX
+        )));
+    }
+    rows.truncate(i_limit as usize);
     super::decrypt_rows(&state.encrypt_key, &decrypt_columns, &mut rows);
     if let Some(allowed) = field_filter.as_ref().filter(|_| !totals) {
         let mut data = Value::Array(rows);
@@ -236,43 +248,28 @@ pub async fn process_export_request(
 
     // Transform rows: flatten nested JSON and stringified JSON into tabular columns
     let (headers, data_rows) = flatten_records_for_export(&rows);
-
+    let text_columns = text_columns(&rows);
 
     let ts = Local::now().format("%Y%m%d-%H%M%S");
     // Building a workbook/CSV for up to EXPORT_LIMIT_MAX rows is pure CPU work:
     // run it on the blocking pool so this worker keeps serving other requests.
     let want_xlsx = export_type == "xlsx";
-    let route_owned = route.to_string();
-    let built = tokio::task::spawn_blocking(move || -> (String, String, Vec<u8>) {
-        if want_xlsx {
-            match write_xlsx(&headers, &data_rows) {
-                Ok(buf) => return (
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string(),
-                    "xlsx".to_string(),
-                    buf,
-                ),
-                Err(e) => log_output(
-                    "WARN",
-                    "EXPORT",
-                    &route_owned,
-                    format!("XLSX generation failed, falling back to CSV: {}", e),
-                    true,
-                ),
-            }
-        }
-        let buf = write_csv(&headers, &data_rows).unwrap_or_default();
-        ("text/csv".to_string(), "csv".to_string(), buf)
+    let built = tokio::task::spawn_blocking(move || -> Result<(String, String, Vec<u8>), anyhow::Error> {
+        Ok(if want_xlsx {
+            let buf = write_xlsx(&headers, &data_rows, &text_columns)?;
+            ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string(), "xlsx".to_string(), buf)
+        } else {
+            ("text/csv".to_string(), "csv".to_string(), write_csv(&headers, &data_rows)?)
+        })
     })
-    .await;
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
     let (content_type, file_ext, bytes) = match built {
         Ok(t) => t,
         Err(e) => {
-            return HttpResponse::InternalServerError().json(WebResponse {
-                success: false,
-                message: format!("Export build failed: {}", e),
-                total_data: 0,
-                data: Value::Null,
-            })
+            log_output("ERROR", "EXPORT", route, format!("Export build failed: {}", e), true);
+            return HttpResponse::InternalServerError().json(super::web_err(format!("Export build failed: {}", e)));
         }
     };
 
@@ -306,6 +303,7 @@ pub async fn process_export_request(
     HttpResponse::Ok()
         .insert_header((header::CONTENT_TYPE, content_type_header))
         .insert_header((header::CONTENT_DISPOSITION, content_disp_header))
+        .insert_header(("X-Export-Truncated", if truncated { "true" } else { "false" }))
         // XLSX is already deflate-compressed; skip the Compress middleware.
         .insert_header(header::ContentEncoding::Identity)
         .body(bytes)
@@ -347,6 +345,18 @@ fn truncate_cell_str(s: &str) -> &str {
     }
 }
 
+/// Columns that hold text: a code such as `1e5` or `12345678901234567890` is not a number.
+/// Named by the part before the first dot of a header.
+fn text_columns(rows: &[Value]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (name, value) in rows.iter().filter_map(Value::as_object).flatten() {
+        if value.as_str().is_some_and(|s| !s.trim_start().starts_with(['{', '['])) && !out.contains(name) {
+            out.insert(name.clone());
+        }
+    }
+    out
+}
+
 /// Helper to parse clean numbers without corrupting strings with leading zeros (e.g. phone numbers, postal codes).
 fn try_parse_number(s: &str) -> Option<f64> {
     if s.is_empty() {
@@ -361,13 +371,14 @@ fn try_parse_number(s: &str) -> Option<f64> {
     if bytes[0] == b'+' {
         return None;
     }
-    if let Ok(i) = s.parse::<i64>() {
-        return Some(i as f64);
+    // Excel keeps 15 digits; a longer number stays exact as text.
+    if bytes.iter().filter(|b| b.is_ascii_digit()).count() > 15 {
+        return None;
     }
     s.parse::<f64>().ok().filter(|f| f.is_finite())
 }
 
-pub fn write_xlsx(headers: &[String], rows: &[Vec<String>]) -> Result<Vec<u8>, anyhow::Error> {
+pub fn write_xlsx(headers: &[String], rows: &[Vec<String>], text_columns: &HashSet<String>) -> Result<Vec<u8>, anyhow::Error> {
     use rust_xlsxwriter::{Color, Format, Workbook};
     let mut workbook = Workbook::new();
     let worksheet = workbook.add_worksheet();
@@ -375,7 +386,11 @@ pub fn write_xlsx(headers: &[String], rows: &[Vec<String>]) -> Result<Vec<u8>, a
     const MAX_EXCEL_COLS: usize = 16_384;
     const MAX_EXCEL_ROWS: u32 = 1_048_576;
 
-    let col_count = std::cmp::min(headers.len(), MAX_EXCEL_COLS);
+    if rows.len() as u32 >= MAX_EXCEL_ROWS || headers.len() > MAX_EXCEL_COLS {
+        anyhow::bail!("{} rows and {} columns do not fit into a sheet, export as CSV", rows.len(), headers.len());
+    }
+    let col_count = headers.len();
+    let is_text: Vec<bool> = headers.iter().map(|h| text_columns.contains(h.split('.').next().unwrap_or(h))).collect();
     let mut row_idx: u32 = 0;
 
     if col_count > 0 {
@@ -391,13 +406,12 @@ pub fn write_xlsx(headers: &[String], rows: &[Vec<String>]) -> Result<Vec<u8>, a
     }
 
     for r in rows.iter() {
-        if row_idx >= MAX_EXCEL_ROWS {
-            break;
-        }
         for (c, val) in r.iter().take(col_count).enumerate() {
             let col_idx = c as u16;
             if val.is_empty() {
                 worksheet.write_blank(row_idx, col_idx, &Format::new())?;
+            } else if is_text[c] {
+                worksheet.write_string(row_idx, col_idx, truncate_cell_str(val))?;
             } else if val.eq_ignore_ascii_case("true") {
                 worksheet.write_boolean(row_idx, col_idx, true)?;
             } else if val.eq_ignore_ascii_case("false") {
@@ -686,7 +700,7 @@ mod tests {
         assert!(csv_str.contains("corporate, b2b"));
 
         // Test XLSX
-        let xlsx_bytes = write_xlsx(&headers, &data_rows).expect("write_xlsx should succeed");
+        let xlsx_bytes = write_xlsx(&headers, &data_rows, &HashSet::new()).expect("write_xlsx should succeed");
         assert!(!xlsx_bytes.is_empty());
         // Verify ZIP header for XLSX
         assert_eq!(&xlsx_bytes[0..2], b"PK");
@@ -730,7 +744,7 @@ mod tests {
         let headers = vec!["id".to_string(), "payload".to_string()];
         let rows = vec![vec!["1".to_string(), huge_val]];
 
-        let xlsx_bytes = write_xlsx(&headers, &rows).expect("write_xlsx should handle huge string without error");
+        let xlsx_bytes = write_xlsx(&headers, &rows, &HashSet::new()).expect("write_xlsx should handle huge string without error");
         assert!(!xlsx_bytes.is_empty());
 
         use calamine::{Reader, Xlsx};
@@ -742,6 +756,19 @@ mod tests {
         let data_row = range.rows().nth(1).unwrap();
         let cell_str = data_row[1].to_string();
         assert_eq!(cell_str.len(), 32_767);
+    }
+
+    #[test]
+    fn text_stays_text_in_a_sheet() {
+        let rows = vec![json!({ "code": "12", "flag": "true", "price": "12345678901234567.89", "qty": 5 })];
+        let (headers, data_rows) = flatten_records_for_export(&rows);
+        let bytes = write_xlsx(&headers, &data_rows, &text_columns(&rows)).unwrap();
+        use calamine::{Data, Reader, Xlsx};
+        let mut book: Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(bytes)).unwrap();
+        let range = book.worksheet_range(&book.sheet_names()[0]).unwrap();
+        let row = range.rows().nth(1).unwrap();
+        assert_eq!(row[..3], [Data::String("12".into()), Data::String("true".into()), Data::String("12345678901234567.89".into())]);
+        assert_eq!(row[3], Data::Float(5.0));
     }
 
     #[test]
@@ -764,7 +791,7 @@ mod tests {
         let headers = vec!["is_active".to_string(), "is_deleted".to_string(), "note".to_string()];
         let rows = vec![vec!["true".to_string(), "false".to_string(), "".to_string()]];
 
-        let xlsx_bytes = write_xlsx(&headers, &rows).expect("write_xlsx should succeed with bool and empty");
+        let xlsx_bytes = write_xlsx(&headers, &rows, &HashSet::new()).expect("write_xlsx should succeed with bool and empty");
         use calamine::{Data, Reader, Xlsx};
         let cursor = std::io::Cursor::new(xlsx_bytes);
         let mut workbook: Xlsx<std::io::Cursor<Vec<u8>>> = calamine::open_workbook_from_rs(cursor).unwrap();

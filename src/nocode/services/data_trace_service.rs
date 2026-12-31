@@ -34,15 +34,9 @@ pub async fn process_trace_request(
     }
 
     // 3. Perform Trace (Insert-Select)
-    perform_trace_execution(
-        &state,
-        &table_schema,
-        &route,
-        &parameters.into_inner(),
-    ).await.map(|msg| WebResponse {
-        success: true,
-        message: msg,
-        total_data: 1,
-        data: Value::Null,
-    })
+    let message = perform_trace_execution(&state, &table_schema, &route, &parameters.into_inner()).await?;
+    let target = &table_schema.trace.insert_into;
+    let target = crate::registry::route_of_table(target).map_or_else(|| target.clone(), |(route, _)| route);
+    crate::database::state::invalidate_routes(&state, &[target]).await;
+    Ok(WebResponse { success: true, message, total_data: 1, data: Value::Null })
 }

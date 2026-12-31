@@ -1656,7 +1656,7 @@ pub async fn validate_api_formula(
     let parts: Vec<&str> = base_formula.splitn(3, ':').collect();
     // API:METHOD:URL
     if parts.len() < 3 {
-        return Ok(()); 
+        return Err(format!("Validation '{}' is not of the form API:METHOD:URL", formula));
     }
 
     let method = parts[1].to_uppercase();
@@ -1691,7 +1691,10 @@ pub async fn validate_api_formula(
                     // Operator Check Logic
                     if let Some(rule_str) = validation_rule {
                         let rule_parts: Vec<&str> = rule_str.splitn(3, ':').collect();
-                        if rule_parts.len() == 3 {
+                        if rule_parts.len() != 3 {
+                            return Err(format!("Validation rule '{}' is not of the form operator:response_path:request_variable", rule_str));
+                        }
+                        {
                             let operator = rule_parts[0];
                             let resp_path = rule_parts[1];
                             let req_path = rule_parts[2];

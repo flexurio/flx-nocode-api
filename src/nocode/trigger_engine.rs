@@ -1583,6 +1583,14 @@ fn resolve_update_set(
     Ok((update_assignments, update_params))
 }
 
+/// The cached pages of a table written directly are stale after the commit.
+fn touched_table(ctx: &TriggerContext<'_>, table: &str) {
+    if let Some(env) = ctx.env {
+        let route = crate::registry::route_of_table(table).map_or_else(|| table.to_string(), |(route, _)| route);
+        env.effects().touched_routes.push(route);
+    }
+}
+
 /// Does `expr` contain `name` as a word, outside `{…}` references to other records?
 fn mentions(expr: &str, name: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
@@ -1873,6 +1881,7 @@ fn execute_action<'a>(
                     audit_trigger_snapshot(tx, &t, &rows, &after, ctx, runtime).await?;
                 }
 
+                touched_table(ctx, target_table);
                 Ok(item_opt)
             }
 
@@ -1916,6 +1925,7 @@ fn execute_action<'a>(
 
                 trigger_insert_row(&db_type, tx, target_table, &cols, &resolved, params, ctx, runtime).await?;
 
+                touched_table(ctx, target_table);
                 Ok(item_opt)
             }
 
@@ -1993,6 +2003,7 @@ fn execute_action<'a>(
                         .map_err(|e| e.replacen("Failed to insert into", "Failed batch insert into", 1))?;
                 }
 
+                touched_table(ctx, target_table);
                 Ok(item_opt)
             }
 
@@ -2349,6 +2360,9 @@ fn execute_action<'a>(
                 tx.raw_sql(&built_sql, params)
                     .await
                     .map_err(|e| format!("Custom SQL action failed: {}", e))?;
+                if let Some(env) = ctx.env {
+                    env.effects().touched_routes.extend(crate::registry::routes_written_by(stmt));
+                }
 
                 Ok(item_opt)
             }

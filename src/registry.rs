@@ -39,6 +39,33 @@ pub struct Registry {
     /// Merged declarative cron schedules (hot-reloaded with the registry).
     pub schedules: Arc<Vec<ScheduleDef>>,
     pub oidc: Vec<crate::oidc::Provider>,
+    /// Table (lower case) -> routes whose `GET` reads it: their own, joins, conditions, reports.
+    readers: HashMap<String, Vec<String>>,
+}
+
+/// Registered tables that are named in the read query of each route.
+fn readers_of_tables(schemas: &HashMap<String, Arc<TableSchema>>) -> HashMap<String, Vec<String>> {
+    let tables: HashSet<String> = schemas.values().map(|s| s.table.to_ascii_lowercase()).collect();
+    let mut readers: HashMap<String, Vec<String>> = HashMap::new();
+    for (route, schema) in schemas {
+        let mut sql = vec![schema.table.as_str()];
+        for join in &schema.get.join_tables {
+            sql.extend([join.table.as_str(), join.logical.as_str()]);
+        }
+        sql.extend(schema.get.columns.iter().filter(|c| c.contains('(')).map(String::as_str));
+        sql.extend(schema.get.where_clause.iter().chain(&schema.get.having).map(String::as_str));
+        sql.extend(schema.report.iter().map(|r| r.sql.as_str()));
+        let words: HashSet<String> = sql
+            .iter()
+            .flat_map(|s| s.split(|c: char| !c.is_alphanumeric() && c != '_'))
+            .map(str::to_ascii_lowercase)
+            .filter(|w| tables.contains(w))
+            .collect();
+        for table in words {
+            readers.entry(table).or_default().push(route.clone());
+        }
+    }
+    readers
 }
 
 impl Registry {
@@ -55,6 +82,7 @@ impl Registry {
             fingerprints: loaded.fingerprints.clone(),
             schedules: Arc::new(loaded.schedules.clone()),
             oidc: loaded.config.oidc.clone(),
+            readers: readers_of_tables(&loaded.schemas),
         }
     }
 
@@ -126,6 +154,26 @@ pub fn routes_embedding(route: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// Other routes whose `GET` reads the table of `route`: a join, a condition, a report, or the same
+/// table under another name.
+pub fn routes_reading(route: &str) -> Vec<String> {
+    let registry = current();
+    let table = registry.schema(route).map_or_else(|| route.to_string(), |s| s.table.clone()).to_ascii_lowercase();
+    registry.readers.get(&table).into_iter().flatten().filter(|r| *r != route).cloned().collect()
+}
+
+/// Routes of the tables that `sql` writes.
+pub fn routes_written_by(sql: &str) -> Vec<String> {
+    static WRITE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:insert\s+(?:ignore\s+)?into|replace\s+into|merge\s+(?:into\s+)?|delete\s+from|truncate\s+(?:table\s+)?|update)\s*((?:[\w"`\[\]]+\.)*[\w"`\[\]]+)"#).unwrap()
+    });
+    WRITE
+        .captures_iter(sql)
+        .filter_map(|c| c[1].rsplit('.').next().map(|t| t.trim_matches(['"', '`', '[', ']']).to_string()))
+        .filter_map(|table| route_of_table(&table).map(|(route, _)| route))
+        .collect()
 }
 
 /// Routes of the lines of `schema`, and of their lines.

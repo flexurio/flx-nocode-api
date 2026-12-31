@@ -761,6 +761,7 @@ impl Default for TableSchema {
                 pre_process_sp: "".to_string(),
                 parameters: vec![],
                 return_mode: "".to_string(),
+                touches: vec![],
             },
             trace: Trace {
                 enable_method: false,
@@ -1027,6 +1028,9 @@ pub struct Patch {
     pub parameters: Vec<String>,
     #[serde(default)]
     pub return_mode: String, // "" | "rows" | "affected"
+    /// Other routes whose data the procedure changes, so their cached pages are dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
