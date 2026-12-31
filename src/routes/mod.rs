@@ -74,7 +74,7 @@ fn method_disabled(route: &str, method: &Method) -> HttpResponse {
 fn is_audit_trail_target(route: &str, schema: &TableSchema) -> bool {
     route.eq_ignore_ascii_case(crate::nocode::audit_trail::TABLE)
         || route.eq_ignore_ascii_case("audit_trail")
-        || schema.table.eq_ignore_ascii_case(crate::nocode::audit_trail::TABLE)
+        || [crate::nocode::audit_trail::TABLE, crate::nocode::audit_seal::TABLE].iter().any(|t| schema.table.eq_ignore_ascii_case(t))
 }
 
 fn audit_trail_immutable_err() -> HttpResponse {
@@ -511,7 +511,12 @@ async fn entity_seed(state: web::Data<AppState>, req: HttpRequest, path: Path<St
 
 fn is_admin(state: &AppState, req: &HttpRequest) -> bool {
     use actix_web::HttpMessage;
-    !state.require_auth || req.extensions().get::<crate::auth::Claims>().is_some_and(crate::auth::is_admin)
+    // Without logins nobody can prove to be an administrator: only this machine may.
+    let local = || {
+        let proxied = ["x-forwarded-for", "x-real-ip", "forwarded"].iter().any(|h| req.headers().contains_key(*h));
+        !proxied && req.peer_addr().is_some_and(|a| a.ip().to_canonical().is_loopback())
+    };
+    (!state.require_auth && local()) || req.extensions().get::<crate::auth::Claims>().is_some_and(crate::auth::is_admin)
 }
 
 async fn admin_reload(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
@@ -519,12 +524,15 @@ async fn admin_reload(state: web::Data<AppState>, req: HttpRequest) -> HttpRespo
         return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
     }
     match registry::reload(&state).await {
-        Ok(report) => HttpResponse::Ok().json(WebResponse {
-            success: true,
-            message: format!("Configuration reloaded (generation {})", report.generation),
-            total_data: report.routes as i32,
-            data: serde_json::to_value(report).unwrap_or(Value::Null),
-        }),
+        Ok(report) => {
+            registry::announce(&state).await;
+            HttpResponse::Ok().json(WebResponse {
+                success: true,
+                message: format!("Configuration reloaded (generation {})", report.generation),
+                total_data: report.routes as i32,
+                data: serde_json::to_value(report).unwrap_or(Value::Null),
+            })
+        }
         Err(e) => {
             log_output("ERROR", "CONFIG-RELOAD", "admin", e.clone(), true);
             json_err(actix_web::http::StatusCode::UNPROCESSABLE_ENTITY, format!("Reload rejected, previous configuration kept: {}", e))
@@ -543,8 +551,12 @@ async fn admin_migrate(state: web::Data<AppState>, req: HttpRequest, query: web:
     let dry_run = flag("dry_run") != Some(false);
     let actor = req.extensions().get::<crate::auth::Claims>().map(|c| c.id.clone()).unwrap_or_default();
     let schemas = registry::current().schemas.clone();
-    let run = crate::nocode::migrate::run(&state.db, state.db_type.as_str(), &schemas, &actor, dry_run, flag("allow_destructive") == Some(true));
-    match run.await {
+    let destructive = flag("allow_destructive") == Some(true);
+    // On a task of its own: a client that hangs up does not cut a statement short.
+    let run = tokio::spawn(async move {
+        crate::nocode::migrate::run(&state.db, state.db_type.as_str(), &schemas, &actor, dry_run, destructive).await
+    });
+    match run.await.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(report) => {
             let done = report.failed.is_none();
             let message = match (&report.failed, dry_run) {
@@ -586,8 +598,15 @@ async fn admin_list_schedules(state: web::Data<AppState>, req: HttpRequest) -> H
     if !is_admin(&state, &req) {
         return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
     }
-    let reg = registry::current();
+    let reg = registry::snapshot();
     let now_utc = chrono::Utc::now();
+    let mut last_runs = std::collections::HashMap::new();
+    for s in reg.schedules.iter() {
+        match crate::nocode::scheduler::runs(&state, Some(&s.name), 1).await {
+            Ok(rows) => last_runs.extend(rows.into_iter().next().map(|r| (s.name.clone(), r))),
+            Err(e) => return crate::error::ApiError::respond_message(&e),
+        }
+    }
     let items: Vec<Value> = reg
         .schedules
         .iter()
@@ -611,6 +630,7 @@ async fn admin_list_schedules(state: web::Data<AppState>, req: HttpRequest) -> H
                 "lock_ttl_secs": s.lock_ttl_secs,
                 "actions_count": s.actions.len(),
                 "next_run_at": next_run,
+                "last_run": last_runs.get(&s.name),
             })
         })
         .collect();
@@ -620,6 +640,23 @@ async fn admin_list_schedules(state: web::Data<AppState>, req: HttpRequest) -> H
         total_data: items.len() as i32,
         data: Value::Array(items),
     })
+}
+
+/// `GET /admin/schedules/{name}/runs?limit=50`: newest first.
+async fn admin_schedule_runs(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    path: Path<String>,
+    query: web::Query<std::collections::HashMap<String, String>>,
+) -> HttpResponse {
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    let limit = query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
+    match crate::nocode::scheduler::runs(&state, Some(&path.into_inner()), limit).await {
+        Ok(rows) => HttpResponse::Ok().json(WebResponse { success: true, message: "Runs".into(), total_data: rows.len() as i32, data: Value::Array(rows) }),
+        Err(e) => crate::error::ApiError::respond_message(&e),
+    }
 }
 
 async fn admin_run_schedule(
@@ -844,6 +881,100 @@ async fn api_key_revoke(state: web::Data<AppState>, req: HttpRequest, path: Path
     }
 }
 
+/// `GET /admin/audit/verify?from=<seal>`: does the audit trail still match its seals?
+async fn audit_verify(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    let from = query.get("from").and_then(|v| v.parse().ok()).unwrap_or(0);
+    match crate::nocode::audit_seal::verify(&state, from).await {
+        Ok(report) => envelope(if report["valid"] == true { "The audit trail matches its seals" } else { "The audit trail was changed" }, 1, report),
+        Err(e) => json_err(actix_web::http::StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    }
+}
+
+// ── Queues ────────────────────────────────────────────────────────────────────
+
+fn queue_failed(e: anyhow::Error) -> HttpResponse {
+    log_output("ERROR", "QUEUE", "admin", e.to_string(), true);
+    json_err(actix_web::http::StatusCode::SERVICE_UNAVAILABLE, "Redis does not answer")
+}
+
+fn queue_named(name: &str) -> Result<crate::nocode::stream_queue::StreamQueue, Box<HttpResponse>> {
+    crate::nocode::dead_jobs::queue(name)
+        .ok_or_else(|| json_err(actix_web::http::StatusCode::NOT_FOUND, format!("There is no queue '{}' (write, email)", name)).into())
+}
+
+fn audit_queue(req: &HttpRequest, actor: String, action: &str, queue: &str, id: Option<&str>) {
+    crate::audit::write_audit(&crate::audit::AuditEntry {
+        at: chrono::Local::now().to_rfc3339(),
+        actor_id: actor,
+        action,
+        route: queue,
+        id,
+        ip: Some(crate::helpers::get_client_ip(req).as_str()),
+    });
+}
+
+async fn queues_get(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    match crate::nocode::dead_jobs::overview().await {
+        Ok(queues) => envelope("Success", queues.len(), Value::Array(queues)),
+        Err(e) => queue_failed(e),
+    }
+}
+
+/// `GET /admin/queues/{queue}/dead?after=&limit=`
+async fn dead_list(state: web::Data<AppState>, req: HttpRequest, path: Path<String>, query: QueryMap) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    let q = match queue_named(&path) { Ok(q) => q, Err(r) => return *r };
+    let limit = query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50usize).clamp(1, 500);
+    match crate::nocode::dead_jobs::list(&q, query.get("after").map(String::as_str), limit).await {
+        Ok((jobs, next)) => {
+            let mut res = envelope("Success", jobs.len(), Value::Array(jobs));
+            if let Some(next) = next.and_then(|n| n.parse().ok()) {
+                res.headers_mut().insert(actix_web::http::header::HeaderName::from_static("x-next-cursor"), next);
+            }
+            res
+        }
+        Err(e) => queue_failed(e),
+    }
+}
+
+async fn replay_dead(req: HttpRequest, actor: String, name: &str, id: Option<&str>) -> HttpResponse {
+    let q = match queue_named(name) { Ok(q) => q, Err(r) => return *r };
+    match crate::nocode::dead_jobs::replay(&q, id).await {
+        Ok((0, 0)) if id.is_some() => json_err(actix_web::http::StatusCode::NOT_FOUND, "There is no such dead job"),
+        Ok((sent, unusable)) => {
+            audit_queue(&req, actor, "QUEUE_REPLAY", name, id);
+            let left = if unusable > 0 { format!("; {} cannot be, because they are not valid jobs", unusable) } else { String::new() };
+            envelope(&format!("{} job(s) queued again{}", sent, left), sent, Value::Null)
+        }
+        Err(e) => queue_failed(e),
+    }
+}
+
+async fn dead_replay_all(state: web::Data<AppState>, req: HttpRequest, path: Path<String>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    replay_dead(req, actor, &path, None).await
+}
+
+async fn dead_replay(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    replay_dead(req, actor, &path.0, Some(&path.1)).await
+}
+
+async fn dead_drop(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    let q = match queue_named(&path.0) { Ok(q) => q, Err(r) => return *r };
+    match crate::nocode::dead_jobs::drop_one(&q, &path.1).await {
+        Ok(true) => {
+            audit_queue(&req, actor, "QUEUE_DROP", &path.0, Some(&path.1));
+            envelope("Dead job removed", 1, Value::Null)
+        }
+        Ok(false) => json_err(actix_web::http::StatusCode::NOT_FOUND, "There is no such dead job"),
+        Err(e) => queue_failed(e),
+    }
+}
+
 // ── Metadata ──────────────────────────────────────────────────────────────────
 
 async fn meta_list(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
@@ -983,6 +1114,21 @@ async fn record_approvals(state: web::Data<AppState>, req: HttpRequest, path: Pa
 
 // ── Public registration function ──────────────────────────────────────────────
 
+/// Uploads may lie below `/static`: a browser must not guess a type, nor run the scripts of a picture.
+async fn harmless_files(
+    req: actix_web::dev::ServiceRequest,
+    next: actix_web::middleware::Next<impl actix_web::body::MessageBody>,
+) -> Result<actix_web::dev::ServiceResponse<impl actix_web::body::MessageBody>, actix_web::Error> {
+    use actix_web::http::header::{CONTENT_SECURITY_POLICY, HeaderValue, X_CONTENT_TYPE_OPTIONS};
+    let svg = req.path().to_ascii_lowercase().ends_with(".svg");
+    let mut res = next.call(req).await?;
+    res.headers_mut().insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if svg {
+        res.headers_mut().insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("script-src 'none'; sandbox"));
+    }
+    Ok(res)
+}
+
 /// Register all routes — static (core) and dynamic (nocode) — on `cfg`.
 ///
 /// Called once per Actix worker from inside `HttpServer::new(move || { ... })`.
@@ -1000,11 +1146,8 @@ pub fn configure_routes(
     {
         let static_loc = std::env::var("LOC_STATIC").unwrap_or_else(|_| "static".to_string());
         let static_files = Files::new("/static", static_loc);
-        if *ISDEBUG {
-            cfg.service(static_files.show_files_listing());
-        } else {
-            cfg.service(static_files);
-        }
+        let static_files = if *ISDEBUG { static_files.show_files_listing() } else { static_files };
+        cfg.service(web::scope("").guard(actix_web::guard::fn_guard(|ctx| matches!(ctx.head().uri.path().strip_prefix("/static"), Some(rest) if rest.is_empty() || rest.starts_with('/')))).wrap(actix_web::middleware::from_fn(harmless_files)).service(static_files));
         log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "static");
     }
 
@@ -1043,13 +1186,31 @@ pub fn configure_routes(
                     .await
                     .map(|r| r.is_ok())
                     .unwrap_or(false);
+                let redis = match state.is_cachedb {
+                    false => "off",
+                    true if crate::database::redis::answers().await => "up",
+                    true => "down",
+                };
+                // Requests are answered without Redis and without a worker, so those do not take
+                // this replica out of service. Watch `status`, or `flx_worker_up`.
+                let silent = crate::workers::silent();
+                let config_error = registry::follow_error();
+                let leaving = crate::shutdown::is_leaving();
                 let body = serde_json::json!({
-                    "status": if db_ok { "ok" } else { "degraded" },
+                    "status": match db_ok && redis != "down" && silent.is_empty() && config_error.is_none() {
+                        _ if leaving => "stopping",
+                        true => "ok",
+                        false => "degraded",
+                    },
                     "db": if db_ok { "up" } else { "down" },
+                    "redis": redis,
+                    "silent_workers": silent,
                     "db_type": state.db_type,
                     "config_generation": registry::current().generation,
+                    "config_hash": registry::current().hash,
+                    "config_error": config_error,
                 });
-                if db_ok { HttpResponse::Ok().json(body) } else { HttpResponse::ServiceUnavailable().json(body) }
+                if db_ok && !leaving { HttpResponse::Ok().json(body) } else { HttpResponse::ServiceUnavailable().json(body) }
             }
         }
     };
@@ -1087,11 +1248,18 @@ pub fn configure_routes(
     cfg.service(web::resource("/admin/config/doc/{document:.+}").route(web::get().to(config_document)));
     cfg.service(web::resource("/admin/api-keys").route(web::get().to(api_key_list)).route(web::post().to(api_key_create)));
     cfg.service(web::resource("/admin/api-keys/{id}").route(web::delete().to(api_key_revoke)));
+    cfg.service(web::resource("/admin/audit/verify").route(web::get().to(audit_verify)));
+    cfg.service(web::resource("/admin/queues").route(web::get().to(queues_get)));
+    cfg.service(web::resource("/admin/queues/{queue}/dead").route(web::get().to(dead_list)));
+    cfg.service(web::resource("/admin/queues/{queue}/dead/replay").route(web::post().to(dead_replay_all)));
+    cfg.service(web::resource("/admin/queues/{queue}/dead/{id}").route(web::delete().to(dead_drop)));
+    cfg.service(web::resource("/admin/queues/{queue}/dead/{id}/replay").route(web::post().to(dead_replay)));
     cfg.service(web::resource("/admin/outbox").route(web::get().to(admin_outbox_list)));
     cfg.service(web::resource("/admin/outbox/replay").route(web::post().to(admin_outbox_replay)));
     cfg.service(web::resource("/admin/outbox/{id}").route(web::get().to(admin_outbox_get)));
     cfg.service(web::resource("/admin/outbox/{id}/replay").route(web::post().to(admin_outbox_replay)));
     cfg.service(web::resource("/admin/schedules").route(web::get().to(admin_list_schedules)));
+    cfg.service(web::resource("/admin/schedules/{name}/runs").route(web::get().to(admin_schedule_runs)));
     cfg.service(web::resource("/admin/schedules/{name}/run").route(web::post().to(admin_run_schedule)));
     log_ep(do_log, "CORE ENDPOINT", "POST", host, &port_str, "admin/reload | admin/schedules/{name}/run");
 

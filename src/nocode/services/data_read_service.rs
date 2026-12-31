@@ -216,6 +216,8 @@ pub async fn process_get_request(
         let version = route_version(route, state.is_cachedb).await;
         // Callers who see other details share no page.
         let mut key_params = params_map.clone();
+        // These names are ours.
+        key_params.retain(|k, _| !k.starts_with("__"));
         if !details.is_empty() {
             key_params.insert("__details".to_string(), Value::String(format!("{:?}", details)));
         }

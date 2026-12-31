@@ -42,7 +42,7 @@ pub fn table_schema() -> TableSchema {
     }
 }
 
-fn sha256_hex(parts: &[&str]) -> String {
+pub(crate) fn sha256_hex(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for p in parts {
@@ -94,6 +94,12 @@ impl IdemKey {
         Ok(())
     }
 
+    /// Has a request completed with this key?
+    pub async fn is_used(&self, state: &crate::AppState) -> Result<bool, String> {
+        let q = QQ::from(TABLE).select(["request_hash"]).r#where(QF::Eq("idem_key".into(), QV::Str(self.key.clone()))).limit(1);
+        state.store.query(&q).await.map(|rows| !rows.is_empty()).map_err(|e| format!("Error executing database query: {}", e))
+    }
+
     /// Response of the request that completed with this key.
     pub async fn replay(&self, state: &crate::AppState) -> Result<Map<String, Value>, String> {
         let q = QQ::from(TABLE)
@@ -136,19 +142,23 @@ pub async fn claim(tx: &mut (dyn TxStore + '_), dialect: &str, key: &str, hash: 
 
 /// Delete expired markers every ten minutes.
 pub fn start_cleanup(state: std::sync::Arc<crate::AppState>) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-            if crate::shutdown::is_shutting_down() {
-                break;
-            }
-            let sql = crate::database::state::rehydrate_placeholders(
-                &format!("DELETE FROM {} WHERE expires_at < ?", TABLE),
-                state.db_type.as_str(),
-            );
-            let now = vec![DbParam::I64(chrono::Utc::now().timestamp())];
-            if let Err(e) = state.db.query_with_params(&sql, now).await {
-                crate::log::log_output("WARN", "IDEMPOTENCY", "cleanup", e.to_string(), true);
+    crate::workers::spawn("idempotency", std::time::Duration::from_secs(1800), move || {
+        let state = state.clone();
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                crate::workers::beat("idempotency");
+                if crate::shutdown::is_shutting_down() {
+                    break;
+                }
+                let sql = crate::database::state::rehydrate_placeholders(
+                    &format!("DELETE FROM {} WHERE expires_at < ?", TABLE),
+                    state.db_type.as_str(),
+                );
+                let now = vec![DbParam::I64(chrono::Utc::now().timestamp())];
+                if let Err(e) = state.db.query_with_params(&sql, now).await {
+                    crate::log::log_output("WARN", "IDEMPOTENCY", "cleanup", e.to_string(), true);
+                }
             }
         }
     });

@@ -834,7 +834,7 @@ fn call(name: &str, mut args: Vec<V>, scope: &dyn Scope) -> Result<V, String> {
         "sum" | "avg" => aggregate(name, &args)?,
         "count" => V::Num(Decimal::from(args.iter().filter(|v| !matches!(v, V::Null)).count())),
         "has_role" => V::Bool(scope.has_role(text(0).trim())),
-        "today" => V::Str(chrono::Local::now().format("%Y-%m-%d").to_string()),
+        "today" => V::Str(crate::clock::business_now().format("%Y-%m-%d").to_string()),
         "now" => V::Str(chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
         "concat" => V::Str(args.iter().map(V::text).collect()),
         "text" if args[0] != V::Null => V::Str(text(0)),

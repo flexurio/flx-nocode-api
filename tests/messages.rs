@@ -209,7 +209,8 @@ async fn messages_leave_with_the_commit() {
     for part in ["<a@x.id>", "<b@x.id>", "<boss@x.id>", "text/html", "p { color", "Hello Budi &lt;Co&gt;"] {
         assert!(mail.contains(part), "{part}: {mail}");
     }
-    let got = wait_for(&calls, 2).await;
+    let mut got = wait_for(&calls, 2).await;
+    got.sort(); // sent side by side
     assert!(got[0].starts_with("POST /item/a%20b ") && header(&got[0], "x-flx-event") == "item_sent", "{}", got[0]);
     assert_eq!(serde_json::from_str::<Value>(body(&got[0])).unwrap(), json!({ "sku": "a b", "tags": ["SENT"] }));
     assert!(!got[0].to_lowercase().contains("x-flx-signature"));

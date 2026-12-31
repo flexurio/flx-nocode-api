@@ -18,6 +18,9 @@ pub async fn update(
     path: web::Path<String>,
     req: HttpRequest,
 ) -> impl Responder {
+    if let Some(refusal) = crate::auth::refused_early(&state, &route, &req) {
+        return HttpResponse::Unauthorized().json(crate::nocode::services::web_err(refusal));
+    }
     let caller = {
         use actix_web::HttpMessage;
         req.extensions().get::<crate::auth::Claims>().map(|c| c.id.clone())

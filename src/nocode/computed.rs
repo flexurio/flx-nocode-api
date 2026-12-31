@@ -134,6 +134,12 @@ fn child_schema(detail: &DetailSchema) -> Option<std::sync::Arc<TableSchema>> {
 
 // ── Evaluation ────────────────────────────────────────────────────────────────
 
+/// Does a column of this type hold numbers?
+pub fn is_number_type(type_data: &str) -> bool {
+    let t = type_data.to_ascii_lowercase();
+    !is_bool_type(&t) && (t.contains("int") || t.contains("serial") || is_decimal(&t))
+}
+
 fn is_decimal(t: &str) -> bool {
     ["dec", "numeric", "money", "float", "double", "real"].iter().any(|k| t.contains(k))
 }

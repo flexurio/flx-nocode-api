@@ -183,7 +183,7 @@ pub fn mysqlrows_to_json(rows: Vec<MySqlRow>) -> Vec<Value> {
                         // Same text as SQLite returns for a DATETIME column. The old
                         // "%Y-%m-%dT%H:%M:%SZ" claimed UTC for a zone-less value and differed by
                         // backend, so clients comparing or re-sending values broke on MySQL only.
-                        Ok(Some(dt)) => Value::String(dt.format("%Y-%m-%d %H:%M:%S").to_string()),
+                        Ok(Some(dt)) => Value::String(dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()),
                         Ok(None) => Value::Null,
                         Err(e) => {
                             eprintln!(
@@ -200,7 +200,7 @@ pub fn mysqlrows_to_json(rows: Vec<MySqlRow>) -> Vec<Value> {
                         Ok(None) => Value::Null,
                         Err(_) => match row.try_get::<Option<chrono::NaiveDateTime>, _>(idx) {
                             Ok(Some(dt)) => {
-                                Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                                Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.fZ").to_string())
                             }
                             Ok(None) => Value::Null,
                             Err(e) => {

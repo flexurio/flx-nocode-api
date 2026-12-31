@@ -186,6 +186,37 @@ pub async fn run_table_generation(app_state: &web::Data<AppState>) -> anyhow::Re
     Ok(())
 }
 
+/// Create a table of the engine itself. An account without the right to create tables is fine as
+/// long as the table is there.
+pub async fn ensure_table(app_state: &web::Data<AppState>, schema: &crate::model::TableSchema) -> anyhow::Result<()> {
+    let ds = SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
+    let mut why = String::new();
+    for attempt in 0..5 {
+        let (sql_table, sql_indexes) = generate_table(&ds, schema);
+        let (ok, message) = execute_generate_table(schema.table.clone(), app_state, sql_table, sql_indexes).await;
+        if ok || app_state.db.query(&format!("SELECT 1 AS x FROM {} WHERE 1 = 0", schema.table)).await.is_ok() {
+            return Ok(());
+        }
+        why = message;
+        // Another replica may be creating it right now.
+        tokio::time::sleep(std::time::Duration::from_millis(200 << attempt)).await;
+    }
+    Err(anyhow!("could not create {}: {}", schema.table, why))
+}
+
+/// Tables that numbers, keys, approvals, the audit trail, files and messages rely on: without one
+/// of them requests would fail later, one by one.
+pub async fn ensure_system_tables(app_state: &web::Data<AppState>) -> anyhow::Result<()> {
+    use crate::nocode::{approval, audit_seal, audit_trail, config_admin, idempotency, outbox, scheduler};
+    let mut schemas = vec![idempotency::table_schema(), audit_trail::table_schema(), audit_seal::table_schema(), config_admin::table_schema(), outbox::table_schema()];
+    schemas.extend([crate::api_keys::table_schema(), crate::files::table_schema(), scheduler::runs_table_schema()]);
+    schemas.extend(approval::table_schemas());
+    for schema in &schemas {
+        ensure_table(app_state, schema).await?;
+    }
+    Ok(())
+}
+
 // ── Role seeding ──────────────────────────────────────────────────────────────
 
 // /// Spawn a background task that seeds admin roles.
@@ -215,6 +246,33 @@ pub async fn run_table_generation(app_state: &web::Data<AppState>) -> anyhow::Re
 //         }
 //     });
 // }
+
+/// Settings that are fine on a laptop and dangerous on a server.
+pub fn security_warnings(state: &AppState) -> Vec<String> {
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+    let on = |name: &str| std::env::var(name).is_ok_and(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let mut out = Vec::new();
+    if !state.require_auth {
+        out.push("REQUIRE_AUTH=false: everyone who reaches this port may read and write everything".to_string());
+    }
+    if !state.whitelist_ips.is_empty() {
+        out.push(format!("WHITE_LIST_IP: requests from {} need no token. An API key is safer", state.whitelist_ips.join(", ")));
+    }
+    if state.converter_token != crate::auth::ClaimsConverter::default() {
+        if on("CONVERTER_JWT_INSECURE_SKIP_VERIFY") {
+            out.push("CONVERTER_JWT_INSECURE_SKIP_VERIFY=true: the signature of tokens is not checked".to_string());
+        } else if !set("CONVERTER_JWT_AUDIENCE") {
+            out.push("CONVERTER_JWT_AUDIENCE is not set: tokens the issuer made for other applications are accepted".to_string());
+        }
+        if on("CONVERTER_SKIP_RULES") {
+            out.push("CONVERTER_SKIP_RULES=true: rules.json does not apply to tokens of the external issuer".to_string());
+        }
+    }
+    if on("ALLOW_ANY_ORIGINS") && !set("CORS_ALLOW_ORIGINS") {
+        out.push("ALLOW_ANY_ORIGINS=true without CORS_ALLOW_ORIGINS: pages of every site may call the API".to_string());
+    }
+    out
+}
 
 /// Refuse keys an attacker could guess: signing tokens with a published example
 /// value lets anyone log in as anyone.

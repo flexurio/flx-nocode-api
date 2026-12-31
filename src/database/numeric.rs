@@ -3,9 +3,8 @@
 use serde_json::Value;
 
 /// DECIMAL/NUMERIC -> JSON number: integral values within i64 stay integers, others
-/// become the f64 nearest to the decimal text (so `98.79` serializes as `98.79`,
-/// exact up to 15 significant digits). A value f64 cannot represent finitely falls
-/// back to its exact string.
+/// become a JSON number that reads back as the same decimal (`98.79`). One with more digits
+/// than a double holds (about 15) becomes its exact text instead of a rounded number.
 pub(crate) fn decimal_to_json(d: rust_decimal::Decimal) -> Value {
     use rust_decimal::prelude::ToPrimitive;
     let n = d.normalize();
@@ -16,12 +15,13 @@ pub(crate) fn decimal_to_json(d: rust_decimal::Decimal) -> Value {
     }
     // Parse the decimal text rather than `to_f64()`: correctly rounded, so the
     // shortest JSON repr is the stored value itself.
-    n.to_string()
-        .parse::<f64>()
+    let text = n.to_string();
+    text.parse::<f64>()
         .ok()
+        .filter(|_| fits_f64(&text))
         .and_then(serde_json::Number::from_f64)
         .map(Value::Number)
-        .unwrap_or_else(|| Value::String(d.to_string()))
+        .unwrap_or(Value::String(text))
 }
 
 /// Can an f64 hold `raw` without changing its value? DECIMAL text beyond 15 digits may not fit
@@ -74,6 +74,7 @@ mod tests {
         assert_eq!(decimal_to_json(Decimal::from_str("1.0000").unwrap()), json!(1));
         assert_eq!(decimal_to_json(Decimal::from_str("0").unwrap()), json!(0));
         assert_eq!(decimal_to_json(Decimal::from_str("-3.5").unwrap()), json!(-3.5));
+        assert_eq!(decimal_to_json(Decimal::from_str("12345678901234567.89").unwrap()), json!("12345678901234567.89"));
     }
 
     #[test]

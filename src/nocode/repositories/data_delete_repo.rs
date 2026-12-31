@@ -93,17 +93,20 @@ pub struct DeleteRequest<'a> {
 
 /// Delete one record in a transaction of its own. Returns the other routes that changed.
 pub async fn perform_delete(state: &AppState, table_schema: &TableSchema, req: DeleteRequest<'_>) -> Result<Vec<String>, String> {
-    let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
-    match delete_in_tx(state, &mut *tx, table_schema, req).await {
-        Ok(touched) => {
-            tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
-            Ok(touched)
+    super::retry_tx(async || {
+        let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
+        match delete_in_tx(state, &mut *tx, table_schema, req).await {
+            Ok(touched) => {
+                tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
+                Ok(touched)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
         }
-        Err(e) => {
-            let _ = tx.rollback().await;
-            Err(e)
-        }
-    }
+    })
+    .await
 }
 
 /// `DELETE /<route>/{id}` inside a transaction the caller owns, and rolls back on `Err`.
@@ -197,6 +200,7 @@ pub async fn delete_in_tx(
     // locked document stay as well.
     check_expected_version(table_schema, &old_record, id_raw, expected_version)?;
     check_delete_allowed(table_schema, &old_record)?;
+    crate::nocode::period_lock::check(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record]).await?;
     crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record]).await?;
 
     if table_schema.del.pre_process.contains("SQL:") {
@@ -208,6 +212,10 @@ pub async fn delete_in_tx(
     // CPOB audit trail: before-images of audited child rows touched by FK cascades
     // (taken before the parent DELETE so DB-level ON DELETE CASCADE is covered too).
     let cascade_snapshots = crate::nocode::audit_trail::snapshot_fk_cascade(&mut *tx, route, ref_fks, id_raw).await?;
+
+    // `on_delete` triggers loop over the lines the document had; by then they are gone.
+    let trigger_lines =
+        crate::nocode::trigger_engine::snapshot_lines(&state.db_type, &mut *tx, table_schema, &old_record, id_raw, "on_delete").await?;
 
     // The lines go before a document that is really deleted (foreign keys of the database), and
     // after one that is only marked: they take over its `deleted_at`.
@@ -260,7 +268,7 @@ pub async fn delete_in_tx(
     let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
     if !table_schema.action_triggers.is_empty() {
         let empty_new = serde_json::Map::new();
-        let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, depth);
+        let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, depth).with_lines(trigger_lines, true);
         let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
             parent_table: &table_schema.table,
             parent_pk: id_raw,

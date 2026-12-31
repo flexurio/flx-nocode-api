@@ -1,4 +1,5 @@
-//! `details[].lock_with_parent`: the lines of a document locked by `locked_when` are locked too,
+//! `details[].lock_with_parent`: the lines of a document locked by `locked_when`, or by its
+//! `period_lock`, are locked too,
 //! whether they are written through the document or through their own route.
 
 use serde_json::{Map, Value};
@@ -10,6 +11,11 @@ use crate::storage::traits::TxStore;
 
 fn applies(parent: &TableSchema, detail: &DetailSchema) -> bool {
     detail.lock_with_parent != Some(false) && !parent.locked_when.is_empty() && !detail.foreign_key_column.is_empty()
+}
+
+/// Does the period of the document decide about its lines?
+fn dated(parent: &TableSchema, detail: &DetailSchema) -> bool {
+    !detail.foreign_key_column.is_empty() && parent.period_lock.as_ref().is_some_and(|l| !l.except_columns.contains(&detail.field))
 }
 
 /// `Err` when `record` is locked and the deciding rule does not list the detail field in
@@ -47,7 +53,7 @@ pub async fn check_owners(
         .schemas
         .values()
         .flat_map(|p| p.details.iter().map(move |d| (p.as_ref(), d)))
-        .filter(|(p, d)| applies(p, d) && d.target_table.eq_ignore_ascii_case(&child.table))
+        .filter(|(p, d)| (applies(p, d) || dated(p, d)) && d.target_table.eq_ignore_ascii_case(&child.table))
         .collect();
     // Same lock order in every transaction.
     owners.sort_by(|a, b| (&a.0.table, &a.1.field).cmp(&(&b.0.table, &b.1.field)));
@@ -67,6 +73,9 @@ pub async fn check_owners(
                 .map_err(|e| format!("Error executing database query: {}", e))?;
             for row in rows.iter().filter_map(Value::as_object) {
                 check(parent, detail, row).map_err(|e| format!("{}{}", BAD_REQUEST_PREFIX, e))?;
+                if dated(parent, detail) {
+                    crate::nocode::period_lock::check(&mut *tx, dialect, parent, &[row]).await?;
+                }
             }
         }
     }

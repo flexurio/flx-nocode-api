@@ -137,7 +137,7 @@ async fn tokens_of_a_provider() {
 
     let now = chrono::Utc::now().timestamp();
     let with = |extra: Value| {
-        let mut claims = json!({ "iss": people, "aud": "erp", "sub": "u-1", "exp": now + 600, "iat": now, "email": "ani@example.com", "realm_access": { "roles": ["erp-admins", "admin"] } });
+        let mut claims = json!({ "iss": people, "aud": "erp", "sub": "u-1", "exp": now + 600, "iat": now, "email": "ani@example.com", "email_verified": true, "realm_access": { "roles": ["erp-admins", "admin"] } });
         common::merge(&mut claims, extra);
         claims
     };
@@ -155,6 +155,7 @@ async fn tokens_of_a_provider() {
     for (why, token) in [
         ("account", signed(0, &with(json!({ "email": "eve@example.com" })))),
         ("verified", signed(0, &with(json!({ "email_verified": false })))),
+        ("not said to be verified", signed(0, &with(json!({ "email_verified": null })))),
         ("audience", signed(0, &with(json!({ "aud": "shop" })))),
         ("expired", signed(0, &with(json!({ "exp": now - 600 })))),
         ("unknown key", signed(1, &with(json!({})))),

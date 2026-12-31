@@ -22,12 +22,12 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=builder /app/target/release/flx-nocode-api /app/flx-nocode-api
-RUN mkdir -p /app/static /app/files /app/config /app/seed && chown -R app:app /app
+RUN mkdir -p /app/static /app/files /app/config /app/seed /app/audit && chown -R app:app /app
 USER app
 
 ENV PORT=8080
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
+  CMD curl -fsS "http://127.0.0.1:${PORT}/livez" || exit 1
 
 CMD ["/app/flx-nocode-api"]

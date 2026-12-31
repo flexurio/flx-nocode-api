@@ -159,7 +159,7 @@ impl McpConfig {
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(200),
-            write_tools: env_bool("MCP_WRITE_TOOLS_ENABLED", true),
+            write_tools: env_bool("MCP_WRITE_TOOLS_ENABLED", false),
             resource_url,
             authorization_servers: env_list("MCP_OAUTH_AUTHORIZATION_SERVERS"),
             scopes_supported: env_list("MCP_OAUTH_SCOPES"),

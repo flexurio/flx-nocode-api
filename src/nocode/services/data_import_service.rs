@@ -15,22 +15,38 @@ use crate::model::{TableSchema, WebResponse};
 use crate::nocode::repositories::data_create_repo;
 use crate::nocode::repositories::data_update_repo::BAD_REQUEST_PREFIX;
 
+/// Column names of a file: a name that occurs twice would silently win over the first.
+fn check_headers(headers: &[String]) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    match headers.iter().find(|h| !h.is_empty() && !seen.insert(h.as_str())) {
+        Some(h) => anyhow::bail!("column '{}' occurs more than once", h),
+        None if seen.is_empty() => anyhow::bail!("the first row holds no column names"),
+        None => Ok(()),
+    }
+}
+
 fn parse_csv(bytes: Vec<u8>) -> anyhow::Result<Vec<Map<String, Value>>> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .from_reader(std::io::Cursor::new(bytes));
-    // header validation omitted for brevity or can be re-added
-    // basic row parsing:
-    let headers = rdr.headers()?.clone();
+    // Excel writes `;` where the comma is the decimal sign.
+    let first_line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+    let count = |sep: u8| first_line.iter().filter(|b| **b == sep).count();
+    let delimiter = (*b",;\t").into_iter().rev().max_by_key(|sep| count(*sep)).unwrap_or(b',');
+    // A row with more or fewer cells than the header has its values in the wrong columns.
+    let mut rdr = csv::ReaderBuilder::new().delimiter(delimiter).from_reader(std::io::Cursor::new(bytes));
+    let headers: Vec<String> = rdr.headers()?.iter().map(|h| h.trim().to_string()).collect();
+    check_headers(&headers)?;
     let mut rows: Vec<Map<String, Value>> = Vec::new();
-    for result in rdr.records() {
-        let rec = result?;
-        let mut map = Map::new();
-        for (i, field) in rec.iter().enumerate() {
-            if let Some(h) = headers.get(i) {
-                map.insert(h.trim().to_string(), Value::String(field.to_string()));
+    for (i, result) in rdr.records().enumerate() {
+        let rec = result.map_err(|e| match e.kind() {
+            csv::ErrorKind::UnequalLengths { expected_len, len, .. } => {
+                anyhow::anyhow!("row {} has {} cells, the header has {}", i + 1, len, expected_len)
             }
+            _ => anyhow::anyhow!("row {}: {}", i + 1, e),
+        })?;
+        let mut map = Map::new();
+        for (h, field) in headers.iter().zip(rec.iter()).filter(|(h, _)| !h.is_empty()) {
+            // Our own export marks text that looks like a formula.
+            let text = field.strip_prefix('\'').filter(|t| t.starts_with(super::FORMULA_START)).unwrap_or(field);
+            map.insert(h.clone(), Value::String(text.to_string()));
         }
         rows.push(map);
     }
@@ -62,11 +78,12 @@ fn parse_xlsx(bytes: Vec<u8>) -> anyhow::Result<Vec<Map<String, Value>>> {
                 .iter()
                 .map(|c| c.to_string().trim().to_string())
                 .collect();
+            check_headers(&headers)?;
             continue;
         }
         let mut map: serde_json::Map<String, Value> = serde_json::Map::new();
         for (j, cell) in row.iter().enumerate() {
-            if let Some(h) = headers.get(j) {
+            if let Some(h) = headers.get(j).filter(|h| !h.is_empty()) {
                 let val = match cell {
                     calamine::Data::Empty => Value::Null,
                     calamine::Data::String(s) => Value::String(s.clone()),
@@ -86,7 +103,10 @@ fn parse_xlsx(bytes: Vec<u8>) -> anyhow::Result<Vec<Map<String, Value>>> {
                 map.insert(h.clone(), val);
             }
         }
-        rows_list.push(map);
+        // Rows that were only formatted are not data.
+        if map.values().any(|v| !v.is_null()) {
+            rows_list.push(map);
+        }
     }
     Ok(rows_list)
 }
@@ -187,6 +207,9 @@ pub async fn process_import_request(
                     total_data: 0,
                     data: Value::Null,
                 })?;
+                if field_value.len() + data.len() > 64 * 1024 || additional_columns.len() >= 200 {
+                    return Err(web_err(format!("Field '{}' is too large, or there are too many fields", name)));
+                }
                 field_value.push_str(&String::from_utf8_lossy(&data));
             }
             additional_columns.insert(name.to_string(), json!(field_value));
@@ -250,8 +273,25 @@ pub async fn process_import_request(
         });
     }
 
+    // All rows are one transaction: a file without end would hold its locks without end.
+    static MAX_ROWS: once_cell::sync::Lazy<usize> =
+        once_cell::sync::Lazy::new(|| std::env::var("IMPORT_MAX_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(50_000));
+    if rows.len() > *MAX_ROWS {
+        return Err(web_err(format!("The file has {} rows, at most {} are accepted (IMPORT_MAX_ROWS)", rows.len(), *MAX_ROWS)));
+    }
+
+    // Columns that nothing reads are named in the answer; a file without any known one is refused.
+    let known = |name: &str| table_schema.columns.iter().any(|c| c.name == name) || table_schema.details.iter().any(|d| d.field == name);
+    let names: std::collections::BTreeSet<&String> = rows.iter().take(1).flat_map(Map::keys).collect();
+    let ignored: Vec<String> = names.iter().filter(|n| !known(n)).map(|n| n.to_string()).collect();
+    if !table_schema.columns.is_empty() && ignored.len() == names.len() {
+        return Err(web_err(format!("No column of the file belongs to '{}': {}", route, ignored.join(", "))));
+    }
+
     // 6. One POST body per row: multipart fields override the file, empty cells count as absent.
     let empty = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+    const MAX_ERRORS: usize = 100;
+    let mut refused: Vec<String> = Vec::new();
     let mut bodies: Vec<Value> = Vec::with_capacity(rows.len());
     let allowed = if anonymous { None } else { create_access_fields(&claims, &route, &req) };
     for (i, mut row) in rows.into_iter().enumerate() {
@@ -261,10 +301,39 @@ pub async fn process_import_request(
             crate::auth::enforce_fields_on(allowed, &Value::Object(row.clone()))
                 .map_err(|e| web_err(format!("Forbidden: row {}: {}", i + 1, e)))?;
         }
-        enforce_initial_state(&table_schema, &mut row).map_err(|e| web_err(format!("Row {}: {}", i + 1, e)))?;
+        if let Err(e) = enforce_initial_state(&table_schema, &mut row) {
+            refused.push(format!("Row {}: {}", i + 1, e));
+        }
         bodies.push(Value::Object(row));
     }
     let total = bodies.len() as i32;
+
+    // What can be known without the database is reported for every row at once.
+    let actor_id = Some(claims.id.as_str()).filter(|s| !s.is_empty());
+    let scope = crate::nocode::row_scope::WriteScope::of(
+        &state,
+        &table_schema,
+        (!anonymous).then_some(&claims),
+        &[(req.path(), req.method().as_str()), (&format!("/{}", route), "POST")],
+    );
+    for (i, body) in bodies.iter().enumerate() {
+        if refused.len() >= MAX_ERRORS {
+            break;
+        }
+        let mut body = body.clone();
+        scope.fill(&mut body);
+        if let Err(e) = prepare_insert(&state, &table_schema, &route, &mut body, actor_id, (!anonymous).then_some(&claims)) {
+            refused.push(format!("Row {}: {}", i + 1, e.message.strip_prefix(BAD_REQUEST_PREFIX).unwrap_or(&e.message)));
+        }
+    }
+    match refused.len() {
+        0 => {}
+        1 => return Err(web_err(refused.remove(0))),
+        n => {
+            let more = if n >= MAX_ERRORS { "At least " } else { "" };
+            return Err(web_err(format!("{}{} rows are refused. {}", more, n, refused.join("; "))));
+        }
+    }
 
     // 7. Queue: every row becomes the job a `POST /<route>?isqueue=true` would have been.
     let isqueue = parameters
@@ -320,14 +389,8 @@ pub async fn process_import_request(
             request_id: request_id.as_deref(),
         },
         depth: 0,
-        scope: crate::nocode::row_scope::WriteScope::of(
-            &state,
-            &table_schema,
-            (!anonymous).then_some(&claims),
-            &[(req.path(), req.method().as_str()), (&format!("/{}", route), "POST")],
-        ),
+        scope,
     };
-    let actor_id = Some(claims.id.as_str()).filter(|s| !s.is_empty());
     let mut attempt = 0u32;
     let touched = loop {
         attempt += 1;
@@ -355,7 +418,7 @@ pub async fn process_import_request(
         success: true,
         message: format!("Imported {} rows", total),
         total_data: total,
-        data: Value::Null,
+        data: if ignored.is_empty() { Value::Null } else { json!({ "ignored_columns": ignored }) },
     })
 }
 
@@ -374,6 +437,9 @@ async fn import_rows(
     };
     for (i, body) in bodies.iter().enumerate() {
         crate::files::check_body(state, route, table_schema, body).await.map_err(|e| at_row(i, e))?;
+        crate::nocode::validate::validate_api_formula(&table_schema.post.validate_data, body, insert_req.auth_token, insert_req.claims)
+            .await
+            .map_err(|e| at_row(i, e))?;
     }
     let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
     let mut touched: Vec<String> = Vec::new();
@@ -383,6 +449,7 @@ async fn import_rows(
         let inserted = match prepare_insert(state, table_schema, route, &mut body, actor_id, insert_req.claims) {
             Ok(mut prepared) => {
                 prepared.keep_given(&body);
+                prepared.api_checked = true;
                 data_create_repo::insert_in_tx(state, &mut *tx, table_schema, &body, prepared, insert_req).await
             }
             Err(e) => Err(e.message),
@@ -403,4 +470,20 @@ async fn import_rows(
     }
     tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
     Ok(touched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_csv_is_read_only_when_its_columns_are_certain() {
+        let read = |s: &str| parse_csv(s.as_bytes().to_vec()).map(Value::from).map_err(|e| e.to_string());
+        assert_eq!(read("\u{feff}code,name\n0012,\"A, B\"\n").unwrap(), json!([{ "code": "0012", "name": "A, B" }]));
+        assert_eq!(read("code;price\nA;1,5\n").unwrap(), json!([{ "code": "A", "price": "1,5" }]));
+        assert_eq!(read("code\nA\n").unwrap(), json!([{ "code": "A" }]));
+        assert_eq!(read("code,name\nA,b,c\n").unwrap_err(), "row 1 has 3 cells, the header has 2");
+        assert!(read("code,name,code\nA,b,c\n").unwrap_err().contains("'code' occurs more than once"));
+        assert!(read(",\n1,2\n").unwrap_err().contains("no column names"));
+    }
 }

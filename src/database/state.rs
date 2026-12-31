@@ -119,15 +119,17 @@ impl CachedPage {
 /// parameters such as `redis`.
 pub fn build_cache_key(route: &str, version: u64, params: &serde_json::Map<String, Value>) -> String {
     let prefix = crate::database::redis::build_key_prefix("c2", route);
-    let mut keys: Vec<String> = params.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-    keys.sort();
-    let mut key = String::with_capacity(prefix.len() + 16 + keys.iter().map(|k| k.len() + 1).sum::<usize>());
+    let mut pairs: Vec<(&String, &Value)> = params.iter().collect();
+    pairs.sort_by_key(|(k, _)| *k);
+    // As JSON: a name or value that contains a separator cannot pass for another parameter.
+    let pairs = serde_json::to_string(&pairs).unwrap_or_default();
+    let mut key = String::with_capacity(prefix.len() + 16 + pairs.len());
     key.push_str(&prefix);
     key.push_str(":v");
     key.push_str(&version.to_string());
-    if !keys.is_empty() {
+    if !params.is_empty() {
         key.push(':');
-        key.push_str(&keys.join("&"));
+        key.push_str(&pairs);
     }
     key
 }
@@ -150,6 +152,9 @@ async fn announce(state: &AppState, route: &str, action: &str, id: Option<&str>)
     for parent in crate::registry::routes_embedding(route) {
         crate::database::redis::bump_route_version(&parent, state.is_cachedb).await;
         crate::nocode::events::publish(state, &parent, "change", None);
+    }
+    for reader in crate::registry::routes_reading(route) {
+        crate::database::redis::bump_route_version(&reader, state.is_cachedb).await;
     }
 }
 

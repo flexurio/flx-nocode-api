@@ -223,6 +223,12 @@ pub fn is_enabled(schema: &TableSchema) -> bool {
     schema.audit_trail.as_ref().map(|a| a.enabled).unwrap_or(false)
 }
 
+/// `AUDIT_TRAIL_DEFAULT=true`: entities without an `audit_trail` of their own have one.
+pub fn default_config() -> Option<crate::model::AuditTrailConfig> {
+    let on = std::env::var("AUDIT_TRAIL_DEFAULT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    on.then(|| crate::model::AuditTrailConfig { enabled: true, ..Default::default() })
+}
+
 /// Serialize a JSON column value into the text representation stored in
 /// `old_value` / `new_value` (`None` → SQL `NULL`).
 pub fn value_to_audit_text(v: Option<&Value>) -> Option<String> {
@@ -441,34 +447,44 @@ pub fn check_require_reason_on_patch(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn insert_row_in_tx(
+/// One row to write: column, old and new value.
+type AuditRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+
+/// Columns whose values are nobody's business; that they changed is recorded.
+fn is_secret(column: &str) -> bool {
+    let c = column.to_ascii_lowercase();
+    ["password", "secret", "token", "api_key"].iter().any(|s| c == *s || c.ends_with(&format!("_{}", s)))
+}
+
+/// Write `rows` of one record, many per statement.
+async fn insert_rows_in_tx(
     tx: &mut (dyn TxStore + '_),
     entity: &str,
     table_name: &str,
     record_id: &str,
-    column_name: &str,
-    old_value: Option<&str>,
-    new_value: Option<&str>,
+    rows: &[AuditRow<'_>],
     ctx: &AuditContext<'_>,
     at: &str,
 ) -> anyhow::Result<()> {
-    let doc = json!({
-        "entity": entity,
-        "table_name": table_name,
-        "record_id": record_id,
-        "action": ctx.action,
-        "column_name": column_name,
-        "old_value": old_value,
-        "new_value": new_value,
-        "actor_id": ctx.actor_id,
-        "actor_custom": ctx.actor_custom,
-        "reason": ctx.reason,
-        "request_id": ctx.request_id,
-        "at": at,
+    const HIDDEN: &str = "***";
+    let docs = rows.iter().map(|(column, old, new)| {
+        let shown = |v: Option<&str>| v.map(|v| if is_secret(column) { HIDDEN.to_string() } else { v.to_string() });
+        json!({
+            "entity": entity,
+            "table_name": table_name,
+            "record_id": record_id,
+            "action": ctx.action,
+            "column_name": column,
+            "old_value": shown(*old),
+            "new_value": shown(*new),
+            "actor_id": ctx.actor_id,
+            "actor_custom": ctx.actor_custom,
+            "reason": ctx.reason,
+            "request_id": ctx.request_id,
+            "at": at,
+        })
     });
-    tx.insert(TABLE, doc).await?;
-    Ok(())
+    tx.insert_all(TABLE, docs.collect()).await
 }
 
 /// Insert one `flx_audit_trail` row per changed column inside `tx`.
@@ -484,20 +500,9 @@ pub async fn record_update_in_tx(
         return Ok(0);
     }
     let at = now_iso();
-    for ch in changes {
-        insert_row_in_tx(
-            tx,
-            route,
-            &schema.table,
-            record_id,
-            &ch.column_name,
-            ch.old_value.as_deref(),
-            ch.new_value.as_deref(),
-            ctx,
-            &at,
-        )
-        .await?;
-    }
+    let rows: Vec<AuditRow<'_>> =
+        changes.iter().map(|ch| (ch.column_name.as_str(), ch.old_value.as_deref(), ch.new_value.as_deref())).collect();
+    insert_rows_in_tx(tx, route, &schema.table, record_id, &rows, ctx, &at).await?;
     Ok(changes.len())
 }
 
@@ -531,18 +536,9 @@ pub async fn record_signature_in_tx(
         reason: Some(combined_reason.as_str()),
         request_id,
     };
-    insert_row_in_tx(
-        tx,
-        route,
-        &schema.table,
-        record_id,
-        field,
-        if old_status.is_empty() { None } else { Some(old_status) },
-        if new_status.is_empty() { None } else { Some(new_status) },
-        &sig_ctx,
-        at,
-    )
-    .await
+    let given = |s: &'_ str| !s.is_empty();
+    let row = (field, Some(old_status).filter(|s| given(s)), Some(new_status).filter(|s| given(s)));
+    insert_rows_in_tx(tx, route, &schema.table, record_id, &[row], &sig_ctx, at).await
 }
 
 /// Insert `flx_audit_trail` rows for a newly created record (`POST`) inside `tx`.
@@ -564,29 +560,11 @@ pub async fn record_create_in_tx(
     };
 
     let at = now_iso();
-    let mut written = 0usize;
-    for col in cols {
-        let Some(new_val) = new_record.get(&col) else {
-            continue;
-        };
-        let Some(new_str) = value_to_audit_text(Some(new_val)) else {
-            continue;
-        };
-        insert_row_in_tx(
-            tx,
-            route,
-            &schema.table,
-            record_id,
-            &col,
-            None,
-            Some(&new_str),
-            ctx,
-            &at,
-        )
-        .await?;
-        written += 1;
-    }
-    Ok(written)
+    let values: Vec<(&String, String)> =
+        cols.iter().filter_map(|c| Some((c, value_to_audit_text(new_record.get(c))?))).collect();
+    let rows: Vec<AuditRow<'_>> = values.iter().map(|(c, v)| (c.as_str(), None, Some(v.as_str()))).collect();
+    insert_rows_in_tx(tx, route, &schema.table, record_id, &rows, ctx, &at).await?;
+    Ok(rows.len())
 }
 
 /// Insert `flx_audit_trail` rows for a deleted record (`DELETE`) inside `tx`.
@@ -608,44 +586,14 @@ pub async fn record_delete_in_tx(
     };
 
     let at = now_iso();
-    let mut written = 0usize;
-    for col in cols {
-        let Some(old_val) = old_record.get(&col) else {
-            continue;
-        };
-        let Some(old_str) = value_to_audit_text(Some(old_val)) else {
-            continue;
-        };
-        insert_row_in_tx(
-            tx,
-            route,
-            &schema.table,
-            record_id,
-            &col,
-            Some(&old_str),
-            None,
-            ctx,
-            &at,
-        )
-        .await?;
-        written += 1;
+    let values: Vec<(&String, String)> =
+        cols.iter().filter_map(|c| Some((c, value_to_audit_text(old_record.get(c))?))).collect();
+    let mut rows: Vec<AuditRow<'_>> = values.iter().map(|(c, v)| (c.as_str(), Some(v.as_str()), None)).collect();
+    if rows.is_empty() {
+        rows.push(("*", None, None));
     }
-    if written == 0 {
-        insert_row_in_tx(
-            tx,
-            route,
-            &schema.table,
-            record_id,
-            "*",
-            None,
-            None,
-            ctx,
-            &at,
-        )
-        .await?;
-        written = 1;
-    }
-    Ok(written)
+    insert_rows_in_tx(tx, route, &schema.table, record_id, &rows, ctx, &at).await?;
+    Ok(rows.len())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -682,6 +630,11 @@ pub const CASCADE_ACTIONS: SnapshotActions<'static> =
 /// Resolve the audited entity for a physical table (or route) name. Returns
 /// `None` when no registered entity maps to it or its audit trail is disabled.
 pub fn audit_target_for_table(table: &str) -> Option<AuditTarget> {
+    target_for_table(table).filter(|t| is_enabled(&t.schema))
+}
+
+/// [`audit_target_for_table`], audited or not.
+pub fn target_for_table(table: &str) -> Option<AuditTarget> {
     let table = table.trim();
     if table.is_empty() || table.eq_ignore_ascii_case(TABLE) {
         return None;
@@ -698,9 +651,6 @@ pub fn audit_target_for_table(table: &str) -> Option<AuditTarget> {
                 .min_by(|a, b| a.0.cmp(b.0))
                 .map(|(r, s)| (r.clone(), s.clone()))
         })?;
-    if !is_enabled(&schema) {
-        return None;
-    }
     let pk_cols = if schema.primary_key.columns.is_empty() {
         vec!["id".to_string()]
     } else {

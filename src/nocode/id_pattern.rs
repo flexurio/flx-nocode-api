@@ -4,7 +4,7 @@
 //! tokens, so any separator works. Patterns without one keep the original
 //! "split on `/`" behaviour (`INV/%Y/000ID`) and are not handled here.
 
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 use serde_json::Value;
 
 const ROMAN_MONTHS: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
@@ -122,7 +122,7 @@ impl IdPattern {
 
     /// Fill in the date (UTC, like `%Y`) and request tokens. A missing or empty request value
     /// is an error: it would silently produce a malformed document number.
-    pub fn resolve(&self, body: &Value, now: DateTime<Utc>) -> Result<ResolvedId, String> {
+    pub fn resolve(&self, body: &Value, now: DateTime<chrono::FixedOffset>) -> Result<ResolvedId, String> {
         let render = |parts: &[Part]| -> Result<String, String> {
             let mut out = String::new();
             for part in parts {
@@ -150,6 +150,10 @@ impl IdPattern {
 }
 
 impl ResolvedId {
+    pub fn new(prefix: String, suffix: String, width: usize) -> Self {
+        Self { prefix, suffix, width }
+    }
+
     pub fn format(&self, number: i64) -> String {
         format!("{}{:0width$}{}", self.prefix, number, self.suffix, width = self.width)
     }
@@ -199,12 +203,12 @@ pub fn misread_segments(pattern: &str) -> Vec<(&str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{TimeZone, Utc};
     use serde_json::json;
 
     fn resolve(pattern: &str, body: Value) -> Result<ResolvedId, String> {
         let now = Utc.with_ymd_and_hms(2026, 8, 5, 0, 0, 0).unwrap();
-        IdPattern::parse(pattern)?.expect("brace pattern").resolve(&body, now)
+        IdPattern::parse(pattern)?.expect("brace pattern").resolve(&body, now.fixed_offset())
     }
 
     #[test]

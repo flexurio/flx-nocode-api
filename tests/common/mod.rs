@@ -82,6 +82,33 @@ pub async fn exec_sql(db: &[(&'static str, String); 2], sql: &str) {
     }
 }
 
+/// A `redis-server` of its own; `None` where there is none in the PATH.
+pub struct Redis(Child);
+
+impl Drop for Redis {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub async fn redis(port: u16) -> Option<Redis> {
+    let args = ["--port", &port.to_string(), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no"];
+    let child = Command::new("redis-server").args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    let redis = Redis(child);
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return Some(redis);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("redis-server does not listen on {port}");
+}
+
+pub fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
 /// Configuration of a test server.
 #[derive(Default)]
 pub struct Spec {
@@ -193,7 +220,7 @@ impl TestServer {
         }
 
         let db = fresh_db(&dir).await;
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let log = std::fs::File::create(dir.join("server.log")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_flx-nocode-api"));
         command
@@ -207,6 +234,8 @@ impl TestServer {
             .env("ENCRYPT_KEY", "0123456789abcdef0123456789abcdef")
             .env("PORT", port.to_string())
             .env("REQUIRE_AUTH", "true")
+            // Most tests sign tokens for people who have no account.
+            .env("JWT_USER_CHECK_SECS", "0")
             .env("ADMIN_ROLES", "admin")
             .env("ACTIX_WORKERS", "2")
             .env("MIN_POOL", "1")
@@ -228,12 +257,59 @@ impl TestServer {
         srv.live().await.map(|()| srv)
     }
 
+    /// A second process with the same configuration, files and database.
+    pub async fn twin(&self, env: &[(&str, &str)]) -> TestServer {
+        let port = free_port();
+        let dir = self.dir.join(format!("twin{port}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = std::fs::File::create(dir.join("server.log")).unwrap();
+        let mut command = Command::new(self.command.get_program());
+        command
+            .current_dir(&self.dir)
+            .envs(self.command.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .env("PORT", port.to_string())
+            .envs(env.iter().copied())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        let child = command.spawn().expect("spawn flx-nocode-api");
+        let mut srv = TestServer { child, command, base: format!("http://127.0.0.1:{port}"), dir, db: self.db.clone(), http: self.http.clone() };
+        srv.live().await.unwrap_or_else(|log| panic!("the twin did not start:\n{}", log));
+        srv
+    }
+
+    /// Setting for the next [`restart`](Self::restart).
+    pub fn set_env(&mut self, name: &str, value: &str) {
+        self.command.env(name, value);
+    }
+
+    /// Ask the process to stop, as `docker stop` does.
+    pub fn terminate(&self) {
+        let sent = Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status().unwrap();
+        assert!(sent.success());
+    }
+
+    /// Wait up to `secs` for the process to end. `None`: it is still there.
+    pub async fn exit_code(&mut self, secs: u64) -> Option<i32> {
+        for _ in 0..secs * 10 {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status.code().unwrap_or(-1));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
     /// Stop the process and start it again on the same database.
     pub async fn restart(&mut self) {
+        self.try_restart().await.unwrap_or_else(|log| panic!("server did not start again:\n{}", log));
+    }
+
+    /// [`restart`](Self::restart); the log when the process ends instead.
+    pub async fn try_restart(&mut self) -> Result<(), String> {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.child = self.command.spawn().expect("spawn flx-nocode-api");
-        self.live().await.unwrap_or_else(|log| panic!("server did not start again:\n{}", log));
+        self.live().await
     }
 
     async fn live(&mut self) -> Result<(), String> {

@@ -44,11 +44,13 @@ static AUDIT_CHANNEL: Lazy<Sender<AuditMsg>> = Lazy::new(|| {
         {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("Failed to open audit log file: {}", e);
-                // Keep draining so senders never block; acknowledge flushes.
+                tracing::error!("LOC_AUDIT {}: {}; audit lines go to the log instead", file_path.display(), e);
                 while let Some(msg) = rx.recv().await {
-                    if let AuditMsg::Flush(done) = msg {
-                        let _ = done.send(());
+                    match msg {
+                        AuditMsg::Line(line) => tracing::warn!(target: "flx::audit", "{}", line),
+                        AuditMsg::Flush(done) => {
+                            let _ = done.send(());
+                        }
                     }
                 }
                 return;
@@ -61,7 +63,9 @@ static AUDIT_CHANNEL: Lazy<Sender<AuditMsg>> = Lazy::new(|| {
         while let Some(msg) = rx.recv().await {
             match msg {
                 AuditMsg::Line(line) => {
-                    let _ = writeln!(writer, "{}", line);
+                    if let Err(e) = writeln!(writer, "{}", line) {
+                        lost(&line, &e.to_string());
+                    }
                     count += 1;
                     // Flush after every 100 messages or if channel is currently empty
                     if count >= 100 || rx.is_empty() {
@@ -82,9 +86,31 @@ static AUDIT_CHANNEL: Lazy<Sender<AuditMsg>> = Lazy::new(|| {
     tx
 });
 
+static LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lines that did not reach the audit file (`flx_audit_file_lost`). They are in the log.
+pub fn lost_lines() -> u64 {
+    LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn lost(line: &str, why: &str) {
+    LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::error!(target: "flx::audit", reason = %why, "not written to LOC_AUDIT: {}", line);
+}
+
+fn send(line: String) {
+    use tokio::sync::mpsc::error::TrySendError;
+    match AUDIT_CHANNEL.try_send(AuditMsg::Line(line)) {
+        Ok(()) => {}
+        Err(TrySendError::Full(AuditMsg::Line(line))) => lost(&line, "the writer is too slow"),
+        Err(TrySendError::Closed(AuditMsg::Line(line))) => lost(&line, "the writer has stopped"),
+        Err(_) => {}
+    }
+}
+
 pub fn write_audit(entry: &AuditEntry<'_>) {
     if let Ok(json) = serde_json::to_string(entry) {
-        let _ = AUDIT_CHANNEL.try_send(AuditMsg::Line(json));
+        send(json);
     }
 }
 
@@ -99,7 +125,7 @@ pub fn write_audit_with(entry: &AuditEntry<'_>, extra: serde_json::Value) {
         }
     }
     if let Ok(json) = serde_json::to_string(&base) {
-        let _ = AUDIT_CHANNEL.try_send(AuditMsg::Line(json));
+        send(json);
     }
 }
 

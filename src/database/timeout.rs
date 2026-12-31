@@ -47,12 +47,22 @@ impl TimeoutRepo {
     }
 }
 
+tokio::task_local! {
+    static LIMIT: Duration;
+}
+
+/// Let the statements of `work` take up to `limit` instead of [`QUERY_TIMEOUT`].
+pub async fn with_limit<F: std::future::Future>(limit: Duration, work: F) -> F::Output {
+    LIMIT.scope(limit, work).await
+}
+
 async fn timed<T, F>(kind: &'static str, fut: F) -> Result<T, anyhow::Error>
 where
     F: std::future::Future<Output = Result<T, anyhow::Error>>,
 {
     let start = Instant::now();
-    let res = tokio::time::timeout(*QUERY_TIMEOUT, fut).await;
+    let limit = LIMIT.try_with(|l| *l).unwrap_or(*QUERY_TIMEOUT);
+    let res = tokio::time::timeout(limit, fut).await;
     let elapsed = start.elapsed();
     METRICS.db_duration.observe(kind, elapsed);
     match res {
@@ -62,7 +72,7 @@ where
             Err(anyhow::anyhow!(
                 "database {} timed out after {:?}",
                 kind,
-                *QUERY_TIMEOUT
+                limit
             ))
         }
     }

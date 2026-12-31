@@ -16,9 +16,26 @@ fn actor_param(id_user: &str) -> DbParam {
     }
 }
 
+/// `id` as the type of the column that refers to it. By its look `0012` would be the number 12, and
+/// MySQL then finds the rows of `12`, `012` and `12abc` as well.
+fn key_param(table: &str, column: &str, id: &str) -> DbParam {
+    let type_data = crate::registry::schema_of_table(table)
+        .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)).map(|c| c.type_data.clone()));
+    match type_data {
+        Some(t) => crate::nocode::pk_utils::dbparam_from_str_and_type(id, &t),
+        None => id.parse().map_or_else(|_| DbParam::Str(id.to_string()), DbParam::I64),
+    }
+}
+
 /// Active rows of `table` that reference the parent `id`.
 fn child_filter(table: &str, column: &str, id: &str) -> F {
-    let value = id.parse::<i64>().map_or_else(|_| V::Str(id.to_string()), V::I64);
+    let value = match key_param(table, column, id) {
+        DbParam::I64(n) => V::I64(n),
+        DbParam::F64(n) => V::F64(n),
+        DbParam::Bool(b) => V::Bool(b),
+        DbParam::Str(s) => V::Str(s),
+        DbParam::Null => V::Null,
+    };
     let by_key = F::Eq(column.to_string(), value);
     if crate::registry::is_soft_deletable(table) {
         return F::And(vec![by_key, F::IsNull("deleted_at".to_string())]);
@@ -97,10 +114,11 @@ pub async fn process_foreign_keys_delete_update_txstore(
                 let data_table = fk.on_update_action.clone();
                 if data_table.action == "cascade" {
                     let now_fn = state.query_converter.datetime_now.clone();
-                    let mut fields: Vec<(String, IV)> = Vec::new();
-                    if let Ok(n) = id_new.clone().parse::<i64>() { fields.push((data_table.column.clone(), IV::Param(DbParam::I64(n)))); } else { fields.push((data_table.column.clone(), IV::Param(DbParam::Str(id_new.clone())))); }
-                    fields.push(("updated_at".into(), IV::Raw(now_fn)));
-                    fields.push(("updated_by_id".into(), IV::Param(actor_param(&id_user))));
+                    let fields: Vec<(String, IV)> = vec![
+                        (data_table.column.clone(), IV::Param(key_param(&data_table.table, &data_table.column, &id_new))),
+                        ("updated_at".into(), IV::Raw(now_fn)),
+                        ("updated_by_id".into(), IV::Param(actor_param(&id_user))),
+                    ];
                     let filter = child_filter(&data_table.table, &data_table.column, &id_data);
                     match ds.preview_update_with(&data_table.table, Some(&filter), &fields) {
                         Ok((sql_u, params_u)) => {

@@ -88,6 +88,31 @@ fn normalize_mssql_booleans(sql: &str) -> String {
 
 type TiberiusClient = Client<tokio_util::compat::Compat<tokio::net::TcpStream>>;
 
+/// A pooled connection that knows whether a transaction is open on it. MSSQL does not roll back
+/// when a transaction is merely dropped (client gone, panic, timeout): the next user of the
+/// connection would work inside it, and its COMMIT would only close the inner level.
+#[cfg(feature = "bb8")]
+pub struct PooledClient {
+    client: TiberiusClient,
+    /// Set from BEGIN until COMMIT or ROLLBACK has succeeded.
+    unfinished: bool,
+}
+
+#[cfg(feature = "bb8")]
+impl std::ops::Deref for PooledClient {
+    type Target = TiberiusClient;
+    fn deref(&self) -> &TiberiusClient {
+        &self.client
+    }
+}
+
+#[cfg(feature = "bb8")]
+impl std::ops::DerefMut for PooledClient {
+    fn deref_mut(&mut self) -> &mut TiberiusClient {
+        &mut self.client
+    }
+}
+
 #[cfg(feature = "bb8")]
 #[derive(Clone)]
 pub struct MssqlConnectionManager {
@@ -107,27 +132,30 @@ impl MssqlConnectionManager {
 
 #[cfg(feature = "bb8")]
 impl ManageConnection for MssqlConnectionManager {
-    type Connection = TiberiusClient;
+    type Connection = PooledClient;
     type Error = anyhow::Error;
 
     fn connect(&self) -> impl std::future::Future<Output = Result<Self::Connection, Self::Error>> + Send {
         let connection_string = self.connection_string.clone();
         let timeout_secs = self.timeout_secs;
-        async move { connect_mssql(&connection_string, timeout_secs).await }
+        async move {
+            let client = connect_mssql(&connection_string, timeout_secs).await?;
+            Ok(PooledClient { client, unfinished: false })
+        }
     }
 
     async fn is_valid(
         &self,
         conn: &mut Self::Connection,
     ) -> Result<(), Self::Error> {
-        // Ping check to verify connection is alive
-        conn.simple_query("SELECT 1").await?;
+        // Alive, and without a transaction somebody left open.
+        conn.simple_query("IF @@TRANCOUNT > 0 ROLLBACK TRAN; SELECT 1").await?.into_results().await?;
         Ok(())
     }
 
-    fn has_broken(&self, _conn: &mut Self::Connection) -> bool {
-        // Additional health check can be done here
-        false
+    /// `true` closes the connection instead of returning it to the pool.
+    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+        conn.unfinished
     }
 }
 
@@ -268,7 +296,8 @@ impl DbRepository for MssqlRepo {
             .get_owned()
             .await
             .map_err(|e| anyhow::anyhow!("Pool error: {:?}", e))?;
-        conn.simple_query("BEGIN TRAN").await?;
+        conn.unfinished = true;
+        conn.simple_query("BEGIN TRAN").await?.into_results().await?;
         Ok(Box::new(MssqlTransaction {
             conn: Some(conn),
         }))
@@ -346,7 +375,8 @@ impl DbRepository for MssqlRepo {
 #[cfg(feature = "bb8")]
 pub struct MssqlTransaction {
     /// The dedicated connection for this transaction. `None` once committed or
-    /// rolled back. Dropping it returns the connection to the pool.
+    /// rolled back. Dropping it before that closes the connection (`has_broken`), and the server
+    /// rolls back.
     conn: Option<bb8::PooledConnection<'static, MssqlConnectionManager>>,
 }
 
@@ -419,14 +449,17 @@ impl DbTransaction for MssqlTransaction {
 
     async fn commit(mut self: Box<Self>) -> Result<(), anyhow::Error> {
         if let Some(mut conn) = self.conn.take() {
-            conn.simple_query("COMMIT TRAN").await?;
+            conn.simple_query("COMMIT TRAN").await?.into_results().await?;
+            conn.unfinished = false;
         }
         Ok(())
     }
 
     async fn rollback(mut self: Box<Self>) -> Result<(), anyhow::Error> {
         if let Some(mut conn) = self.conn.take() {
-            conn.simple_query("ROLLBACK TRAN").await?;
+            // A deadlock victim has been rolled back by the server already.
+            conn.simple_query("IF @@TRANCOUNT > 0 ROLLBACK TRAN").await?.into_results().await?;
+            conn.unfinished = false;
         }
         Ok(())
     }

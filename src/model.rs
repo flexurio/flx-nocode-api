@@ -132,7 +132,7 @@ pub struct DetailSchema {
     /// Optional column whitelist/mapping for the detail table
     #[serde(default)]
     pub columns: Vec<String>,
-    /// Update strategy on PUT: "replace" (default), "upsert", "append"
+    /// Update strategy on PUT: "upsert" (default), "replace", "append"
     #[serde(default)]
     pub update_strategy: Option<String>,
     /// For "upsert": delete existing child rows omitted from payload (default: true).
@@ -313,6 +313,9 @@ pub struct TriggerAction {
     /// Foreign key column in detail table pointing to parent (e.g. "sales_order_id")
     #[serde(default)]
     pub foreign_key: Option<String>,
+    /// Lines an "iterate_detail" of an update runs over: "new" (default) or "old", as they were before it
+    #[serde(default)]
+    pub lines: Option<String>,
     /// Filter condition for update (e.g. { "product_id": "{item.product_id}" })
     #[serde(default)]
     pub filter: Option<serde_json::Map<String, serde_json::Value>>,
@@ -651,6 +654,9 @@ pub struct TableSchema {
     /// Immutability rules, first match wins.
     #[serde(default, deserialize_with = "de_locked_when", serialize_with = "ser_locked_when")]
     pub locked_when: Vec<LockedWhen>,
+    /// Records dated in a closed period do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_lock: Option<crate::nocode::period_lock::PeriodLock>,
     #[serde(default)]
     pub state_machine: Option<StateMachine>,
     /// Structured CPOB/GxP column-level audit trail into `flx_audit_trail`.
@@ -743,6 +749,7 @@ impl Default for TableSchema {
                 pre_process: "".to_string(),
                 columns: vec![],
                 post_process: "".to_string(),
+                require_version: false,
             },
             del: OperationDelete {
                 enable_method: false,
@@ -757,6 +764,7 @@ impl Default for TableSchema {
                 pre_process_sp: "".to_string(),
                 parameters: vec![],
                 return_mode: "".to_string(),
+                touches: vec![],
             },
             trace: Trace {
                 enable_method: false,
@@ -771,6 +779,7 @@ impl Default for TableSchema {
             locked_when: vec![],
             state_machine: None,
             audit_trail: None,
+            period_lock: None,
             auto_generate: false,
             seed: false,
             collate: "".to_string(),
@@ -989,6 +998,9 @@ pub struct OperationPut {
     pub columns: Vec<String>,
     #[serde(default)]
     pub post_process: String,
+    /// Refuse a change (428) that does not say which `version` of the record it is based on.
+    #[serde(default)]
+    pub require_version: bool,
 }
 
 
@@ -1020,6 +1032,9 @@ pub struct Patch {
     pub parameters: Vec<String>,
     #[serde(default)]
     pub return_mode: String, // "" | "rows" | "affected"
+    /// Other routes whose data the procedure changes, so their cached pages are dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]

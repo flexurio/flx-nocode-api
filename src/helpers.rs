@@ -39,7 +39,7 @@ pub(crate) static UPLOAD_EXT_ALLOW: Lazy<Option<HashSet<String>>> = Lazy::new(||
 // Trust X-Forwarded-For / X-Real-IP for client IP resolution (rate limiting, IP
 // allowlists, audit). Off by default: without a reverse proxy in front, any
 // client can put any address in these headers.
-static TRUST_PROXY_HEADERS: Lazy<bool> = Lazy::new(|| {
+pub static TRUST_PROXY_HEADERS: Lazy<bool> = Lazy::new(|| {
     std::env::var("TRUST_PROXY_HEADERS")
         .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)
@@ -220,6 +220,38 @@ pub static OUTBOUND_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
         .build()
         .expect("HTTP client")
 });
+
+/// May a configured call go to `url`? `OUTBOUND_ALLOWED_HOSTS` (comma-separated, `*.example.com`
+/// for every host below it) limits them; without it, every host may be called.
+pub fn check_outbound(url: &str) -> Result<(), String> {
+    static ALLOWED: Lazy<Vec<String>> = Lazy::new(|| {
+        let hosts = std::env::var("OUTBOUND_ALLOWED_HOSTS").unwrap_or_default();
+        hosts.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
+    });
+    if ALLOWED.is_empty() || host_is_allowed(&ALLOWED, url) {
+        return Ok(());
+    }
+    Err("The address of a configured call is not in OUTBOUND_ALLOWED_HOSTS".to_string())
+}
+
+fn host_is_allowed(allowed: &[String], url: &str) -> bool {
+    let Some(host) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else { return false };
+    allowed.iter().any(|a| match a.strip_prefix("*.") {
+        Some(domain) => host.strip_suffix(domain).is_some_and(|h| h.ends_with('.')),
+        None => *a == host,
+    })
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    #[test]
+    fn only_listed_hosts() {
+        let allowed = ["erp.local".to_string(), "*.example.com".to_string()];
+        let ok = |url: &str| super::host_is_allowed(&allowed, url);
+        assert!(ok("http://ERP.local:8080/x") && ok("https://api.example.com/"));
+        assert!(!ok("https://example.com.evil.test/") && !ok("https://evilexample.com/") && !ok("http://169.254.169.254/") && !ok("http://erp.local@evil.test/"));
+    }
+}
 
 pub fn operator_query(symbol: &str) -> String {
     let operator = match symbol {

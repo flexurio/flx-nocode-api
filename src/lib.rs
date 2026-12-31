@@ -8,6 +8,7 @@ pub mod api_keys;
 pub mod audit;
 pub mod auth;
 pub mod cli;
+pub mod clock;
 pub mod config;
 pub mod core;
 pub mod crypt;
@@ -30,6 +31,7 @@ pub mod routes;
 pub mod shutdown;
 pub mod startup;
 pub mod storage;
+pub mod workers;
 
 // Crate-root re-exports used throughout the modules as `crate::AppState` etc.
 pub use config::ISDEBUG;

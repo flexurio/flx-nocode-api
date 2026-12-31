@@ -218,6 +218,7 @@ pub fn code_for(status: StatusCode, msg: &str) -> &'static str {
         422 if msg.contains("foreign key") => "reference_invalid",
         422 => "unprocessable",
         424 => "not_configured",
+        428 => "version_required",
         429 => "rate_limited",
         503 => "unavailable",
         s if s >= 500 => "internal",
@@ -244,9 +245,11 @@ pub async fn uniform_errors(
     let json_rpc = crate::mcp::MCP_CONFIG.is_mcp_path(req.path());
     #[cfg(not(feature = "mcp"))]
     let json_rpc = false;
+    let req_path = req.path().to_string();
     let res = next.call(req).await?;
     let status = res.status();
-    if status.as_u16() < 400 || json_rpc {
+    // The probes say why they refuse.
+    if status.as_u16() < 400 || json_rpc || matches!(req_path.as_str(), "/readyz" | "/healthz") {
         return Ok(res);
     }
     let (request, res) = res.into_parts();
@@ -287,6 +290,9 @@ impl ApiError {
         }
         if msg.starts_with(guards::CONFLICT_PREFIX) {
             return plain(StatusCode::CONFLICT);
+        }
+        if msg.starts_with(guards::VERSION_REQUIRED_PREFIX) {
+            return plain(StatusCode::PRECONDITION_REQUIRED);
         }
         if msg.starts_with(guards::NOT_FOUND_PREFIX) {
             return plain(StatusCode::NOT_FOUND);

@@ -93,18 +93,19 @@ pub const FORBIDDEN_PREFIX: &str = "Forbidden: ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DetailUpdateStrategy {
+    /// Lines keep their id. The default: other documents refer to them.
     #[default]
-    Replace,
     Upsert,
+    Replace,
     Append,
 }
 
 impl DetailUpdateStrategy {
     pub fn from_opt(raw: Option<&str>) -> Self {
         match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
-            "upsert" => Self::Upsert,
+            "replace" => Self::Replace,
             "append" => Self::Append,
-            _ => Self::Replace,
+            _ => Self::Upsert,
         }
     }
 }
@@ -1085,7 +1086,11 @@ pub(crate) async fn consume_signature(
     }
 }
 
+/// Prefix of the refusal of a change without `version` (`put.require_version`); mapped to HTTP 428.
+pub const VERSION_REQUIRED_PREFIX: &str = "Version required: ";
+
 /// Everything [`update_in_tx`] needs besides the row's schema.
+#[derive(Clone)]
 pub struct UpdateRequest<'a> {
     pub route: &'a str,
     pub id_raw: &'a str,
@@ -1104,6 +1109,22 @@ pub struct UpdateRequest<'a> {
     /// Nesting level of route actions fired by triggers (0 = the HTTP request itself).
     pub depth: usize,
     pub scope: crate::nocode::row_scope::WriteScope,
+    /// `validate_data: "API:…"` was asked before the transaction.
+    pub api_checked: bool,
+}
+
+/// `body` with the key from the path, for `{request.*}`.
+fn formula_body<'a>(table_schema: &TableSchema, id_raw: &str, body: &'a Value) -> std::borrow::Cow<'a, Value> {
+    let keys = &table_schema.primary_key.columns;
+    if body.as_object().is_none_or(|m| m.contains_key("id") && keys.iter().all(|c| m.contains_key(c))) {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut m = body.as_object().cloned().unwrap_or_default();
+    for (col, val) in keys.iter().zip(parse_pk_values(id_raw, keys.len())) {
+        m.entry(col.clone()).or_insert(Value::String(val));
+    }
+    m.entry("id".to_string()).or_insert_with(|| Value::String(id_raw.to_string()));
+    std::borrow::Cow::Owned(Value::Object(m))
 }
 
 /// Result of an update.
@@ -1121,23 +1142,31 @@ pub struct UpdateOutcome {
 pub async fn perform_update(
     state: &AppState,
     table_schema: &TableSchema,
-    req: UpdateRequest<'_>,
+    mut req: UpdateRequest<'_>,
 ) -> Result<UpdateOutcome, String> {
-    let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
-    match update_in_tx(state, &mut *tx, table_schema, req).await {
-        Ok(outcome) => {
-            tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
-            // Other replicas and later requests refuse the token without a database round-trip.
-            if let Some((jti, exp)) = &outcome.signature {
-                crate::auth::revoke_jti(jti, *exp);
-            }
-            Ok(outcome)
-        }
-        Err(e) => {
-            let _ = tx.rollback().await;
-            Err(e)
-        }
+    if table_schema.put.validate_data.starts_with("API:") {
+        let body = formula_body(table_schema, req.id_raw, req.body);
+        crate::nocode::validate::validate_api_formula(&table_schema.put.validate_data, &body, req.auth_token, req.claims).await?;
+        req.api_checked = true;
     }
+    super::retry_tx(async || {
+        let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
+        match update_in_tx(state, &mut *tx, table_schema, req.clone()).await {
+            Ok(outcome) => {
+                tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
+                // Other replicas and later requests refuse the token without a database round-trip.
+                if let Some((jti, exp)) = &outcome.signature {
+                    crate::auth::revoke_jti(jti, *exp);
+                }
+                Ok(outcome)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    })
+    .await
 }
 
 /// The whole update pipeline of a route inside a transaction the caller owns: row lock, version
@@ -1166,6 +1195,7 @@ pub async fn update_in_tx(
         audit_ctx,
         depth,
         scope,
+        api_checked,
     } = req;
     crate::nocode::pk_utils::check_key_types(table_schema, id_raw)?;
 
@@ -1213,6 +1243,14 @@ pub async fn update_in_tx(
             .and_then(json_to_i64);
         // A row that never had a version counts as 0.
         let cur = current.unwrap_or(0);
+        // GET shows a row that never had a version with `null`: sending that back names it too.
+        let named = expected.is_some() || (current.is_none() && body.get(&vc).is_some_and(Value::is_null));
+        if !named && depth == 0 && table_schema.put.require_version {
+            return Err(format!(
+                "{}send the 'version' of record {} you edited (If-Match header or '{}' in the body)",
+                VERSION_REQUIRED_PREFIX, id_raw, vc
+            ));
+        }
         if let Some(exp) = expected
             && exp != cur
         {
@@ -1337,10 +1375,13 @@ pub async fn update_in_tx(
         scope.check_new(&changed)?;
     }
 
+    let mut moved = old_record.clone();
+    moved.extend(patch_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let lines: Vec<&str> = prepared_details.iter().map(|d| d.field.as_str()).collect();
+    crate::nocode::period_lock::check_change(&mut *tx, state.db_type.as_str(), table_schema, &old_record, &moved, &lines).await?;
+
     // Lines of a locked document cannot be changed, nor moved into or out of one.
     if depth == 0 {
-        let mut moved = old_record.clone();
-        moved.extend(patch_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
         crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record, &moved]).await?;
     }
 
@@ -1365,32 +1406,10 @@ pub async fn update_in_tx(
         }
     }
 
-    // Ensure path PK columns (and `id`) are available to `{request.*}` placeholders
-    // even when the PUT/PATCH JSON body omits them.
-    let formula_body: std::borrow::Cow<'_, Value> = {
-        let pk_vals = parse_pk_values(id_raw, table_schema.primary_key.columns.len());
-        let needs_pk = body.as_object().is_some_and(|m| {
-            !m.contains_key("id")
-                || table_schema
-                    .primary_key
-                    .columns
-                    .iter()
-                    .any(|c| !m.contains_key(c))
-        });
-        if needs_pk {
-            let mut m = body.as_object().cloned().unwrap_or_default();
-            for (col, val) in table_schema.primary_key.columns.iter().zip(pk_vals.iter()) {
-                m.entry(col.clone()).or_insert_with(|| Value::String(val.clone()));
-            }
-            m.entry("id".to_string()).or_insert_with(|| Value::String(id_raw.to_string()));
-            std::borrow::Cow::Owned(Value::Object(m))
-        } else {
-            std::borrow::Cow::Borrowed(body)
-        }
-    };
+    let formula_body = formula_body(table_schema, id_raw, body);
 
     // Validate Data Formula (API based)
-    if table_schema.put.validate_data.starts_with("API:") {
+    if !api_checked && table_schema.put.validate_data.starts_with("API:") {
          crate::nocode::validate::validate_api_formula(&table_schema.put.validate_data, formula_body.as_ref(), auth_token, claims).await?;
     }
 
@@ -1433,6 +1452,9 @@ pub async fn update_in_tx(
         filter = QF::And(vec![filter, QF::Eq(vc.clone(), QV::I64(*cur))]);
     }
     
+    let trigger_lines =
+        crate::nocode::trigger_engine::snapshot_lines(&state.db_type, &mut *tx, table_schema, &old_record, id_raw, "on_update").await?;
+
     // Convert Map to json Value for DB update
     let doc_json = Value::Object(patch_fields.clone()); 
     
@@ -1527,7 +1549,7 @@ pub async fn update_in_tx(
                      new_record.insert(k.clone(), v.clone());
                  }
 
-                 let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, depth);
+                 let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, depth).with_lines(trigger_lines, false);
                  let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
                      parent_table: &table_schema.table,
                      parent_pk: id_raw,
@@ -1713,14 +1735,14 @@ mod tests {
 
     #[test]
     fn test_detail_update_strategy_parse() {
-        assert_eq!(DetailUpdateStrategy::from_opt(None), DetailUpdateStrategy::Replace);
-        assert_eq!(DetailUpdateStrategy::from_opt(Some("")), DetailUpdateStrategy::Replace);
+        assert_eq!(DetailUpdateStrategy::from_opt(None), DetailUpdateStrategy::Upsert);
+        assert_eq!(DetailUpdateStrategy::from_opt(Some("")), DetailUpdateStrategy::Upsert);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("replace")), DetailUpdateStrategy::Replace);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("upsert")), DetailUpdateStrategy::Upsert);
         assert_eq!(DetailUpdateStrategy::from_opt(Some(" UPSERT ")), DetailUpdateStrategy::Upsert);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("append")), DetailUpdateStrategy::Append);
         assert_eq!(DetailUpdateStrategy::from_opt(Some("Append")), DetailUpdateStrategy::Append);
-        assert_eq!(DetailUpdateStrategy::from_opt(Some("unknown")), DetailUpdateStrategy::Replace);
+        assert_eq!(DetailUpdateStrategy::from_opt(Some("unknown")), DetailUpdateStrategy::Upsert);
     }
 
     #[test]

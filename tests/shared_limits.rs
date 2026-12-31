@@ -2,36 +2,12 @@
 
 mod common;
 
-use std::process::{Child, Command, Stdio};
-
-use common::{Spec, TestServer, entity, token};
+use common::{Spec, TestServer, entity, free_port, redis, token};
 use serde_json::json;
-
-struct Redis(Child);
-
-impl Drop for Redis {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-async fn redis(port: u16) -> Option<Redis> {
-    let args = ["--port", &port.to_string(), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no"];
-    let child = Command::new("redis-server").args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
-    let redis = Redis(child);
-    for _ in 0..100 {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return Some(redis);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("redis-server does not listen on {port}");
-}
 
 #[tokio::test]
 async fn replicas_share_the_limits() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let Some(redis) = redis(port).await else {
         eprintln!("skipped: no redis-server");
         return;

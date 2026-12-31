@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::database::state::{DbParam, DbRepository, rehydrate_placeholders};
 use crate::model::{Column, PrimaryKey, TableSchema};
 use crate::nocode::generate::{generate_table, table_ddl};
+use crate::nocode::sequences;
 use crate::storage::ddl::{ColumnDef, ColumnType};
 use crate::storage::sql_store::SqlStore;
 
@@ -313,14 +314,59 @@ pub async fn run(
         return Ok(report);
     }
     let ds = SqlStore::new(repo.clone(), dialect.to_string());
-    let (create, _) = generate_table(&ds, &table_schema());
-    repo.query(&create).await.map_err(|e| format!("Error creating {}: {}", TABLE, e))?;
-    for step in steps {
+    for schema in [table_schema(), sequences::table_schema()] {
+        let (create, _) = generate_table(&ds, &schema);
+        repo.query(&create).await.map_err(|e| format!("Error creating {}: {}", schema.table, e))?;
+    }
+    let store: Arc<dyn crate::storage::traits::DataStore> = Arc::new(ds);
+    let Some(lease) = sequences::Lease::acquire(&store, "migrate", 60).await.map_err(|e| format!("Error taking the migration lock: {}", e))? else {
+        return Err("Another migration is running".to_string());
+    };
+    let result = apply(repo, store.as_ref(), dialect, schemas, actor, allow_destructive).await;
+    lease.release().await;
+    result
+}
+
+/// How long one statement may take (`MIGRATE_TIMEOUT_SECS`, default an hour).
+fn step_limit() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("MIGRATE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600).max(1))
+}
+
+async fn execute(repo: &dyn DbRepository, store: &dyn crate::storage::traits::DataStore, dialect: &str, sql: &str) -> anyhow::Result<()> {
+    let limit = step_limit();
+    let work = async {
+        if dialect != "postgres" {
+            return repo.query(sql).await.map(|_| ());
+        }
+        let mut tx = store.begin_tx().await?;
+        // A statement that waits for a lock makes every later query on the table wait behind it.
+        for set in [format!("SET LOCAL statement_timeout = {}", limit.as_millis()), "SET LOCAL lock_timeout = '15s'".to_string(), sql.to_string()] {
+            if let Err(e) = tx.raw_execute(&set, vec![]).await {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        }
+        tx.commit().await
+    };
+    crate::database::timeout::with_limit(limit, work).await
+}
+
+async fn apply(
+    repo: &Arc<dyn DbRepository>,
+    store: &dyn crate::storage::traits::DataStore,
+    dialect: &str,
+    schemas: &HashMap<String, Arc<TableSchema>>,
+    actor: &str,
+    allow_destructive: bool,
+) -> Result<Report, String> {
+    let mut report = Report::default();
+    // Compared again: the holder of the lock before us may have done some of it.
+    for step in plan(repo, dialect, schemas).await? {
         if step.destructive && !allow_destructive {
             report.pending.push(step);
             continue;
         }
-        match repo.query(&step.sql).await {
+        match execute(repo.as_ref(), store, dialect, &step.sql).await {
             Ok(_) => {
                 record(repo.as_ref(), dialect, actor, &step, None).await?;
                 crate::log::log_output("INFO", "MIGRATE", &step.table, step.sql.clone(), false);
@@ -335,6 +381,29 @@ pub async fn run(
         }
     }
     Ok(report)
+}
+
+/// What an existing table lacks, compared at startup (`SCHEMA_DRIFT=warn|strict|off`). In `strict`
+/// mode a missing column or index stops the start.
+pub async fn check_drift(repo: &Arc<dyn DbRepository>, dialect: &str, schemas: &HashMap<String, Arc<TableSchema>>) -> Result<(), String> {
+    let mode = std::env::var("SCHEMA_DRIFT").unwrap_or_default().to_ascii_lowercase();
+    if mode == "off" {
+        return Ok(());
+    }
+    // A column the entity does not know harms nobody.
+    let steps: Vec<Step> = plan(repo, dialect, schemas).await?.into_iter().filter(|s| s.kind != "drop_column").collect();
+    for s in steps.iter().take(20) {
+        crate::log::log_output("WARN", "SCHEMA-DRIFT", &s.table, format!("{} {}: {}", s.kind, s.name, s.sql), true);
+    }
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let message = format!("the database differs from the entity files in {} place(s); see `flx-nocode-api migrate --plan`", steps.len());
+    if mode == "strict" {
+        return Err(message);
+    }
+    crate::log::log_output("WARN", "SCHEMA-DRIFT", "database", message, true);
+    Ok(())
 }
 
 /// `flx-nocode-api migrate [--plan | --apply] [--allow-destructive]`.

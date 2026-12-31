@@ -1,13 +1,16 @@
 services:
   rust-app:
     # Option 1: Use pre-built image from Docker Hub (recommended for production)
-    image: jayuda/flx_nocode_api:latest
+    # Set FLX_VERSION in .env to a fixed version, so that a restart does not change it.
+    image: jayuda/flx_nocode_api:${FLX_VERSION:-latest}
     
     # Option 2: Build from local Dockerfile (uncomment to use)
     # build: .
     
     container_name: flx-nocode-api
     restart: always
+    # SHUTDOWN_DELAY_SECS, then up to 30 s for requests and 30 s for background work.
+    stop_grace_period: 70s
     ports:
       - "0.0.0.0:2121:8080"
     environment:
@@ -26,3 +29,5 @@ services:
       - "/home/DOCKER/FLEXURIO/flx-nocode-api/static:/app/static"
       - "/home/DOCKER/FLEXURIO/flx-nocode-api/files:/app/files"
       - "/home/DOCKER/FLEXURIO/flx-nocode-api/config:/app/config"
+      # The audit log (LOC_AUDIT) must outlive the container.
+      - "/home/DOCKER/FLEXURIO/flx-nocode-api/audit:/app/audit"

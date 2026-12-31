@@ -220,7 +220,7 @@ pub fn describe(state: &AppState, claims: Option<&Claims>, route: &str) -> Optio
     }
     let details = schema.details.iter().map(|d| {
         let route = crate::registry::route_of_table(&d.target_table).map(|(route, _)| route);
-        json!({ "field": d.field, "route": route, "foreign_key": d.foreign_key_column, "update_strategy": d.update_strategy.as_deref().unwrap_or("replace") })
+        json!({ "field": d.field, "route": route, "foreign_key": d.foreign_key_column, "update_strategy": d.update_strategy.as_deref().unwrap_or("upsert") })
     });
     out.insert("details".into(), details.collect());
     if let Some(sm) = schema.state_machine.as_ref().filter(|s| !s.field.is_empty()) {

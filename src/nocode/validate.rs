@@ -254,7 +254,7 @@ pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "r
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "table", "primary_key", "foreign_keys", "columns", "indexes", "details",
     "action_triggers", "triggers", "redis", "get", "post", "put", "del", "patch", "trace",
-    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters", "row_scope", "validations", "report", "label", "description", "ui",
+    "locked_when", "period_lock", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters", "row_scope", "validations", "report", "label", "description", "ui",
 ];
 
 /// Keys a `columns[]` object may contain (mirrors `model::Column` + aliases).
@@ -532,6 +532,30 @@ fn lint_trigger_actions(
             }
         }
         let what = format!("action_triggers '{}' action '{}'", trigger_name, label);
+        if let Some(lines) = action.lines.as_deref()
+            && !matches!(lines.trim().to_ascii_lowercase().as_str(), "old" | "new")
+        {
+            report.error(route, format!("{} has unknown lines '{}' (expected 'new' or 'old')", what, lines));
+        }
+        if let Some(min) = action.validate.as_ref().and_then(|v| v.min.as_ref()) {
+            for (col, value) in min {
+                let text = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+                if text.trim().parse::<rust_decimal::Decimal>().is_err() {
+                    report.error(route, format!("{} validate.min of '{}' is not a number: '{}'", what, col, text));
+                }
+            }
+        }
+        if matches!(action_type.as_str(), "update" | "decrement") {
+            for (col, value) in action.set.iter().flatten() {
+                // Written as `{current} - x` or `qty - x`.
+                let rest = value.as_str().and_then(|v| v.split_once("{current}").map(|(_, rest)| rest).or_else(|| v.trim_start().strip_prefix(col.as_str())));
+                let takes = rest.is_some_and(|rest| rest.trim_start().starts_with('-'));
+                let floor = action.validate.as_ref().and_then(|v| v.min.as_ref()).is_some_and(|m| m.contains_key(col));
+                if takes && !floor {
+                    report.warn(route, format!("{} takes from '{}' without validate.min: it can fall below zero", what, col));
+                }
+            }
+        }
         match action_type.as_str() {
             "email" => action.email.lint().into_iter().for_each(|e| report.error(route, format!("{} {}", what, e))),
             "webhook" => {
@@ -871,7 +895,84 @@ pub fn lint_email_templates(dir: &str, schemas: &HashMap<String, Arc<TableSchema
     report
 }
 
+/// Does every way through a `row_scope` filter fix `column`?
+fn scopes_by(filter: &Value, column: &str) -> bool {
+    match filter {
+        Value::Array(options) => !options.is_empty() && options.iter().all(|f| scopes_by(f, column)),
+        Value::Object(map) => map.contains_key(column),
+        _ => false,
+    }
+}
+
+/// `TENANT_COLUMN=company_id`: rows of one company must not be shown to another.
+fn lint_tenant(report: &mut LintReport, route: &str, schema: &TableSchema, tenant: Option<&str>) {
+    let Some(column) = tenant.map(str::trim).filter(|c| !c.is_empty()) else { return };
+    let scoped = schema.row_scope.as_ref().is_some_and(|s| scopes_by(&s.filter, column));
+    if LintCtx::has_column(schema, column) && !scoped {
+        report.error(route, format!("has the TENANT_COLUMN '{}' but no row_scope on it: callers of one company see and change the rows of all", column));
+    } else if !scoped && !schema.table.starts_with("flx_") {
+        report.warn(route, format!("has no TENANT_COLUMN '{}': every company shares its rows", column));
+    }
+}
+
+/// Mistakes that show only with real books: rounded money, slow references, states nobody reaches.
+fn lint_books(report: &mut LintReport, route: &str, schema: &TableSchema) {
+    if schema.report.is_some() {
+        return;
+    }
+    if schema.primary_key.columns.is_empty() {
+        report.warn(route, "has no primary_key: 'id' is assumed, and nothing prevents two records with the same one");
+    }
+    const AMOUNTS: [&str; 16] = [
+        "amount", "total", "price", "cost", "balance", "debit", "credit", "tax", "discount", "qty", "quantity", "stock", "salary", "paid", "rate", "value",
+    ];
+    for col in &schema.columns {
+        let (kind, name) = (col.type_data.to_ascii_lowercase(), col.name.to_ascii_lowercase());
+        if ["float", "double", "real"].iter().any(|t| kind.starts_with(t)) && name.split('_').any(|part| AMOUNTS.contains(&part)) {
+            report.warn(route, format!("column '{}' is '{}', which rounds amounts; use decimal(18,2) or similar", col.name, col.type_data));
+        }
+    }
+    let leads = |c: &str| {
+        schema.primary_key.columns.first().is_some_and(|p| p == c) || schema.indexes.iter().any(|ix| ix.columns.first().is_some_and(|f| f == c))
+    };
+    for fk in schema.foreign_keys.iter().filter(|fk| !leads(&fk.column)) {
+        report.warn(route, format!("foreign key '{}' has no index: deleting a record of '{}' scans this table", fk.column, fk.reference_table));
+    }
+    let Some(sm) = &schema.state_machine else { return };
+    let Some(initial) = sm.initial.as_deref().filter(|s| !s.is_empty()) else { return };
+    let sources = |from: &Value| -> Vec<String> {
+        let one = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        match from {
+            Value::Array(list) => list.iter().map(one).collect(),
+            other => vec![one(other)],
+        }
+    };
+    let mut reached = vec![initial.to_ascii_lowercase()];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for t in &sm.transitions {
+            let to = t.to.to_ascii_lowercase();
+            if !reached.contains(&to) && sources(&t.from).iter().any(|f| f == "*" || reached.contains(&f.to_ascii_lowercase())) {
+                reached.push(to);
+                grew = true;
+            }
+        }
+    }
+    let mut lost: Vec<String> = sm.transitions.iter().flat_map(|t| sources(&t.from)).filter(|f| f != "*" && !reached.contains(&f.to_ascii_lowercase())).collect();
+    lost.sort();
+    lost.dedup();
+    for state in lost {
+        report.warn(route, format!("state_machine: no transition leads from '{}' to '{}'", initial, state));
+    }
+}
+
 fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &TableSchema) {
+    lint_tenant(report, route, schema, std::env::var("TENANT_COLUMN").ok().as_deref());
+    lint_books(report, route, schema);
+    for problem in crate::nocode::period_lock::lint(schema, schema.period_lock.as_ref().and_then(|l| ctx.find_schema(&l.table))) {
+        report.error(route, problem);
+    }
     lint_index_coverage(report, route, schema);
     lint_webhooks(report, route, schema);
     lint_row_scope(ctx, report, route, schema);
@@ -1643,7 +1744,7 @@ pub async fn validate_api_formula(
     let parts: Vec<&str> = base_formula.splitn(3, ':').collect();
     // API:METHOD:URL
     if parts.len() < 3 {
-        return Ok(()); 
+        return Err(format!("Validation '{}' is not of the form API:METHOD:URL", formula));
     }
 
     let method = parts[1].to_uppercase();
@@ -1653,6 +1754,7 @@ pub async fn validate_api_formula(
         Ok(url) => {
             // log_output untuk debug
             log_output("DEBUG", "API VALIDATION","URL", url.to_string(), true);
+            crate::helpers::check_outbound(&url)?;
             let client = &*crate::helpers::OUTBOUND_HTTP;
             let mut builder = match method.as_str() {
                 "GET" => client.get(&url),
@@ -1677,7 +1779,10 @@ pub async fn validate_api_formula(
                     // Operator Check Logic
                     if let Some(rule_str) = validation_rule {
                         let rule_parts: Vec<&str> = rule_str.splitn(3, ':').collect();
-                        if rule_parts.len() == 3 {
+                        if rule_parts.len() != 3 {
+                            return Err(format!("Validation rule '{}' is not of the form operator:response_path:request_variable", rule_str));
+                        }
+                        {
                             let operator = rule_parts[0];
                             let resp_path = rule_parts[1];
                             let req_path = rule_parts[2];
@@ -2105,7 +2210,8 @@ mod lint_tests {
         // The fixture declares a state_machine without a `version` column: expected advisory.
         let other: Vec<_> = other.into_iter().filter(|w| !w.contains("`version` column")).collect();
         assert!(other.is_empty(), "unexpected warnings: {:?}", other);
-        assert_eq!(index_advice.len(), 3, "{:?}", index_advice);
+        assert_eq!(index_advice.len(), 4, "{:?}", index_advice);
+        assert!(index_advice.iter().any(|w| w.contains("foreign key 'sales_order_id'")));
         assert!(index_advice.iter().any(|w| w.contains("'status'")));
         assert!(index_advice.iter().any(|w| w.contains("'created_at'")));
     }
@@ -2496,5 +2602,56 @@ mod lint_tests {
         assert!(!is_valid_identifier("a b"));
         assert!(!is_valid_identifier("a;"));
         assert!(!is_valid_identifier("naïve"));
+    }
+
+    #[test]
+    fn stock_without_a_floor_is_named() {
+        let warned = |value: &str, validate: Value| {
+            let mut v = order_json();
+            v["action_triggers"] = json!([{ "name": "take", "event": "on_create", "actions": [{
+                "type": "update", "target_table": "sales_order", "filter": { "id": "{parent.id}" }, "set": { "total": value }, "validate": validate
+            }] }]);
+            let schemas = HashMap::from([("sales_order".to_string(), schema(v))]);
+            lint_schemas(&schemas, &["sales_order".to_string()]).warnings.iter().any(|w| w.contains("below zero"))
+        };
+        assert!(warned("{current} - {item.qty}", Value::Null) && warned("total - 1", Value::Null));
+        assert!(!warned("{current} + 1", Value::Null) && !warned("total_old - 1", Value::Null));
+        assert!(!warned("total - 1", json!({ "min": { "total": 0 } })));
+    }
+
+    #[test]
+    fn mistakes_in_the_books_are_named() {
+        let entity = |v: Value| -> TableSchema { serde_json::from_value(v).unwrap() };
+        let s = entity(json!({
+            "table": "inv", "columns": [
+                { "name": "id", "type_data": "int" }, { "name": "company_id", "type_data": "int" },
+                { "name": "net_amount", "type_data": "double" }, { "name": "width", "type_data": "float" }
+            ],
+            "foreign_keys": [{ "column": "company_id", "reference_table": "company", "reference_column": "id" }],
+            "state_machine": { "field": "status", "initial": "DRAFT", "transitions": [
+                { "from": ["DRAFT"], "to": "OPEN" }, { "from": "OPEN", "to": "PAID" }, { "from": "VOID", "to": "DRAFT" }
+            ] }
+        }));
+        let mut report = LintReport::default();
+        lint_books(&mut report, "inv", &s);
+        for part in ["primary_key", "'net_amount'", "'company_id' has no index", "to 'VOID'"] {
+            assert!(report.warnings.iter().any(|w| w.contains(part)), "{part}: {report:?}");
+        }
+        assert_eq!(report.warnings.len(), 4, "{report:?}");
+
+        let tenant = |s: &TableSchema| {
+            let mut report = LintReport::default();
+            lint_tenant(&mut report, "inv", s, Some("company_id"));
+            (report.errors.len(), report.warnings.len())
+        };
+        assert_eq!(tenant(&s), (1, 0));
+        let scoped = |filter: Value| {
+            let mut s = s.clone();
+            s.row_scope = serde_json::from_value(json!({ "filter": filter })).unwrap();
+            tenant(&s)
+        };
+        assert_eq!(scoped(json!({ "company_id": "{user.company_id}" })), (0, 0));
+        assert_eq!(scoped(json!([{ "company_id": "{user.company_id}" }, { "created_by_id": "{user.id}" }])), (1, 0));
+        assert_eq!(tenant(&entity(json!({ "table": "unit", "columns": [{ "name": "id", "type_data": "int" }] }))), (0, 1));
     }
 }

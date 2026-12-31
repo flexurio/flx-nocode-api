@@ -8,7 +8,7 @@
 //! and causes the entire transaction to rollback (`tx.rollback()`).
 
 use std::collections::HashMap;
-use chrono::{Duration, Local};
+use chrono::Duration;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 
@@ -41,8 +41,15 @@ pub struct RouteEnv<'a> {
     parent_schema: &'a TableSchema,
     auth_token: Option<&'a str>,
     depth: usize,
+    /// Lines as they were before the write, see [`snapshot_lines`].
+    lines: LineSnapshot,
+    /// The record is being deleted: every loop runs over `lines`.
+    deleting: bool,
     effects: std::sync::Mutex<TriggerEffects>,
 }
+
+/// Rows of a line table before the write, by `(table, foreign key column)`.
+pub type LineSnapshot = HashMap<(String, String), Vec<Value>>;
 
 /// Side effects of a trigger run that the request which fired it has to finish.
 #[derive(Debug, Default)]
@@ -60,7 +67,14 @@ impl<'a> RouteEnv<'a> {
         auth_token: Option<&'a str>,
         depth: usize,
     ) -> Self {
-        Self { state, parent_schema, auth_token, depth, effects: Default::default() }
+        Self { state, parent_schema, auth_token, depth, lines: Default::default(), deleting: false, effects: Default::default() }
+    }
+
+    /// Lines read by [`snapshot_lines`] before the write.
+    pub fn with_lines(mut self, lines: LineSnapshot, deleting: bool) -> Self {
+        self.lines = lines;
+        self.deleting = deleting;
+        self
     }
 
     fn effects(&self) -> std::sync::MutexGuard<'_, TriggerEffects> {
@@ -118,7 +132,7 @@ pub fn evaluate_condition(
 
         // For update / status_change events, if the field didn't change at all, do NOT trigger.
         if (event_name.contains("update") || event_name.contains("status"))
-            && old_val == new_val && !old_record.is_empty() {
+            && same_value(old_val, new_val) && !old_record.is_empty() {
                 return false;
             }
 
@@ -148,6 +162,12 @@ pub fn evaluate_condition(
     true
 }
 
+/// Is a field unchanged, by the same rules `from` and `to` are compared with? `shipped` over
+/// `SHIPPED` must not fire the trigger of SHIPPED again.
+fn same_value(old: Option<&Value>, new: Option<&Value>) -> bool {
+    old == new || old.is_some_and(|o| value_matches(o, new))
+}
+
 /// Flexible value comparison (handles string vs number, case-insensitive strings).
 pub fn value_matches(expected: &Value, actual_opt: Option<&Value>) -> bool {
     let Some(actual) = actual_opt else {
@@ -169,6 +189,100 @@ pub fn value_matches(expected: &Value, actual_opt: Option<&Value>) -> bool {
         (Value::Null, Value::Null) => true,
         _ => expected == actual,
     }
+}
+
+/// Is this action a loop over the lines?
+fn is_line_loop(action: &TriggerAction) -> bool {
+    matches!(action.action_type.to_ascii_lowercase().as_str(), "iterate_detail" | "loop_detail" | "for_each_detail")
+}
+
+/// Does the loop ask for the lines as they were before the update (`"lines": "old"`)?
+fn wants_old_lines(action: &TriggerAction) -> bool {
+    action.lines.as_deref().is_some_and(|l| l.trim().eq_ignore_ascii_case("old"))
+}
+
+/// Table and foreign key column of a loop. The key may be left out when the table is one of the
+/// record's `details[]`.
+fn line_source(action: &TriggerAction, parent: Option<&TableSchema>) -> Result<(String, String), String> {
+    let table = action.detail_table.as_deref().filter(|s| !s.is_empty()).unwrap_or(&action.target_table);
+    if table.is_empty() {
+        return Err("iterate_detail requires 'detail_table' or 'target_table'".to_string());
+    }
+    let declared = || {
+        let detail = parent?.details.iter().find(|d| d.target_table.eq_ignore_ascii_case(table))?;
+        Some(detail.foreign_key_column.as_str()).filter(|c| !c.is_empty())
+    };
+    let column = action.foreign_key.as_deref().filter(|s| !s.is_empty()).or_else(declared).unwrap_or("sales_order_id");
+    Ok((table.to_string(), column.to_string()))
+}
+
+/// Active lines of one record.
+async fn read_lines(
+    db_type: &DbType,
+    tx: &mut (dyn TxStore + '_),
+    parent: Option<&TableSchema>,
+    (table, column): (&str, &str),
+    record: &Map<String, Value>,
+    parent_pk: &str,
+) -> Result<Vec<Value>, String> {
+    let schema = crate::registry::schema_of_table(table);
+    let key_type = schema.as_ref().and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))).map(|c| c.type_data.clone());
+    // `details[].parent_key_column`: the lines may refer to another column than the key.
+    let key = parent
+        .and_then(|p| p.details.iter().find(|d| d.target_table.eq_ignore_ascii_case(table) && d.foreign_key_column.eq_ignore_ascii_case(column)))
+        .and_then(|d| d.parent_key_column.as_deref())
+        .filter(|c| !c.is_empty() && *c != "id")
+        .and_then(|c| record.get(c))
+        .map(json_val_to_str)
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| parent_pk.to_string());
+    // Typed after the column: `0012` in a text column is not the number 12.
+    let key = match key_type {
+        Some(t) => crate::nocode::pk_utils::dbparam_from_str_and_type(&key, &t),
+        None => coerce_dbparam(&key),
+    };
+    let active = if has_column(schema.as_ref(), "deleted_at") { " AND deleted_at IS NULL" } else { "" };
+    let sql = format!("SELECT * FROM {} WHERE {} = ?{}", table, column, active);
+    tx.raw_sql(&crate::database::state::rehydrate_placeholders(&sql, db_type.as_str()), vec![key])
+        .await
+        .map_err(|e| format!("Querying detail items from '{}' failed: {}", table, e))
+}
+
+/// Read the lines the triggers of `event` need as they were before the write: all loops of a
+/// delete (the lines go with the document), and those of an update that say `"lines": "old"`.
+pub async fn snapshot_lines(
+    db_type: &DbType,
+    tx: &mut (dyn TxStore + '_),
+    schema: &TableSchema,
+    record: &Map<String, Value>,
+    parent_pk: &str,
+    event: &str,
+) -> Result<LineSnapshot, String> {
+    let event = normalize_trigger_event(event);
+    let mut wanted = Vec::new();
+    let mut open: Vec<&TriggerAction> =
+        schema.action_triggers.iter().filter(|t| event_matches(&t.event, &event)).flat_map(|t| &t.actions).collect();
+    while let Some(action) = open.pop() {
+        if is_line_loop(action) && (event == "delete" || wants_old_lines(action)) {
+            wanted.push(line_source(action, Some(schema))?);
+        }
+        open.extend(action.actions.iter().flatten());
+    }
+    let mut lines = LineSnapshot::new();
+    for source in wanted {
+        if let std::collections::hash_map::Entry::Vacant(free) = lines.entry(source) {
+            let (table, column) = free.key();
+            let rows = read_lines(db_type, &mut *tx, Some(schema), (table, column), record, parent_pk).await?;
+            free.insert(rows);
+        }
+    }
+    Ok(lines)
+}
+
+/// Does a trigger declared for `declared` run on the (normalized) `event`?
+fn event_matches(declared: &str, event: &str) -> bool {
+    let declared = normalize_trigger_event(declared);
+    declared == event || (event == "update" && declared == "status_change") || declared == "any"
 }
 
 /// Runtime state maintained across actions within a single trigger execution.
@@ -260,6 +374,10 @@ async fn trigger_insert_row(
     runtime: &TriggerRuntime,
 ) -> Result<(), String> {
     let audit_t = crate::nocode::audit_trail::audit_target_for_table(target_table);
+    if let Some(schema) = crate::registry::schema_of_table(target_table).filter(|s| s.period_lock.is_some()) {
+        let row: Map<String, Value> = cols.iter().cloned().zip(resolved.iter().cloned().map(Value::String)).collect();
+        crate::nocode::period_lock::check(tx, db_type.as_str(), &schema, &[&row]).await?;
+    }
     let params: Vec<DbParam> = cols
         .iter()
         .zip(params)
@@ -480,43 +598,87 @@ fn split_fallback(token: &str) -> (&str, Option<&str>) {
 /// - `{if: <condition> ? <true_val> : <false_val>}`: conditional logic
 /// - `{now:YYYY-MM-DD}`, `{now+30d:YYYY-MM-DD}`, `{now()}`
 /// - `{<var>|<default>}`: fallback syntax
+///
+/// For texts people read (messages, e-mails): what cannot be resolved is left empty, a formula that
+/// fails shows its error. Values that are stored go through [`interpolate_value`].
 pub fn interpolate_string_full(
     template: &str,
     ctx: &TriggerContext,
     runtime_opt: Option<&TriggerRuntime>,
     item_opt: Option<&Map<String, Value>>,
 ) -> String {
-    let mut output = String::new();
-    let chars: Vec<char> = template.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
+    let lenient = |token: &str| -> Result<String, String> {
+        Ok(resolve_single_token(token, ctx, runtime_opt, item_opt).unwrap_or_else(|e| match is_formula(token.trim()) {
+            true => e,
+            false => String::new(),
+        }))
+    };
+    replace_tokens(template, &lenient).unwrap_or_default()
+}
 
-    while i < len {
-        if chars[i] == '{' {
-            let start = i + 1;
-            let mut depth = 1;
-            let mut j = start;
-            while j < len && depth > 0 {
-                if chars[j] == '{' {
-                    depth += 1;
-                } else if chars[j] == '}' {
-                    depth -= 1;
-                }
-                j += 1;
+/// [`interpolate_string_full`] for a value that is written or compared: a formula that fails and a
+/// column that does not exist stop the transaction, unless the token has a `|fallback`.
+fn interpolate_value(
+    template: &str,
+    ctx: &TriggerContext,
+    runtime_opt: Option<&TriggerRuntime>,
+    item_opt: Option<&Map<String, Value>>,
+) -> Result<String, String> {
+    replace_tokens(template, &|token| resolve_single_token(token, ctx, runtime_opt, item_opt))
+}
+
+fn is_formula(expr: &str) -> bool {
+    ["calc:", "math:", "eval:"].iter().any(|p| expr.starts_with(p))
+}
+
+/// Replace every `{token}` (braces may nest) of `template`.
+fn replace_tokens(template: &str, resolve: &dyn Fn(&str) -> Result<String, String>) -> Result<String, String> {
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let mut depth = 0usize;
+        let close = rest[open..].char_indices().find_map(|(i, c)| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
             }
-            if depth == 0 {
-                let raw_token: String = chars[start..j - 1].iter().collect();
-                let resolved = resolve_single_token(&raw_token, ctx, runtime_opt, item_opt);
-                output.push_str(&resolved);
-                i = j;
-                continue;
-            }
-        }
-        output.push(chars[i]);
-        i += 1;
+            (depth == 0).then_some(open + i)
+        });
+        let Some(close) = close else {
+            // Not closed: text.
+            output.push_str(&rest[..=open]);
+            rest = &rest[open + 1..];
+            continue;
+        };
+        output.push_str(&rest[..open]);
+        output.push_str(&resolve(&rest[open + 1..close])?);
+        rest = &rest[close + 1..];
     }
+    output.push_str(rest);
+    Ok(output)
+}
 
-    output
+/// `{parent.<path>}` names no column, list or key of the record: a typing mistake that would
+/// otherwise be stored as an empty value.
+fn check_parent_path(ctx: &TriggerContext, path: &str) -> Result<(), String> {
+    let name = path.split('.').next().unwrap_or(path);
+    let Some(schema) = ctx.env.map(|e| e.parent_schema) else { return Ok(()) };
+    let known = ctx.new_record.contains_key(name)
+        || ctx.old_record.contains_key(name)
+        || schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+        || schema.details.iter().any(|d| d.field == name);
+    if known { Ok(()) } else { Err(format!("'{{parent.{}}}': '{}' has no column '{}'", path, schema.table, name)) }
+}
+
+/// The same for `{item.<column>}`. A path may lead into an optional lookup, so only plain columns count.
+fn check_item_path(item: Option<&Map<String, Value>>, path: &str) -> Result<(), String> {
+    match item {
+        Some(item) if !path.contains('.') && !item.is_empty() && !item.contains_key(path) => {
+            Err(format!("'{{item.{}}}': the line has no column '{}'", path, path))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[allow(dead_code)]
@@ -533,21 +695,21 @@ fn resolve_single_token(
     ctx: &TriggerContext,
     runtime_opt: Option<&TriggerRuntime>,
     item_opt: Option<&Map<String, Value>>,
-) -> String {
+) -> Result<String, String> {
     let (expr, fallback) = split_fallback(raw_token);
 
     // 1. Date interpolation: e.g. "now:YYYY-MM-DD" or "now+30d:YYYY-MM-DD"
     if expr == "now()" || expr.starts_with("now") || expr.starts_with("date:") {
-        return format_date_expression(expr);
+        return Ok(format_date_expression(expr));
     }
 
     // 2. Math formula: e.g. "{calc: item.qty * product.cost_price}"
-    if (expr.starts_with("calc:") || expr.starts_with("math:") || expr.starts_with("eval:"))
+    if is_formula(expr)
         && let Some((_, formula)) = expr.split_once(':')
     {
         return match eval_formula(formula, &TriggerScope { ctx, runtime: runtime_opt, item: item_opt }) {
-            Ok(val) => decimal_text(val),
-            Err(e) => fallback.unwrap_or(&e).to_string(),
+            Ok(val) => Ok(decimal_text(val)),
+            Err(e) => fallback.map(str::to_string).ok_or(e),
         };
     }
 
@@ -555,7 +717,7 @@ fn resolve_single_token(
     if (expr.starts_with("if:") || expr.starts_with("case:"))
         && let Some((_, cond_expr)) = expr.split_once(':')
             && let Some(res) = eval_conditional_token(cond_expr, ctx, runtime_opt, item_opt) {
-                return res;
+                return Ok(res);
             }
 
     // 4. Sequence token: e.g. "{seq:AR_INVOICE}" or "{seq:AR_INVOICE:INV/{YYYY}/{MM}/{0000ID}}"
@@ -567,73 +729,79 @@ fn resolve_single_token(
             };
             if let Some(runtime) = runtime_opt
                 && let Some(seq_val) = runtime.sequences.get(key) {
-                    return seq_val.clone();
+                    return Ok(seq_val.clone());
                 }
         }
 
     // 5. Resolving parent / item / acc / lookup / request references
     if let Some(prop) = expr.strip_prefix("parent.") {
         if let Some(v) = resolve_parent(ctx, prop) {
-            return json_val_to_str(&v);
+            return Ok(json_val_to_str(&v));
+        }
+        if fallback.is_none() {
+            check_parent_path(ctx, prop)?;
         }
     } else if let Some(prop) = expr.strip_prefix("item.") {
         if let Some(item) = item_opt {
             let item_obj = Value::Object(item.clone());
             if let Some(v) = resolve_nested_json(&item_obj, prop) {
-                return json_val_to_str(&v);
+                return Ok(json_val_to_str(&v));
             }
+        }
+        if fallback.is_none() {
+            check_item_path(item_opt, prop)?;
         }
     } else if let Some(prop) = expr.strip_prefix("acc.").or_else(|| expr.strip_prefix("accumulated.")) {
         if let Some(runtime) = runtime_opt
             && let Some(v) = runtime.accumulated.get(prop) {
-                return decimal_text(*v);
+                return Ok(decimal_text(*v));
             }
     } else if let Some(prop) = expr.strip_prefix("lookup.") {
         if let Some(runtime) = runtime_opt {
             let lookup_obj = Value::Object(runtime.lookups.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
             if let Some(v) = resolve_nested_json(&lookup_obj, prop) {
-                return json_val_to_str(&v);
+                return Ok(json_val_to_str(&v));
             }
         }
     } else if let Some(prop) = expr.strip_prefix("request.") {
         if let Some(v) = resolve_nested_json(ctx.request_body, prop) {
-            return json_val_to_str(&v);
+            return Ok(json_val_to_str(&v));
         }
     } else if let Some(prop) = expr.strip_prefix("user.") {
         if let Ok(Some(val)) = crate::database::state::resolve_user_placeholder_str(prop, ctx.claims) {
-            return val;
+            return Ok(val);
         }
     } else {
         // Direct lookups: check item first, then lookups, then accumulators, then parent, then request
         if let Some(item) = item_opt {
             let item_obj = Value::Object(item.clone());
             if let Some(v) = resolve_nested_json(&item_obj, expr) {
-                return json_val_to_str(&v);
+                return Ok(json_val_to_str(&v));
             }
         }
         if let Some(runtime) = runtime_opt {
             let lookup_obj = Value::Object(runtime.lookups.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
             if let Some(v) = resolve_nested_json(&lookup_obj, expr) {
-                return json_val_to_str(&v);
+                return Ok(json_val_to_str(&v));
             }
             if let Some(v) = runtime.accumulated.get(expr) {
-                return decimal_text(*v);
+                return Ok(decimal_text(*v));
             }
         }
         let parent_obj = Value::Object(ctx.new_record.clone());
         if let Some(v) = resolve_nested_json(&parent_obj, expr) {
-            return json_val_to_str(&v);
+            return Ok(json_val_to_str(&v));
         }
         let old_obj = Value::Object(ctx.old_record.clone());
         if let Some(v) = resolve_nested_json(&old_obj, expr) {
-            return json_val_to_str(&v);
+            return Ok(json_val_to_str(&v));
         }
         if let Some(v) = resolve_nested_json(ctx.request_body, expr) {
-            return json_val_to_str(&v);
+            return Ok(json_val_to_str(&v));
         }
     }
 
-    fallback.unwrap_or("").to_string()
+    Ok(fallback.unwrap_or("").to_string())
 }
 
 fn json_val_to_str(v: &Value) -> String {
@@ -648,7 +816,7 @@ fn json_val_to_str(v: &Value) -> String {
 
 /// Parse date formulas such as `now:YYYY-MM-DD`, `now+30d:YYYY-MM-DD`, `now()`
 fn format_date_expression(expr: &str) -> String {
-    let now = Local::now();
+    let now = crate::clock::business_now();
     let mut target_date = now;
 
     if expr.contains('+')
@@ -691,7 +859,7 @@ fn compute_set_value(
     };
     eval_number(set_expr, &with_current).or_else(|_| {
         // Formulas with nested templates (`qty - {calc: ...}`): resolve those first.
-        let resolved = interpolate_string_full(set_expr, ctx, runtime, item);
+        let resolved = interpolate_value(set_expr, ctx, runtime, item)?;
         eval_number(resolved.trim(), &with_current)
             .map_err(|e| format!("Unsupported set expression: '{}' ({})", set_expr, e))
     })
@@ -750,7 +918,7 @@ fn resolve_template_dbparam(
         };
         return Ok((display, param));
     }
-    let resolved = interpolate_string_full(tmpl, ctx, runtime_opt, item_opt);
+    let resolved = interpolate_value(tmpl, ctx, runtime_opt, item_opt)?;
     let param = coerce_dbparam(&resolved);
     Ok((resolved, param))
 }
@@ -786,9 +954,14 @@ fn resolve_template_value(
             runtime.lookups.get(alias).and_then(|v| resolve_nested_json(v, rest))
         };
         if let Some(path) = expr.strip_prefix("parent.") {
-            return Ok(resolve_parent(ctx, path).unwrap_or(Value::Null));
+            let found = resolve_parent(ctx, path);
+            if found.is_none() {
+                check_parent_path(ctx, path)?;
+            }
+            return Ok(found.unwrap_or(Value::Null));
         }
         if let Some(path) = expr.strip_prefix("item.") {
+            check_item_path(item_opt, path)?;
             return Ok(in_item(path).unwrap_or(Value::Null));
         }
         if let Some(path) = expr.strip_prefix("request.") {
@@ -801,7 +974,7 @@ fn resolve_template_value(
             return Ok(v);
         }
     }
-    Ok(Value::String(interpolate_string_full(tmpl, ctx, Some(runtime), item_opt)))
+    interpolate_value(tmpl, ctx, Some(runtime), item_opt).map(Value::String)
 }
 
 /// [`resolve_template_value`] applied to every string inside `tmpl` (objects and arrays included).
@@ -1051,7 +1224,7 @@ mod rfc3339_tests {
 
 /// Parse and expand a sequence pattern (e.g. `INV/{YYYY}/{MM}/{0000ID}`) into prefix, width, and suffix.
 pub fn parse_sequence_pattern(pattern: &str) -> (String, usize, String) {
-    let now = Local::now();
+    let now = crate::clock::business_now();
     let yyyy = now.format("%Y").to_string();
     let yy = now.format("%y").to_string();
     let mm = now.format("%m").to_string();
@@ -1243,12 +1416,7 @@ pub async fn execute_triggers_audited<'a>(
     let event_norm = normalize_trigger_event(event_name);
     for trigger in &table_schema.action_triggers {
         // Match event name; "update", "on_update" and "ON_UPDATE" are all the same event.
-        let trigger_event = normalize_trigger_event(&trigger.event);
-        let matches_event = trigger_event == event_norm
-            || (event_norm == "update" && trigger_event == "status_change")
-            || trigger_event == "any";
-
-        if !matches_event {
+        if !event_matches(&trigger.event, &event_norm) {
             continue;
         }
 
@@ -1337,7 +1505,8 @@ fn resolve_update_set(
                     update_params.push(res?);
                     continue;
                 }
-                let resolved_str = interpolate_string_full(expr_str, ctx, Some(runtime), item_opt);
+                let resolved_str = interpolate_value(expr_str, ctx, Some(runtime), item_opt)
+                    .map_err(|e| format!("Set '{}' of '{}': {}", col, target_table, e))?;
                 let trimmed = resolved_str.trim();
 
                 if is_date_format(trimmed) {
@@ -1346,21 +1515,37 @@ fn resolve_update_set(
                 }
 
                 let current = existing_row.get(col);
-                let current_val = current.map(json_val_to_str).and_then(|s| s.trim().parse().ok()).unwrap_or_default();
+                let current_text = current.map(json_val_to_str).unwrap_or_default();
+                // An empty stock column counts as 0; one that holds no number cannot be calculated with.
+                let current_val: Option<Decimal> = match current_text.trim() {
+                    "" => Some(Decimal::ZERO),
+                    text => text.parse().ok().or_else(|| Decimal::from_scientific(text).ok()),
+                };
+                let uses_current = mentions(expr_str, col) || mentions(expr_str, "current");
                 let is_explicit_math = ["calc:", "math:", "eval:"].iter().any(|p| expr_str.contains(p));
                 // "A-1/B-2" in a text column is not a subtraction.
-                let is_text = crate::registry::schema_of_table(target_table)
-                    .as_ref()
-                    .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
-                    .is_some_and(|c| crate::nocode::repositories::data_read_repo::is_text_type(&c.type_data));
+                let type_data = crate::registry::schema_of_table(target_table)
+                    .and_then(|s| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)).map(|c| c.type_data.clone()));
+                let is_text = type_data.as_deref().is_some_and(crate::nocode::repositories::data_read_repo::is_text_type);
+                let is_numeric = match type_data.as_deref() {
+                    Some(t) => crate::nocode::computed::is_number_type(t),
+                    None => current.is_some_and(Value::is_number),
+                };
                 let maybe_math = !is_text && (trimmed.contains(['+', '-', '*', '/']) || current.is_some_and(Value::is_number));
 
                 if is_explicit_math || maybe_math {
-                    if let Ok(new_val) = compute_set_value(col, current_val, expr_str, ctx, Some(runtime), item_opt) {
+                    let computed = match current_val {
+                        None if uses_current => Err(format!("the stored value '{}' is not a number", current_text)),
+                        _ => compute_set_value(col, current_val.unwrap_or_default(), expr_str, ctx, Some(runtime), item_opt),
+                    };
+                    if let Ok(new_val) = computed {
                         // Enforce minimum validation constraint (e.g. preventing negative inventory)
                         if let Some(validate) = &action.validate
                             && let Some(min) = validate.min.as_ref().and_then(|m| m.get(col))
-                            && let min = json_val_to_str(min).parse::<Decimal>().unwrap_or_default()
+                            && let min = json_val_to_str(min)
+                                .trim()
+                                .parse::<Decimal>()
+                                .map_err(|_| format!("validate.min of '{}': '{}' is not a number", col, json_val_to_str(min)))?
                             && new_val < min
                         {
                             return Err(match &validate.error_message {
@@ -1373,8 +1558,14 @@ fn resolve_update_set(
                         }
                         update_params.push(decimal_param(new_val));
                         continue;
-                    } else if is_explicit_math {
-                        return Err(format!("Failed evaluating math expression for '{}': {}", col, expr_str));
+                    }
+                    // A failed calculation is never stored as the text it was written in.
+                    let holds_text = !trimmed.is_empty() && matches!(coerce_dbparam(trimmed), DbParam::Str(_));
+                    if is_explicit_math || (holds_text && is_numeric) || (!trimmed.is_empty() && !is_text && uses_current) {
+                        return Err(format!(
+                            "Failed evaluating math expression for '{}': {} ({})",
+                            col, expr_str, computed.err().unwrap_or_default()
+                        ));
                     }
                 }
 
@@ -1394,6 +1585,49 @@ fn resolve_update_set(
         }
     }
     Ok((update_assignments, update_params))
+}
+
+/// The cached pages of a table written directly are stale after the commit.
+fn touched_table(ctx: &TriggerContext<'_>, table: &str) {
+    if let Some(env) = ctx.env {
+        let route = crate::registry::route_of_table(table).map_or_else(|| table.to_string(), |(route, _)| route);
+        env.effects().touched_routes.push(route);
+    }
+}
+
+/// Does `expr` contain `name` as a word, outside `{…}` references to other records?
+fn mentions(expr: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    expr.split(|c| !word(c)).any(|w| w.eq_ignore_ascii_case(name))
+}
+
+/// Add to an accumulator; an overflow is an error, not a panic.
+fn accumulate(runtime: &mut TriggerRuntime, key: &str, value: Decimal) -> Result<(), String> {
+    let total = runtime.accumulated.entry(key.to_string()).or_default();
+    *total = total.checked_add(value).ok_or_else(|| format!("The total '{}' is out of range", key))?;
+    Ok(())
+}
+
+/// Debit or credit of a journal row. Empty is 0; anything else must be a number.
+fn journal_amount(
+    row: &Map<String, Value>,
+    field: &str,
+    ctx: &TriggerContext<'_>,
+    runtime: &TriggerRuntime,
+    item: Option<&Map<String, Value>>,
+) -> Result<Decimal, String> {
+    let text = match row.get(field) {
+        None => return Ok(Decimal::ZERO),
+        Some(Value::String(s)) => interpolate_value(s, ctx, Some(runtime), item)?,
+        Some(other) => json_val_to_str(other),
+    };
+    match text.trim() {
+        "" => Ok(Decimal::ZERO),
+        t => t
+            .parse()
+            .or_else(|_| Decimal::from_scientific(t))
+            .map_err(|_| format!("Double-entry balancing: '{}' of a journal row is not a number: '{}'", field, t)),
+    }
 }
 
 type ActionFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Map<String, Value>>, String>> + Send + 'a>>;
@@ -1451,7 +1685,12 @@ fn execute_action<'a>(
 
                 if rows.is_empty() {
                     if action.optional == Some(true) {
-                        return Ok(item_opt);
+                        // Known but empty: in a loop the row found for the previous line would stay.
+                        runtime.lookups.insert(alias.to_string(), Value::Null);
+                        return Ok(item_opt.map(|mut item| {
+                            item.insert(alias.to_string(), Value::Null);
+                            item
+                        }));
                     } else {
                         return Err(format!(
                             "Lookup in table '{}' with filter {:?} returned no record",
@@ -1480,7 +1719,7 @@ fn execute_action<'a>(
                             formula_val.as_str().unwrap_or(""),
                             &TriggerScope { ctx, runtime: Some(runtime), item: item_opt.as_ref() },
                         )?;
-                        *runtime.accumulated.entry(acc_key.clone()).or_default() += val;
+                        accumulate(runtime, acc_key, val)?;
                     }
                 }
                 Ok(item_opt)
@@ -1488,57 +1727,25 @@ fn execute_action<'a>(
 
             // ── 3. Iterate Detail (Line Items / BOM) ─────────────────────────────
             "iterate_detail" | "loop_detail" | "for_each_detail" => {
-                let detail_table = action
-                    .detail_table
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&action.target_table);
-
-                if detail_table.is_empty() {
-                    return Err("iterate_detail requires 'detail_table' or 'target_table'".to_string());
-                }
-
-                let fk_column = action
-                    .foreign_key
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("sales_order_id");
-
-                // Query active child items belonging to this parent header (exclude soft-deleted rows)
-                let has_deleted_at = has_column(crate::registry::schema_of_table(detail_table).as_ref(), "deleted_at");
-                let select_sql = if has_deleted_at {
-                    format!(
-                        "SELECT * FROM {} WHERE {} = ? AND deleted_at IS NULL",
-                        detail_table, fk_column
-                    )
-                } else {
-                    format!(
-                        "SELECT * FROM {} WHERE {} = ?",
-                        detail_table, fk_column
-                    )
+                let parent_schema = ctx.env.map(|e| e.parent_schema);
+                let (detail_table, fk_column) = line_source(action, parent_schema)?;
+                // The lines as they were before the write, or as they are now.
+                let before = ctx.env.filter(|e| e.deleting || wants_old_lines(action));
+                let known = before.and_then(|e| e.lines.get(&(detail_table.clone(), fk_column.clone()))).cloned();
+                let mut sorted_items = match known {
+                    Some(rows) => rows,
+                    None if wants_old_lines(action) => Vec::new(),
+                    None => {
+                        let record = if ctx.new_record.is_empty() { ctx.old_record } else { ctx.new_record };
+                        read_lines(&db_type, &mut *tx, parent_schema, (&detail_table, &fk_column), record, ctx.parent_pk).await?
+                    }
                 };
-                let built_sql = crate::database::state::rehydrate_placeholders(
-                    &select_sql,
-                    db_type.as_str(),
-                );
 
-                let fk_param = coerce_dbparam(ctx.parent_pk);
-                let items = tx
-                    .raw_sql(&built_sql, vec![fk_param])
-                    .await
-                    .map_err(|e| format!("Querying detail items from '{}' failed: {}", detail_table, e))?;
-
-                // Sort items deterministically by key to eliminate circular wait deadlocks across concurrent transactions
-                let mut sorted_items = items;
-                sorted_items.sort_by(|a, b| {
-                    let get_sort_key = |val: &Value| -> String {
-                        if let Value::Object(m) = val
-                            && let Some(id) = m.get("id").or_else(|| m.get("product_id")).or_else(|| m.get("item_id")) {
-                                return json_val_to_str(id);
-                            }
-                        "".to_string()
-                    };
-                    get_sort_key(a).cmp(&get_sort_key(b))
+                // One order for everybody, so that two transactions lock the same rows in the same
+                // sequence. Numbers as numbers: "10" sorts before "9".
+                sorted_items.sort_by_cached_key(|row| {
+                    let id = ["id", "product_id", "item_id"].iter().find_map(|k| row.get(k)).map(json_val_to_str).unwrap_or_default();
+                    (id.parse::<i64>().unwrap_or(i64::MAX), id)
                 });
 
                 let sub_actions = action.actions.as_deref().unwrap_or(&[]);
@@ -1558,7 +1765,7 @@ fn execute_action<'a>(
                                 formula_val.as_str().unwrap_or(""),
                                 &TriggerScope { ctx, runtime: Some(runtime), item: Some(&current_item) },
                             )?;
-                            *runtime.accumulated.entry(acc_key.clone()).or_default() += val;
+                            accumulate(runtime, acc_key, val)?;
                         }
                     }
                 }
@@ -1671,13 +1878,28 @@ fn execute_action<'a>(
                 }
 
                 // CPOB audit trail: diff locked pre-image rows against their post-image.
-                if let Some(t) = crate::nocode::audit_trail::audit_target_for_table(target_table) {
+                let audited = crate::nocode::audit_trail::audit_target_for_table(target_table);
+                let dated = schema.as_ref().is_some_and(|s| s.period_lock.is_some());
+                let target = audited.clone().or_else(|| dated.then(|| crate::nocode::audit_trail::target_for_table(target_table)).flatten());
+                if let Some(t) = target {
                     let after = crate::nocode::audit_trail::reselect_by_pks(tx, &t, &rows)
                         .await
-                        .map_err(|e| format!("Error recording audit trail: {}", e))?;
-                    audit_trigger_snapshot(tx, &t, &rows, &after, ctx, runtime).await?;
+                        .map_err(|e| format!("Error reading '{}': {}", target_table, e))?;
+                    if dated {
+                        let key = |row: &Value| row.as_object().and_then(|m| crate::nocode::audit_trail::row_pk(m, &t.pk_cols));
+                        for old in &rows {
+                            let new = after.iter().find(|n| key(n) == key(old)).unwrap_or(old);
+                            if let (Some(old), Some(new)) = (old.as_object(), new.as_object()) {
+                                crate::nocode::period_lock::check_change(tx, db_type.as_str(), &t.schema, old, new, &[]).await?;
+                            }
+                        }
+                    }
+                    if audited.is_some() {
+                        audit_trigger_snapshot(tx, &t, &rows, &after, ctx, runtime).await?;
+                    }
                 }
 
+                touched_table(ctx, target_table);
                 Ok(item_opt)
             }
 
@@ -1721,6 +1943,7 @@ fn execute_action<'a>(
 
                 trigger_insert_row(&db_type, tx, target_table, &cols, &resolved, params, ctx, runtime).await?;
 
+                touched_table(ctx, target_table);
                 Ok(item_opt)
             }
 
@@ -1747,29 +1970,13 @@ fn execute_action<'a>(
                     && let Some(bal) = &validate.assert_balanced {
                         let debit_field = &bal.debit_field;
                         let credit_field = &bal.credit_field;
-                        let tolerance = bal.tolerance.unwrap_or(0.001);
+                        let tolerance = bal.tolerance.and_then(Decimal::from_f64_retain).unwrap_or(Decimal::new(1, 3));
 
-                        let mut total_debit = 0.0;
-                        let mut total_credit = 0.0;
-
+                        let (mut total_debit, mut total_credit) = (Decimal::ZERO, Decimal::ZERO);
                         for row_map in rows {
-                            if let Some(val) = row_map.get(debit_field) {
-                                let resolved = match val {
-                                    Value::String(s) => interpolate_string_full(s, ctx, Some(runtime), item_opt.as_ref()),
-                                    other => json_val_to_str(other),
-                                };
-                                if let Ok(n) = resolved.parse::<f64>() {
-                                    total_debit += n;
-                                }
-                            }
-                            if let Some(val) = row_map.get(credit_field) {
-                                let resolved = match val {
-                                    Value::String(s) => interpolate_string_full(s, ctx, Some(runtime), item_opt.as_ref()),
-                                    other => json_val_to_str(other),
-                                };
-                                if let Ok(n) = resolved.parse::<f64>() {
-                                    total_credit += n;
-                                }
+                            for (field, total) in [(debit_field, &mut total_debit), (credit_field, &mut total_credit)] {
+                                let amount = journal_amount(row_map, field, ctx, runtime, item_opt.as_ref())?;
+                                *total = total.checked_add(amount).ok_or("Double-entry balancing: the total is out of range")?;
                             }
                         }
 
@@ -1814,6 +2021,7 @@ fn execute_action<'a>(
                         .map_err(|e| e.replacen("Failed to insert into", "Failed batch insert into", 1))?;
                 }
 
+                touched_table(ctx, target_table);
                 Ok(item_opt)
             }
 
@@ -2013,12 +2221,18 @@ fn execute_action<'a>(
                 let schema = crate::registry::schema_of_table(target_table);
                 let audited = crate::nocode::audit_trail::audit_target_for_table(target_table);
                 let mut before = Vec::new();
-                if audited.is_some() {
+                let dated = schema.as_ref().filter(|s| s.period_lock.is_some());
+                if audited.is_some() || dated.is_some() {
                     let select = crate::nocode::pk_utils::select_for_update_sql(target_table, &where_sql, db_type.as_str());
                     before = tx
                         .raw_sql(&select, params.clone())
                         .await
                         .map_err(|e| format!("Error querying record in '{}': {}", target_table, e))?;
+                }
+                for row in before.iter().filter_map(Value::as_object) {
+                    if let Some(schema) = dated {
+                        crate::nocode::period_lock::check(tx, db_type.as_str(), schema, &[row]).await?;
+                    }
                 }
                 let soft = schema.as_ref().is_some_and(|s| s.del.type_delete == "soft") && has_column(schema.as_ref(), "deleted_at");
                 let (sql, params) = if soft {
@@ -2170,6 +2384,9 @@ fn execute_action<'a>(
                 tx.raw_sql(&built_sql, params)
                     .await
                     .map_err(|e| format!("Custom SQL action failed: {}", e))?;
+                if let Some(env) = ctx.env {
+                    env.effects().touched_routes.extend(crate::registry::routes_written_by(stmt));
+                }
 
                 Ok(item_opt)
             }
@@ -2182,6 +2399,7 @@ fn execute_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Local;
 
     #[test]
     fn trigger_event_names_are_normalized() {

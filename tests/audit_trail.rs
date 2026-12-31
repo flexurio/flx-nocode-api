@@ -231,6 +231,7 @@ async fn start_server() -> Server {
         .env("PORT", port.to_string())
         .env("HOST", "127.0.0.1")
         .env("REQUIRE_AUTH", "true")
+        .env("JWT_USER_CHECK_SECS", "0")
         .env("ADMIN_ROLES", "admin,Super Admin")
         .env("RATE_LIMIT_ALL_PER_SEC", "0")
         .env("OUTBOX_ENABLED", "false")

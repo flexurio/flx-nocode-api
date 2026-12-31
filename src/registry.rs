@@ -39,6 +39,44 @@ pub struct Registry {
     /// Merged declarative cron schedules (hot-reloaded with the registry).
     pub schedules: Arc<Vec<ScheduleDef>>,
     pub oidc: Vec<crate::oidc::Provider>,
+    /// Table (lower case) -> routes whose `GET` reads it: their own, joins, conditions, reports.
+    readers: HashMap<String, Vec<String>>,
+    /// The same on every replica that serves the same configuration.
+    pub hash: String,
+}
+
+fn hash_of(loaded: &LoadedConfig) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let entities: std::collections::BTreeMap<_, _> = loaded.fingerprints.iter().collect();
+    (entities, &loaded.config.routes, loaded.rules.to_string()).hash(&mut h);
+    (format!("{:?}", loaded.config.route_publics), format!("{:?}", loaded.schedules)).hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Registered tables that are named in the read query of each route.
+fn readers_of_tables(schemas: &HashMap<String, Arc<TableSchema>>) -> HashMap<String, Vec<String>> {
+    let tables: HashSet<String> = schemas.values().map(|s| s.table.to_ascii_lowercase()).collect();
+    let mut readers: HashMap<String, Vec<String>> = HashMap::new();
+    for (route, schema) in schemas {
+        let mut sql = vec![schema.table.as_str()];
+        for join in &schema.get.join_tables {
+            sql.extend([join.table.as_str(), join.logical.as_str()]);
+        }
+        sql.extend(schema.get.columns.iter().filter(|c| c.contains('(')).map(String::as_str));
+        sql.extend(schema.get.where_clause.iter().chain(&schema.get.having).map(String::as_str));
+        sql.extend(schema.report.iter().map(|r| r.sql.as_str()));
+        let words: HashSet<String> = sql
+            .iter()
+            .flat_map(|s| s.split(|c: char| !c.is_alphanumeric() && c != '_'))
+            .map(str::to_ascii_lowercase)
+            .filter(|w| tables.contains(w))
+            .collect();
+        for table in words {
+            readers.entry(table).or_default().push(route.clone());
+        }
+    }
+    readers
 }
 
 impl Registry {
@@ -55,6 +93,8 @@ impl Registry {
             fingerprints: loaded.fingerprints.clone(),
             schedules: Arc::new(loaded.schedules.clone()),
             oidc: loaded.config.oidc.clone(),
+            readers: readers_of_tables(&loaded.schemas),
+            hash: hash_of(loaded),
         }
     }
 
@@ -126,6 +166,26 @@ pub fn routes_embedding(route: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// Other routes whose `GET` reads the table of `route`: a join, a condition, a report, or the same
+/// table under another name.
+pub fn routes_reading(route: &str) -> Vec<String> {
+    let registry = current();
+    let table = registry.schema(route).map_or_else(|| route.to_string(), |s| s.table.clone()).to_ascii_lowercase();
+    registry.readers.get(&table).into_iter().flatten().filter(|r| *r != route).cloned().collect()
+}
+
+/// Routes of the tables that `sql` writes.
+pub fn routes_written_by(sql: &str) -> Vec<String> {
+    static WRITE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:insert\s+(?:ignore\s+)?into|replace\s+into|merge\s+(?:into\s+)?|delete\s+from|truncate\s+(?:table\s+)?|update)\s*((?:[\w"`\[\]]+\.)*[\w"`\[\]]+)"#).unwrap()
+    });
+    WRITE
+        .captures_iter(sql)
+        .filter_map(|c| c[1].rsplit('.').next().map(|t| t.trim_matches(['"', '`', '[', ']']).to_string()))
+        .filter_map(|table| route_of_table(&table).map(|(route, _)| route))
+        .collect()
 }
 
 /// Routes of the lines of `schema`, and of their lines.
@@ -290,6 +350,75 @@ pub async fn reload(state: &AppState) -> Result<ReloadReport, String> {
     Ok(report)
 }
 
+/// Counts the changes of the configuration that were put into service, on whichever replica.
+const CHANGES: &str = "config:changes";
+/// The value of [`CHANGES`] this replica has followed.
+static FOLLOWED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+static FOLLOW_ERROR: Lazy<ArcSwap<Option<String>>> = Lazy::new(|| ArcSwap::from_pointee(None));
+
+/// Why the configuration on disk is not the one in service, if another replica announced one.
+pub fn follow_error() -> Option<String> {
+    FOLLOW_ERROR.load().as_ref().clone()
+}
+
+/// The configuration directory changed and this replica has reloaded it: tell the others.
+pub async fn announce(state: &AppState) {
+    match crate::nocode::sequences::bump(state.store.as_ref(), state.db_type.as_str(), CHANGES).await {
+        Ok(n) => FOLLOWED.store(n, std::sync::atomic::Ordering::SeqCst),
+        Err(e) => log_output("WARN", "CONFIG-RELOAD", "announce", format!("the other replicas may not notice: {}", e), true),
+    }
+    FOLLOW_ERROR.store(Arc::new(None));
+    crate::nocode::events::announce_config(state);
+}
+
+/// Reload when another replica announced a change.
+pub async fn follow(state: &AppState) {
+    use std::sync::atomic::Ordering;
+    let announced = match crate::nocode::sequences::value(state.store.as_ref(), CHANGES).await {
+        Ok(v) => v.unwrap_or(0),
+        Err(e) => return log_output("WARN", "CONFIG-RELOAD", "follow", e.to_string(), true),
+    };
+    let followed = FOLLOWED.load(Ordering::SeqCst);
+    if announced == followed {
+        return;
+    }
+    // At the start: was the directory changed while this process was coming up?
+    if followed < 0 && load_config_from(CONFIG_LOCATION.as_str(), state.db_type.as_str()).is_ok_and(|now| hash_of(&now) == current().hash) {
+        return FOLLOWED.store(announced, Ordering::SeqCst);
+    }
+    match reload(state).await {
+        Ok(_) => {
+            FOLLOWED.store(announced, Ordering::SeqCst);
+            FOLLOW_ERROR.store(Arc::new(None));
+        }
+        // Tried again: the files may still be on their way here.
+        Err(e) => {
+            if follow_error().as_deref() != Some(e.as_str()) {
+                log_output("ERROR", "CONFIG-RELOAD", "follow", e.clone(), true);
+            }
+            FOLLOW_ERROR.store(Arc::new(Some(e)));
+        }
+    }
+}
+
+/// Follow the changes of the other replicas, also without Redis.
+pub fn start_following(state: actix_web::web::Data<AppState>) {
+    let secs: u64 = std::env::var("CONFIG_FOLLOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+    if secs == 0 {
+        return;
+    }
+    crate::workers::spawn("config", std::time::Duration::from_secs(secs * 4 + 120), move || {
+        let state = state.clone();
+        async move {
+            loop {
+                follow(&state).await;
+                crate::workers::beat("config");
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            }
+        }
+    });
+}
+
 /// Reload on `SIGHUP` (unix). Spawned once from `main`.
 #[cfg(unix)]
 pub fn spawn_sighup_listener(state: actix_web::web::Data<AppState>) {
@@ -303,7 +432,7 @@ pub fn spawn_sighup_listener(state: actix_web::web::Data<AppState>) {
         };
         while sig.recv().await.is_some() {
             match reload(&state).await {
-                Ok(_) => {}
+                Ok(_) => announce(&state).await,
                 Err(e) => log_output("ERROR", "CONFIG-RELOAD", "SIGHUP", e, true),
             }
         }

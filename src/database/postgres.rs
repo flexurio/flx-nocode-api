@@ -213,6 +213,55 @@ fn determine_pg_col_type(column: &sqlx::postgres::PgColumn) -> PgColType {
     }
 }
 
+/// Value of a type that sqlx does not map to the Rust type asked for: UUID, JSON, `SMALLINT`,
+/// enums and domains, `INTERVAL`. One that cannot be shown is named in the log, once.
+fn other_value(row: &PgRow, idx: usize) -> Value {
+    use sqlx::{TypeInfo, ValueRef};
+    let Ok(raw) = row.try_get_raw(idx) else { return Value::Null };
+    if raw.is_null() {
+        return Value::Null;
+    }
+    let kind = raw.type_info().name().to_uppercase();
+    let bytes = raw.as_bytes().unwrap_or_default();
+    if let Some(value) = binary_value(&kind, bytes) {
+        return value;
+    }
+    static REPORTED: once_cell::sync::Lazy<dashmap::DashSet<String>> = once_cell::sync::Lazy::new(dashmap::DashSet::new);
+    let column = row.columns().get(idx).map(|c| c.name().to_string()).unwrap_or_default();
+    if REPORTED.insert(format!("{column} {kind}")) {
+        let message = format!("cannot read type {kind}; it is returned as null. Select it as text: {column}::text AS {column}");
+        crate::log::log_output("ERROR", "DATABASE", &column, message, true);
+    }
+    Value::Null
+}
+
+fn binary_value(kind: &str, bytes: &[u8]) -> Option<Value> {
+    let int = |b: &[u8]| b.iter().fold(if b[0] & 0x80 != 0 { -1i64 } else { 0 }, |n, x| (n << 8) | i64::from(*x));
+    let text = |b: &[u8]| std::str::from_utf8(b).ok().filter(|s| !s.contains(|c: char| c.is_control() && !c.is_whitespace())).map(str::to_string);
+    match (kind, bytes.len()) {
+        ("INT2", 2) | ("INT4" | "OID", 4) | ("INT8", 8) => Some(int(bytes).into()),
+        ("UUID", 16) => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            Some(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]).into())
+        }
+        ("JSON", _) => serde_json::from_slice(bytes).ok(),
+        // The first byte is the version of the format.
+        ("JSONB", 1..) => serde_json::from_slice(&bytes[1..]).ok(),
+        ("INTERVAL", 16) => {
+            let (micros, days, months) = (int(&bytes[..8]), int(&bytes[8..12]), int(&bytes[12..]));
+            let (sign, secs) = (if micros < 0 { "-" } else { "" }, micros.unsigned_abs() / 1_000_000);
+            let mut out: Vec<String> = [(months, "mons"), (days, "days")].iter().filter(|(n, _)| *n != 0).map(|(n, u)| format!("{n} {u}")).collect();
+            if secs > 0 || out.is_empty() {
+                out.push(format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60));
+            }
+            Some(out.join(" ").into())
+        }
+        _ if kind.ends_with("[]") => None,
+        ("INET" | "CIDR" | "TIMETZ" | "MACADDR" | "BIT" | "VARBIT" | "POINT", _) => None,
+        _ => text(bytes).map(Value::String),
+    }
+}
+
 pub fn pgrows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
     if rows.is_empty() {
         return Vec::new();
@@ -247,10 +296,7 @@ pub fn pgrows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
                 PgColType::Int4Or2 => match row.try_get::<Option<i32>, _>(idx) {
                     Ok(Some(v)) => Value::Number(v.into()),
                     Ok(None) => Value::Null,
-                    Err(e) => {
-                        println!("Failed to get {} as Option<i32>: {:?}", name, e);
-                        Value::Null
-                    }
+                    Err(_) => other_value(&row, idx),
                 },
                 PgColType::Float8 => match row.try_get::<Option<f64>, _>(idx) {
                     Ok(Some(v)) => serde_json::Number::from_f64(v)
@@ -290,10 +336,7 @@ pub fn pgrows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
                 PgColType::TextLike => match row.try_get::<Option<String>, _>(idx) {
                     Ok(Some(v)) => Value::String(v),
                     Ok(None) => Value::Null,
-                    Err(e) => {
-                        println!("Failed to get {} as Option<String>: {:?}", name, e);
-                        Value::Null
-                    }
+                    Err(_) => other_value(&row, idx),
                 },
                 PgColType::Bytea => match row.try_get::<Option<Vec<u8>>, _>(idx) {
                     Ok(Some(v)) => {
@@ -313,15 +356,12 @@ pub fn pgrows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
                         Value::Null
                     }
                 },
-                PgColType::Json => row
-                    .try_get::<Option<String>, _>(idx)
-                    .ok()
-                    .and_then(|opt| opt.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
-                    .unwrap_or(Value::Null),
+                PgColType::Json => other_value(&row, idx),
                 PgColType::Timestamp => row
                     .try_get::<Option<chrono::NaiveDateTime>, _>(idx)
+                    .or_else(|_| row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(idx).map(|v| v.map(|dt| dt.naive_utc())))
                     .map(|opt| {
-                        opt.map(|dt| Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+                        opt.map(|dt| Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.fZ").to_string()))
                             .unwrap_or(Value::Null)
                     })
                     .unwrap_or(Value::Null),
@@ -339,10 +379,10 @@ pub fn pgrows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
                             .unwrap_or(Value::Null)
                     })
                     .unwrap_or(Value::Null),
-                PgColType::Fallback => row
-                    .try_get::<Option<String>, _>(idx)
-                    .map(|opt| opt.map(Value::String).unwrap_or(Value::Null))
-                    .unwrap_or(Value::Null),
+                PgColType::Fallback => match row.try_get::<Option<String>, _>(idx) {
+                    Ok(v) => v.map_or(Value::Null, Value::String),
+                    Err(_) => other_value(&row, idx),
+                },
             };
 
             obj.insert(meta.name.clone(), value);
@@ -474,6 +514,20 @@ mod bind_tests {
         assert!(matches!(fit(DbParam::I64(7), "DATE"), (None, DbParam::I64(7))));
         assert!(matches!(fit(DbParam::F64(0.1), "NUMERIC"), (Some(_), DbParam::Str(s)) if s == "0.1"));
         assert!(matches!(fit(DbParam::Bool(true), "INT2"), (None, DbParam::I64(1))));
+    }
+
+    #[test]
+    fn types_without_a_mapping_are_read() {
+        let v = |k: &str, b: &[u8]| binary_value(k, b);
+        assert_eq!(v("INT2", &[0xff, 0xfe]), Some((-2).into()));
+        assert_eq!(v("UUID", &[0x11; 16]), Some("11111111-1111-1111-1111-111111111111".into()));
+        assert_eq!(v("JSONB", b"\x01{\"a\":1}"), Some(serde_json::json!({ "a": 1 })));
+        assert_eq!(v("ORDER_STATUS", b"open"), Some("open".into()));
+        assert_eq!(v("INT4[]", &[0, 0, 0, 1]), None);
+        let mut interval = 3_723_000_000i64.to_be_bytes().to_vec();
+        interval.extend(2i32.to_be_bytes());
+        interval.extend(0i32.to_be_bytes());
+        assert_eq!(v("INTERVAL", &interval), Some("2 days 01:02:03".into()));
     }
 
     #[test]

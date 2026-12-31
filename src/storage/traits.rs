@@ -19,6 +19,13 @@ pub trait TxStore: Send + Sync {
     async fn query(&mut self, q: &Query) -> anyhow::Result<Vec<Value>>;
     #[allow(dead_code)]
     async fn insert(&mut self, collection: &str, doc: Value) -> anyhow::Result<Value>;
+    /// Insert objects that all have the same keys. SQL backends send many per statement.
+    async fn insert_all(&mut self, collection: &str, docs: Vec<Value>) -> anyhow::Result<()> {
+        for doc in docs {
+            self.insert(collection, doc).await?;
+        }
+        Ok(())
+    }
     async fn update(
         &mut self,
         collection: &str,

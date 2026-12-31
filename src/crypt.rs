@@ -44,6 +44,21 @@ pub fn decrypt(key: &str, encrypted: &str) -> Result<String, String> {
     String::from_utf8(plain).map_err(|_| "decrypted data is not text".to_string())
 }
 
+/// Keys that were in use before `ENCRYPT_KEY` (`ENCRYPT_KEY_PREVIOUS`, comma-separated).
+static PREVIOUS_KEYS: once_cell::sync::Lazy<Vec<String>> = once_cell::sync::Lazy::new(|| {
+    let keys = std::env::var("ENCRYPT_KEY_PREVIOUS").unwrap_or_default();
+    keys.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect()
+});
+
+/// [`decrypt`] with the current key or one from before it.
+pub fn decrypt_any(key: &str, encrypted: &str) -> Result<String, String> {
+    decrypt_with(key, &PREVIOUS_KEYS, encrypted)
+}
+
+fn decrypt_with(key: &str, previous: &[String], encrypted: &str) -> Result<String, String> {
+    decrypt(key, encrypted).or_else(|e| previous.iter().find_map(|k| decrypt(k, encrypted).ok()).ok_or(e))
+}
+
 /// Stored form of a value written to an `encrypt: true` column.
 ///
 /// A value that already is ciphertext of this key (a client sending back what it
@@ -56,6 +71,10 @@ pub fn protect_column(key: &str, table: &str, column: &str, value: &str) -> Resu
     // Ciphertext of this key: a client writing back what it read (also legacy passwords).
     if decrypt(key, value).is_ok() {
         return Ok(value.to_string());
+    }
+    // Ciphertext of an earlier key moves to the current one.
+    if let Ok(plain) = decrypt_any(key, value) {
+        return encrypt(key, &plain);
     }
     if table == "flx_users" && column == "password" {
         if is_argon2_hash(value) {
@@ -136,6 +155,13 @@ mod tests {
         assert!(decrypt("other", &encrypt("k", "secret").unwrap()).is_err());
         assert!(decrypt("k", "%%%").is_err());
         assert!(decrypt("k", "AAAA").is_err());
+    }
+
+    #[test]
+    fn earlier_keys_still_read() {
+        let old = encrypt("old", "secret").unwrap();
+        assert_eq!(decrypt_with("new", &["older".into(), "old".into()], &old).unwrap(), "secret");
+        assert!(decrypt_with("new", &[], &old).is_err());
     }
 
     #[test]

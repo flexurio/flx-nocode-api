@@ -204,10 +204,10 @@ pub fn validate_token(
 
 // ---------------- Token lifetimes, ids and revocation ----------------
 
-/// Access-token lifetime in seconds (`JWT_ACCESS_TTL_SECS`, default 86 400 = 24 h,
-/// the historical value; 900 s is recommended together with refresh tokens).
+/// Access-token lifetime in seconds (`JWT_ACCESS_TTL_SECS`, default 900 = 15 min). Clients renew
+/// it with the refresh token.
 pub static JWT_ACCESS_TTL_SECS: Lazy<i64> = Lazy::new(|| {
-    env::var("JWT_ACCESS_TTL_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(86_400)
+    env::var("JWT_ACCESS_TTL_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(900)
 });
 /// Refresh-token lifetime in seconds (`JWT_REFRESH_TTL_SECS`, default 7 days).
 pub static JWT_REFRESH_TTL_SECS: Lazy<i64> = Lazy::new(|| {
@@ -312,52 +312,174 @@ pub fn revoke(claims: &Claims) {
     revoke_jti(jti, claims.exp as i64);
 }
 
-/// Start the cross-replica denylist sync (call once at boot when Redis is on).
-pub fn spawn_denylist_sync(use_redis: bool) {
+// ---------------- Lasting revocations (flx_idempotency) ----------------
+//
+// `jwt:<jti>` an access token that was logged out, `rt:<jti>` a refresh token that was used or
+// logged out, `rf:<family>` every refresh token that descends from one login.
+
+/// Two uses of one refresh token this close together are a client that sent it twice.
+const REFRESH_TWICE_SECS: i64 = 30;
+
+/// Write marker `key`; `false` when it was there.
+async fn mark(state: &AppState, key: &str, exp: i64) -> anyhow::Result<bool> {
+    let now = Utc::now().timestamp().to_string();
+    let doc = serde_json::json!({ "idem_key": key, "request_hash": now, "expires_at": exp });
+    match state.store.insert(crate::nocode::idempotency::TABLE, doc).await {
+        Ok(_) => Ok(true),
+        Err(e) if crate::nocode::sequences::is_duplicate_key_error(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// When marker `key` was written (unix seconds).
+async fn marked_at(state: &AppState, key: &str) -> anyhow::Result<Option<i64>> {
+    use crate::storage::ast::{Filter, Query, Val};
+    let q = Query::from(crate::nocode::idempotency::TABLE)
+        .select(["request_hash"])
+        .r#where(Filter::Eq("idem_key".into(), Val::Str(key.into())))
+        .limit(1);
+    let rows = state.store.query(&q).await?;
+    Ok(rows.first().map(|r| r["request_hash"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0)))
+}
+
+/// The login a refresh token descends from.
+fn family_of(claims: &Claims) -> &str {
+    claims.ext.get("fam").and_then(Value::as_str).or(claims.jti.as_deref()).unwrap_or_default()
+}
+
+async fn end_family(state: &AppState, claims: &Claims) -> anyhow::Result<()> {
+    mark(state, &format!("rf:{}", family_of(claims)), Utc::now().timestamp() + *JWT_REFRESH_TTL_SECS).await.map(|_| ())
+}
+
+/// Use up a refresh token. `Ok(false)`: it was used before, or its login was ended. A copy that
+/// turns up later than the original means that somebody else has it, so the whole login ends.
+pub async fn use_refresh_token(state: &AppState, claims: &Claims) -> anyhow::Result<bool> {
+    let Some(jti) = claims.jti.as_deref() else { return Ok(false) };
+    if marked_at(state, &format!("rf:{}", family_of(claims))).await?.is_some() {
+        return Ok(false);
+    }
+    let key = format!("rt:{}", jti);
+    if mark(state, &key, claims.exp as i64).await? {
+        return Ok(true);
+    }
+    let used = marked_at(state, &key).await?.unwrap_or(0);
+    if Utc::now().timestamp() - used > REFRESH_TWICE_SECS {
+        crate::log::log_output("WARN", "AUTH", "refresh", format!("A used refresh token of user {} was presented again; its login is ended", claims.id), true);
+        end_family(state, claims).await?;
+    }
+    Ok(false)
+}
+
+/// Log out: the token, and for a refresh token everything that descends from its login.
+pub async fn log_out(state: &AppState, claims: &Claims) -> anyhow::Result<()> {
+    revoke(claims);
+    match (claims.typ.as_deref(), claims.jti.as_deref()) {
+        (Some("refresh"), _) => end_family(state, claims).await,
+        (_, Some(jti)) if jti.len() <= 100 => mark(state, &format!("jwt:{}", jti), claims.exp as i64).await.map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// Read the logouts of every replica, and those from before a restart.
+async fn read_logouts(state: &AppState) -> anyhow::Result<()> {
+    let sql = crate::database::state::rehydrate_placeholders(
+        // ';' follows ':', so this is every key that starts with "jwt:".
+        &format!("SELECT idem_key, expires_at FROM {} WHERE idem_key >= 'jwt:' AND idem_key < 'jwt;' AND expires_at > ?", crate::nocode::idempotency::TABLE),
+        state.db_type.as_str(),
+    );
+    for row in state.db.query_with_params(&sql, vec![DbParam::I64(Utc::now().timestamp())]).await? {
+        if let (Some(jti), Some(exp)) = (row["idem_key"].as_str().and_then(|k| k.strip_prefix("jwt:")), row["expires_at"].as_i64()) {
+            DENYLIST.insert(jti.to_string(), exp);
+        }
+    }
+    Ok(())
+}
+
+/// How long a look at the account of a token is good for (`JWT_USER_CHECK_SECS`, default 30; 0 = never look).
+static USER_CHECK_SECS: Lazy<u64> =
+    Lazy::new(|| env::var("JWT_USER_CHECK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(30));
+static ACTIVE_USERS: Lazy<moka::future::Cache<String, bool>> = Lazy::new(|| {
+    moka::future::Cache::builder().max_capacity(100_000).time_to_live(std::time::Duration::from_secs((*USER_CHECK_SECS).max(1))).build()
+});
+
+/// Does the account of a token issued by `/login` have to be looked at?
+pub fn has_account(state: &AppState, claims: &Claims) -> bool {
+    *USER_CHECK_SECS > 0 && state.require_auth && claims.typ.is_none() && claims.jti.is_some()
+}
+
+/// Is the account of `claims` still there and enabled?
+pub async fn account_is_active(state: &AppState, claims: &Claims) -> anyhow::Result<bool> {
+    use crate::storage::ast::{Filter, Query, Val};
+    if let Some(known) = ACTIVE_USERS.get(&claims.id).await {
+        return Ok(known);
+    }
+    let id = claims.id.parse().map_or_else(|_| Val::Str(claims.id.clone()), Val::I64);
+    let q = Query::from("flx_users").select(["id"]).r#where(crate::core::active_user(Filter::Eq("id".into(), id))).limit(1);
+    let active = !state.store.query(&q).await?.is_empty();
+    ACTIVE_USERS.insert(claims.id.clone(), active).await;
+    Ok(active)
+}
+
+/// Keep the revocations current: from the database, and faster through Redis where there is one.
+pub async fn spawn_denylist_sync(state: web::Data<AppState>) {
+    let use_redis = state.is_cachedb;
+    if let Err(e) = read_logouts(&state).await {
+        crate::log::log_output("ERROR", "AUTH", "logouts", e.to_string(), true);
+    }
     DENYLIST_REDIS.store(use_redis, Ordering::Relaxed);
     let every = env::var("JWT_DENYLIST_SYNC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(5u64).max(1);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(every)).await;
-            let now = Utc::now().timestamp();
-            DENYLIST.retain(|_, exp| *exp > now);
-            if !use_redis {
-                continue;
-            }
-            let Ok(mut conn) = crate::database::redis::get_connection().await else { continue };
-            let mut cursor: u64 = 0;
+    crate::workers::spawn("logouts", std::time::Duration::from_secs(every * 3 + 60), move || {
+        let state = state.clone();
+        async move {
             loop {
-                let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
-                    .arg(cursor)
-                    .arg("MATCH")
-                    .arg("flx:jwt:deny:*")
-                    .arg("COUNT")
-                    .arg(200)
-                    .query_async(&mut conn)
-                    .await;
-                let Ok((next, keys)) = res else { break };
-                if !keys.is_empty() {
-                    let vals: redis::RedisResult<Vec<Option<i64>>> =
-                        redis::cmd("MGET").arg(&keys).query_async(&mut conn).await;
-                    if let Ok(vals) = vals {
-                        for (k, v) in keys.iter().zip(vals) {
-                            if let (Some(jti), Some(exp)) = (k.strip_prefix("flx:jwt:deny:"), v) {
-                                DENYLIST.insert(jti.to_string(), exp);
+                tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+                crate::workers::beat("logouts");
+                let now = Utc::now().timestamp();
+                DENYLIST.retain(|_, exp| *exp > now);
+                if let Err(e) = read_logouts(&state).await {
+                    crate::log::log_output("ERROR", "AUTH", "logouts", e.to_string(), true);
+                }
+                if !use_redis {
+                    continue;
+                }
+                let Ok(mut conn) = crate::database::redis::get_connection().await else { continue };
+                let mut cursor: u64 = 0;
+                loop {
+                    let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
+                        .arg(cursor)
+                        .arg("MATCH")
+                        .arg("flx:jwt:deny:*")
+                        .arg("COUNT")
+                        .arg(200)
+                        .query_async(&mut conn)
+                        .await;
+                    let Ok((next, keys)) = res else { break };
+                    if !keys.is_empty() {
+                        let vals: redis::RedisResult<Vec<Option<i64>>> =
+                            redis::cmd("MGET").arg(&keys).query_async(&mut conn).await;
+                        if let Ok(vals) = vals {
+                            for (k, v) in keys.iter().zip(vals) {
+                                if let (Some(jti), Some(exp)) = (k.strip_prefix("flx:jwt:deny:"), v) {
+                                    DENYLIST.insert(jti.to_string(), exp);
+                                }
                             }
                         }
                     }
-                }
-                cursor = next;
-                if cursor == 0 {
-                    break;
+                    cursor = next;
+                    if cursor == 0 {
+                        break;
+                    }
                 }
             }
         }
     });
 }
 
-/// Issue a refresh token (no roles, `typ = "refresh"`). Returns `(token, exp)`.
-pub fn create_refresh_token(id_user: &str, name: &str) -> (String, usize) {
+/// Issue a refresh token (no roles, `typ = "refresh"`) that follows `previous`, or starts a new
+/// login. Returns `(token, exp)`.
+pub fn create_refresh_token(id_user: &str, name: &str, previous: Option<&Claims>) -> (String, usize) {
+    let jti = new_jti();
+    let family = previous.map_or(jti.as_str(), family_of).to_string();
     let exp = (Utc::now().timestamp() + *JWT_REFRESH_TTL_SECS) as usize;
     let claims = Claims {
         id: id_user.to_string(),
@@ -366,9 +488,9 @@ pub fn create_refresh_token(id_user: &str, name: &str) -> (String, usize) {
         at: Utc::now().timestamp() as usize,
         rl: String::new(),
         cs: String::new(),
-        jti: Some(new_jti()),
+        jti: Some(jti),
         typ: Some("refresh".to_string()),
-        ext: Map::new(),
+        ext: Map::from_iter([("fam".to_string(), Value::String(family))]),
     };
     (encode(&Header::default(), &claims, &JWT_ENCODING_KEY).unwrap_or_default(), exp)
 }
@@ -847,7 +969,24 @@ fn is_ip_whitelisted(req: &actix_web::HttpRequest, whitelist: &[String]) -> bool
         return false;
     }
     let ip = get_client_ip(req);
-    whitelist.iter().any(|rule| crate::helpers::ip_matches(&ip, rule))
+    if !whitelist.iter().any(|rule| crate::helpers::ip_matches(&ip, rule)) {
+        return false;
+    }
+    // Without TRUST_PROXY_HEADERS the address is that of the connection. A request that came
+    // through a proxy then shows the proxy's address, for every client there is.
+    let proxied = ["x-forwarded-for", "x-real-ip", "forwarded"].iter().any(|h| req.headers().contains_key(*h));
+    if proxied && !*crate::helpers::TRUST_PROXY_HEADERS {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            crate::log::log_output(
+                "WARN", "AUTH", "whitelist",
+                format!("{} is in WHITE_LIST_IP but forwards for others; set TRUST_PROXY_HEADERS and TRUSTED_PROXIES. Such requests need a token.", ip),
+                true,
+            );
+        }
+        return false;
+    }
+    true
 }
 
 /// Roles that may call `/admin/*`, seed tables and read every audit row
@@ -1065,11 +1204,53 @@ fn match_allows<'a>(
 }
 
 pub fn evaluate_access(rules: &[Rule], claims: &Claims, current_path: &str, current_method: &str) -> Result<(), String> {
-    match_allows(rules, claims, current_path, current_method).map(|_| ())
+    match_allows(rules, claims, current_path, current_method)?;
+    if !may_manage_accounts(claims, current_path, current_method) {
+        return Err("Only administrators may change accounts and roles".to_string());
+    }
+    Ok(())
+}
+
+/// Tokens of an external issuer (`converter_token`) follow `rules.json` like any other, unless
+/// `CONVERTER_SKIP_RULES=true` leaves the decision to that issuer.
+fn rules_are_skipped(claims: &Claims) -> bool {
+    static SKIP: Lazy<bool> = Lazy::new(|| env_flag("CONVERTER_SKIP_RULES"));
+    claims.cs == "converter_token" && *SKIP
+}
+
+fn env_flag(name: &str) -> bool {
+    env::var(name).is_ok_and(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Writes to the accounts and their roles decide who is an administrator, so a rule alone does not
+/// open them: the caller also needs one of `USER_ADMIN_ROLES` (default: `ADMIN_ROLES`).
+fn may_manage_accounts(claims: &Claims, path: &str, method: &str) -> bool {
+    static MANAGERS: Lazy<Option<Vec<String>>> = Lazy::new(|| split_csv_env("USER_ADMIN_ROLES"));
+    let mut parts = path_segments(path);
+    let route = match parts.next() {
+        Some("import") => parts.next(),
+        first => first,
+    };
+    if method.eq_ignore_ascii_case("GET") || !matches!(route, Some("flx_users" | "flx_roles")) {
+        return true;
+    }
+    is_admin(claims) || MANAGERS.as_ref().is_some_and(|roles| roles.iter().any(|r| claims.has_role(r)))
+}
+
+/// Refusal of a caller who may not do `req` at all. Asked before the body is read, so that nobody
+/// else can make the server store uploads.
+pub fn refused_early(state: &web::Data<AppState>, route: &str, req: &actix_web::HttpRequest) -> Option<String> {
+    if state.is_anonymous(route, req.method().as_str()) {
+        return None;
+    }
+    match get_user_info_from_token(req, state.clone()) {
+        Ok(claims) => check_access(&claims, req).err().map(|e| format!("Unauthorized: {}", e)),
+        Err(_) => Some("Invalid token".to_string()),
+    }
 }
 
 pub fn check_access(claims: &Claims, req: &actix_web::HttpRequest) -> Result<(), String> {
-    if claims.cs == "converter_token" {
+    if rules_are_skipped(claims) {
         return Ok(());
     }
 
@@ -1123,7 +1304,7 @@ pub fn allowed_fields_in(
 /// `allowed_fields` list. `Some(fields)` means only those fields (plus `id`)
 /// may be written or returned.
 pub fn allowed_fields_for(claims: &Claims, req: &actix_web::HttpRequest) -> Option<Vec<String>> {
-    if claims.cs == "converter_token" {
+    if rules_are_skipped(claims) {
         return None;
     }
     allowed_fields_in(&load_rules(), claims, req.path(), req.method().as_str())
@@ -1131,7 +1312,7 @@ pub fn allowed_fields_for(claims: &Claims, req: &actix_web::HttpRequest) -> Opti
 
 /// [`allowed_fields_for`] for another endpoint than the one being called.
 pub fn allowed_fields_at(claims: &Claims, path: &str, method: &str) -> Option<Vec<String>> {
-    if claims.cs == "converter_token" {
+    if rules_are_skipped(claims) {
         return None;
     }
     allowed_fields_in(&load_rules(), claims, path, method)
@@ -1189,7 +1370,7 @@ pub fn enforce_allowed_fields(
 /// Access and `allowed_fields` check for a create on `route` that does not come from
 /// `POST /<route>` itself (trigger `create_via_route` with `as_caller`).
 pub fn check_create_access(claims: &Claims, route: &str, body: &Value) -> Result<(), String> {
-    if claims.cs == "converter_token" {
+    if rules_are_skipped(claims) {
         return Ok(());
     }
     let rules = load_rules();
@@ -1218,7 +1399,7 @@ pub fn check_read_access(claims: &Claims, route: &str) -> Result<Option<Vec<Stri
 
 /// May `claims` call `method` on `path`? `Ok(Some(fields))` when only some fields are allowed.
 pub fn check_path_access(claims: &Claims, path: &str, method: &str) -> Result<Option<Vec<String>>, String> {
-    if claims.cs == "converter_token" {
+    if rules_are_skipped(claims) {
         return Ok(None);
     }
     let rules = load_rules();
@@ -1229,7 +1410,7 @@ pub fn check_path_access(claims: &Claims, path: &str, method: &str) -> Result<Op
 /// Access and `allowed_fields` check for an update of `route` made by a trigger
 /// (`update_via_route` with `as_caller`).
 pub fn check_update_access(claims: &Claims, route: &str, id: &str, body: &Value) -> Result<(), String> {
-    if claims.cs == "converter_token" {
+    if rules_are_skipped(claims) {
         return Ok(());
     }
     let rules = load_rules();
@@ -1243,7 +1424,7 @@ pub fn check_update_access(claims: &Claims, route: &str, id: &str, body: &Value)
 
 /// Access check for a delete of `route` made by a trigger (`delete_via_route` with `as_caller`).
 pub fn check_delete_access(claims: &Claims, route: &str, id: &str) -> Result<(), String> {
-    if claims.cs == "converter_token" {
+    if rules_are_skipped(claims) {
         return Ok(());
     }
     evaluate_access(&load_rules(), claims, &format!("/{}/{}", route, id), "DELETE")
@@ -1252,7 +1433,7 @@ pub fn check_delete_access(claims: &Claims, route: &str, id: &str) -> Result<(),
 /// Row filters of the entries that grant `method` on `path`; a row needs to match one of them.
 /// `None` = no restriction (one entry without a filter grants every row).
 pub fn row_scopes_at(claims: &Claims, path: &str, method: &str) -> Option<Vec<Value>> {
-    if claims.cs == "converter_token" {
+    if rules_are_skipped(claims) {
         return None;
     }
     let rules = load_rules();
@@ -1291,7 +1472,7 @@ mod tests {
     #[test]
     fn refresh_token_roundtrip_and_revocation() {
         // SECRET_KEY may be unset in tests: keys derive from an empty secret, still consistent.
-        let (rt, exp) = create_refresh_token("42", "Alice");
+        let (rt, exp) = create_refresh_token("42", "Alice", None);
         assert!(exp > Utc::now().timestamp() as usize);
         let claims = verify_refresh_token(&format!("Bearer {}", rt)).expect("valid refresh token");
         assert_eq!(claims.id, "42");

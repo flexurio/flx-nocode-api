@@ -18,7 +18,7 @@ static LIMIT_DEFAULT_ENV: Lazy<i32> = Lazy::new(|| {
     std::env::var("LIMIT_DEFAULT").ok().and_then(|s| s.parse().ok()).unwrap_or(200)
 });
 static LIMIT_MAX_ENV: Lazy<i32> = Lazy::new(|| {
-    std::env::var("LIMIT_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(2000)
+    std::env::var("LIMIT_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(2000).max(1)
 });
 
 /// Query parameters with a fixed meaning on every GET route. They are processed
@@ -75,19 +75,72 @@ fn json_to_qv(v: &Value) -> QV {
     }
 }
 
+/// How the value of a filter is bound, after the type of its column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// "0012" and "true" are text.
+    Text,
+    Bool,
+    /// A date or time: text that the database converts.
+    Moment,
+    /// A number, or a column without a known type: what the value looks like.
+    Guess,
+}
+
+fn kind_of_type(type_data: &str) -> Kind {
+    let t = type_data.trim().to_ascii_lowercase();
+    if is_text_type(&t) {
+        Kind::Text
+    } else if t.starts_with("bool") {
+        Kind::Bool
+    } else if t.starts_with("date") || t.starts_with("time") {
+        Kind::Moment
+    } else {
+        Kind::Guess
+    }
+}
+
+/// Kind of a column of `schema`, or of a joined table that has an entity.
+fn column_kind(schema: &TableSchema, col: &ColRef) -> Kind {
+    let Some((table, name)) = col.key.rsplit_once('.').filter(|_| col.json_path.is_none()) else { return Kind::Guess };
+    let kind = |s: &TableSchema| s.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| kind_of_type(&c.type_data));
+    if table.eq_ignore_ascii_case(&schema.table) {
+        return kind(schema).unwrap_or(Kind::Guess);
+    }
+    crate::registry::schema_of_table(table).and_then(|s| kind(&s)).unwrap_or(Kind::Guess)
+}
+
+fn typed_val(s: &str, kind: Kind) -> QV {
+    match kind {
+        Kind::Text | Kind::Moment => QV::Str(s.to_string()),
+        Kind::Bool => match s.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => QV::Bool(true),
+            "false" | "0" | "no" => QV::Bool(false),
+            _ => QV::Str(s.to_string()),
+        },
+        Kind::Guess => to_val(s),
+    }
+}
+
 /// Parse a list value: JSON array string (`[1,"a"]`) or comma separated (`1,a`).
-fn parse_list(raw: &str) -> Vec<QV> {
+fn parse_list(raw: &str, kind: Kind) -> Vec<QV> {
     let t = raw.trim();
     if t.starts_with('[')
         && t.ends_with(']')
         && let Ok(arr) = serde_json::from_str::<Vec<Value>>(t)
     {
-        return arr.iter().map(json_to_qv).collect();
+        return arr
+            .iter()
+            .map(|v| match v {
+                Value::Number(n) if kind == Kind::Text => QV::Str(n.to_string()),
+                other => json_to_qv(other),
+            })
+            .collect();
     }
     if t.contains(',') {
-        return t.split(',').map(|s| to_val(s.trim())).collect();
+        return t.split(',').map(|s| typed_val(s.trim(), kind)).collect();
     }
-    vec![to_val(t)]
+    vec![typed_val(t, kind)]
 }
 
 // ---------------------------------------------------------------------------
@@ -182,7 +235,8 @@ pub fn parse_param_key(key: &str, table: &str, dialect: &str, strict: bool) -> R
 
 /// Build one leaf filter from a canonical operator and the raw request value.
 /// Returns `None` when the value is empty for an operator that needs one.
-pub fn build_leaf_filter(column: String, operator: &str, raw: &str) -> Option<QF> {
+pub fn build_leaf_filter(column: String, operator: &str, raw: &str, kind: Kind) -> Option<QF> {
+    let to_val = |s: &str| typed_val(s, kind);
     let v = raw.trim();
     let f = match operator {
         "isnull" => {
@@ -200,7 +254,11 @@ pub fn build_leaf_filter(column: String, operator: &str, raw: &str) -> Option<QF
         "=" => {
             let t = v;
             if (t.starts_with('[') && t.ends_with(']')) || t.contains(',') {
-                let mut vs = parse_list(t);
+                let mut vs = parse_list(t, kind);
+                if kind == Kind::Text && vs.len() > 1 && !t.starts_with('[') {
+                    // "PT Maju, Tbk" is also one value.
+                    vs.push(to_val(t));
+                }
                 if vs.len() == 1 && let Some(single) = vs.pop() {
                     QF::Eq(column, single)
                 } else {
@@ -219,10 +277,10 @@ pub fn build_leaf_filter(column: String, operator: &str, raw: &str) -> Option<QF
         "startswith" => QF::Like(column, format!("{}%", escape_like(raw))),
         "endswith" => QF::Like(column, format!("%{}", escape_like(raw))),
         "contains" => QF::Like(column, format!("%{}%", escape_like(raw))),
-        "in" => QF::In(column, parse_list(v)),
-        "nin" => QF::NotIn(column, parse_list(v)),
+        "in" => QF::In(column, parse_list(v, kind)),
+        "nin" => QF::NotIn(column, parse_list(v, kind)),
         "between" => {
-            let mut it = parse_list(v).into_iter();
+            let mut it = parse_list(v, kind).into_iter();
             if let (Some(lo), Some(hi), None) = (it.next(), it.next(), it.next()) {
                 QF::Between(column, lo, hi)
             } else {
@@ -367,6 +425,7 @@ pub fn select_fields(table_schema: &TableSchema, fields: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 struct FilterCtx<'a> {
+    schema: &'a TableSchema,
     table: &'a str,
     dialect: &'a str,
     declared: &'a HashSet<String>,
@@ -426,10 +485,11 @@ fn parse_filter_node(v: &Value, ctx: &mut FilterCtx, depth: usize) -> Result<Opt
                     return Err(format!("column '{}' is not allowed in filter", k));
                 }
                 if col.key.contains("deleted_at") { ctx.touches_deleted_at = true; }
+                let kind = column_kind(ctx.schema, &col);
                 let f = match (val, op.as_str()) {
                     (Value::Null, "=") | (Value::Null, "is") => QF::IsNull(col.expr),
                     (Value::Null, "<>") => QF::IsNotNull(col.expr),
-                    _ => match build_leaf_filter(col.expr, &op, &leaf_value_string(val)) {
+                    _ => match build_leaf_filter(col.expr, &op, &leaf_value_string(val), kind) {
                         Some(f) => f,
                         None => return Err(format!("filter key '{}' has an empty value", k)),
                     },
@@ -569,7 +629,7 @@ pub fn searchable_for(table_schema: &TableSchema, allowed: Option<&[String]>) ->
 /// depth and leaf limits. Returns `(filter, touches_deleted_at)`.
 pub fn parse_filter_json(table_schema: &TableSchema, dialect: &str, raw: &Value) -> Result<(Option<QF>, bool), String> {
     let declared = declared_columns(table_schema, dialect);
-    let mut ctx = FilterCtx { table: &table_schema.table, dialect, declared, leaves: 0, touches_deleted_at: false };
+    let mut ctx = FilterCtx { schema: table_schema, table: &table_schema.table, dialect, declared, leaves: 0, touches_deleted_at: false };
     let f = parse_filter_node(raw, &mut ctx, 1)?;
     Ok((f, ctx.touches_deleted_at))
 }
@@ -595,29 +655,44 @@ pub fn decode_cursor(s: &str) -> Result<Vec<Value>, String> {
 
 /// Keyset predicate for sort keys `(field, asc)` positioned after `vals`:
 /// `(k1 > v1) OR (k1 = v1 AND k2 > v2) OR ...` (direction per key).
-pub fn keyset_filter(keys: &[(String, bool)], vals: &[QV]) -> Result<QF, String> {
+///
+/// `nullable` tells which keys may be NULL. PostgreSQL sorts NULL as the largest value, the others
+/// as the smallest.
+pub fn keyset_filter(keys: &[(String, bool)], vals: &[QV], dialect: &str, nullable: &dyn Fn(&str) -> bool) -> Result<QF, String> {
     if keys.is_empty() || keys.len() != vals.len() {
         return Err("cursor does not match the active sort".into());
     }
-    if vals.iter().any(|v| matches!(v, QV::Null)) {
-        return Err("cursor contains a null sort value".into());
-    }
-    let cmp = |i: usize| -> QF {
+    // Rows after the cursor by key `i` alone; `None` = there are none.
+    let cmp = |i: usize| -> Option<QF> {
         let (k, asc) = &keys[i];
-        if *asc { QF::Gt(k.clone(), vals[i].clone()) } else { QF::Lt(k.clone(), vals[i].clone()) }
+        let nulls_last = *asc == (dialect == "postgres");
+        if matches!(vals[i], QV::Null) {
+            return (!nulls_last).then(|| QF::IsNotNull(k.clone()));
+        }
+        let after = if *asc { QF::Gt(k.clone(), vals[i].clone()) } else { QF::Lt(k.clone(), vals[i].clone()) };
+        Some(if nulls_last && nullable(k) { QF::Or(vec![after, QF::IsNull(k.clone())]) } else { after })
     };
-    if keys.len() == 1 { return Ok(cmp(0)); }
+    let same = |i: usize| match &vals[i] {
+        QV::Null => QF::IsNull(keys[i].0.clone()),
+        v => QF::Eq(keys[i].0.clone(), v.clone()),
+    };
     let mut ors = Vec::with_capacity(keys.len());
     for i in 0..keys.len() {
+        let Some(after) = cmp(i) else { continue };
         if i == 0 {
-            ors.push(cmp(0));
+            ors.push(after);
         } else {
-            let mut ands: Vec<QF> = (0..i).map(|j| QF::Eq(keys[j].0.clone(), vals[j].clone())).collect();
-            ands.push(cmp(i));
+            let mut ands: Vec<QF> = (0..i).map(same).collect();
+            ands.push(after);
             ors.push(QF::And(ands));
         }
     }
-    Ok(QF::Or(ors))
+    Ok(match ors.len() {
+        // Nothing sorts after the cursor.
+        0 => QF::In(keys[0].0.clone(), Vec::new()),
+        1 => ors.remove(0),
+        _ => QF::Or(ors),
+    })
 }
 
 /// Build the cursor for the row that ends the current page, or `None` when a
@@ -627,7 +702,6 @@ pub fn next_cursor_from_row(row: &Value, keys: &[(String, bool)]) -> Option<Stri
     let mut vals = Vec::with_capacity(keys.len());
     for (k, _) in keys {
         let v = obj.get(bare(k)).or_else(|| obj.get(k.as_str()))?;
-        if v.is_null() { return None; }
         vals.push(v.clone());
     }
     Some(encode_cursor(&vals))
@@ -652,6 +726,17 @@ fn truthy(v: &Value) -> bool {
         Value::Number(n) => n.as_i64().map(|x| x != 0).unwrap_or(false),
         _ => false,
     }
+}
+
+/// Does `get` return rows of the table, rather than groups of them?
+fn keeps_rows(schema: &TableSchema) -> bool {
+    static AGGREGATE: Lazy<regex::Regex> =
+        Lazy::new(|| regex::Regex::new(r"(?i)\b(count|sum|avg|min|max|string_agg|group_concat|array_agg|json_agg)\s*\(|\bdistinct\b").unwrap());
+    schema.report.is_none()
+        && schema.get.column_groups.is_empty()
+        && !schema.get.columns.iter().any(|c| AGGREGATE.is_match(c))
+        && (schema.columns.is_empty()
+            || schema.primary_key.columns.iter().all(|pk| schema.columns.iter().any(|c| c.name == bare(pk))))
 }
 
 #[allow(clippy::collapsible_if)]
@@ -727,7 +812,7 @@ pub fn build_read_query(
                 if !k.starts_with(&prefix) || !k.ends_with(suffix) || is_reserved(k) { continue; }
                 let (col, op, _) = match parse_param_key(k, &table_schema.table, dialect, true) { Ok(x) => x, Err(_) => continue };
                 if col.json_path.as_deref() == Some("*") { continue; }
-                if let Some(f) = build_leaf_filter(col.expr, &op, &param_str(v)) { filters.push(f); }
+                if let Some(f) = build_leaf_filter(col.expr, &op, &param_str(v), Kind::Guess) { filters.push(f); }
             }
             continue;
         }
@@ -741,13 +826,15 @@ pub fn build_read_query(
             for part in clean_param.split('|') {
                 let (col, op, _) = parse_param_key(part, &table_schema.table, dialect, false)?;
                 if col.json_path.as_deref() == Some("*") { continue; }
-                if let Some(f) = build_leaf_filter(col.expr, &op, &value_str) { ors.push(f); }
+                let kind = column_kind(table_schema, &col);
+                if let Some(f) = build_leaf_filter(col.expr, &op, &value_str, kind) { ors.push(f); }
             }
             if !ors.is_empty() { filters.push(QF::Or(ors)); }
         } else {
             let (col, op, _) = parse_param_key(clean_param, &table_schema.table, dialect, false)?;
             if col.json_path.as_deref() == Some("*") { continue; }
-            if let Some(f) = build_leaf_filter(col.expr, &op, &value_str) { filters.push(f); }
+            let kind = column_kind(table_schema, &col);
+            if let Some(f) = build_leaf_filter(col.expr, &op, &value_str, kind) { filters.push(f); }
         }
     }
 
@@ -815,17 +902,30 @@ pub fn build_read_query(
         }
     }
 
-    // Cursor pagination needs a deterministic order: fall back to PK asc. The PK
-    // order is only materialised in the SQL when a cursor is actually consumed.
-    let mut sort_keys: Vec<(String, bool)> = q.sort.iter().map(|s| (s.field.clone(), s.asc)).collect();
-    if sort_keys.is_empty() {
-        sort_keys = table_schema.primary_key.columns.iter()
-            .map(|c| (if c.contains('.') { c.clone() } else { format!("{}.{}", table_schema.table, bare(c)) }, true))
+    // The key completes the order: rows with equal sort values would otherwise change places
+    // between two pages, by number as well as by cursor.
+    if keeps_rows(table_schema) {
+        let missing: Vec<&String> = table_schema
+            .primary_key
+            .columns
+            .iter()
+            .filter(|pk| !q.sort.iter().any(|s| bare(&s.field) == bare(pk)))
             .collect();
-        if after_param.is_some() {
-            for (k, asc) in &sort_keys { q = q.order_by(k.clone(), *asc); }
+        let returned = |pk: &str| {
+            q.projection.iter().any(|c| {
+                let (base, alias) = column_names(c);
+                base == "*" || alias.as_deref().unwrap_or(&base) == bare(pk)
+            })
+        };
+        // The cursor is read from the last row.
+        if q.sort.is_empty() || missing.iter().all(|pk| returned(pk)) {
+            for pk in missing {
+                let field = if pk.contains('.') { pk.clone() } else { format!("{}.{}", table_schema.table, bare(pk)) };
+                q = q.order_by(field, true);
+            }
         }
     }
+    let sort_keys: Vec<(String, bool)> = q.sort.iter().map(|s| (s.field.clone(), s.asc)).collect();
 
     // JOINs (with safe paramjoin replacements)
     for j in &table_schema.get.join_tables {
@@ -888,7 +988,12 @@ pub fn build_read_query(
     // Keyset pagination (after the COUNT clone so totals ignore the cursor).
     if let Some(cur) = &after_param {
         let vals = decode_cursor(cur)?.iter().map(json_to_qv).collect::<Vec<_>>();
-        let ks = keyset_filter(&sort_keys, &vals)?;
+        let nullable = |key: &str| {
+            let own = key.rsplit_once('.').is_none_or(|(t, _)| t.eq_ignore_ascii_case(&table_schema.table));
+            let pk = own && table_schema.primary_key.columns.iter().any(|c| bare(c) == bare(key));
+            !pk && !(own && table_schema.columns.iter().any(|c| c.name == bare(key) && !c.nullable))
+        };
+        let ks = keyset_filter(&sort_keys, &vals, dialect, &nullable)?;
         q.filter = Some(match q.filter.take() {
             Some(QF::And(mut fs)) => { fs.push(ks); QF::And(fs) }
             Some(other) => QF::And(vec![other, ks]),
@@ -898,7 +1003,7 @@ pub fn build_read_query(
     }
 
     // pagination
-    let offset_ast = (i_page_ast - 1) * i_limit_ast;
+    let offset_ast = (i_page_ast - 1).saturating_mul(i_limit_ast);
     q = q.limit(i_limit_ast as u32).offset(offset_ast.max(0) as u32);
 
     Ok(ReadQueryPlan { query: q, count_query, sort_keys, limit: i_limit_ast.max(1) as u32 })
@@ -1064,7 +1169,10 @@ async fn embed_details(
         if ids.is_empty() {
             continue;
         }
-        let mut filter = QF::In(detail.foreign_key_column.clone(), ids);
+        let mut lines = Vec::new();
+        // SQL Server takes 2100 parameters.
+        for ids in ids.chunks(1000) {
+        let mut filter = QF::In(detail.foreign_key_column.clone(), ids.to_vec());
         if child.as_ref().is_some_and(|s| s.columns.iter().any(|c| c.name == "deleted_at")) {
             filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
         }
@@ -1078,10 +1186,11 @@ async fn embed_details(
         for col in child.as_ref().map(|s| s.primary_key.columns.as_slice()).unwrap_or_default() {
             query = query.order_by(col.clone(), true);
         }
-        let mut lines = state.store.query(&query).await.map_err(|e| {
+        lines.extend(state.store.query(&query).await.map_err(|e| {
             log_output("ERROR", "DATA READ DETAILS", route, format!("{}: {}. Query: {:?}", detail.field, e, query), true);
             format!("Error executing database query on {}.{}: {}", route, detail.field, e)
-        })?;
+        })?);
+        }
         if let Some(child) = child.as_ref().filter(|_| !view.below.is_empty() && !lines.is_empty()) {
             Box::pin(embed_details(state, route, child, &view.below, &mut lines)).await?;
         }
@@ -1204,7 +1313,7 @@ mod tests {
 
     fn leaf(key: &str, val: &str) -> QF {
         let (col, op, _) = parse_param_key(key, "orders", "postgres", false).unwrap();
-        build_leaf_filter(col.expr, &op, val).unwrap()
+        build_leaf_filter(col.expr, &op, val, Kind::Guess).unwrap()
     }
 
     // --- GET /<route>/{id} ---
@@ -1340,8 +1449,8 @@ mod tests {
         let plan = build_read_query(&t, &p, "postgres").unwrap();
         assert_eq!(plan.query.limit, Some(10));
         assert_eq!(plan.query.offset, Some(20));
-        assert_eq!(plan.query.sort.len(), 1);
-        assert!(!plan.query.sort[0].asc);
+        let order: Vec<(&str, bool)> = plan.query.sort.iter().map(|s| (s.field.as_str(), s.asc)).collect();
+        assert_eq!(order, [("code", false), ("orders.id", true)], "the key makes the order complete");
         assert!(matches!(&plan.query.filter, Some(QF::And(fs)) if fs.len() == 2));
     }
 
@@ -1453,11 +1562,11 @@ mod tests {
 
     #[test]
     fn keyset_single_column() {
-        let f = keyset_filter(&[("orders.id".into(), true)], &[QV::I64(10)]).unwrap();
+        let f = keyset_filter(&[("orders.id".into(), true)], &[QV::I64(10)], "sqlite", &|_| false).unwrap();
         assert!(matches!(f, QF::Gt(c, QV::I64(10)) if c == "orders.id"));
-        let f = keyset_filter(&[("orders.id".into(), false)], &[QV::I64(10)]).unwrap();
+        let f = keyset_filter(&[("orders.id".into(), false)], &[QV::I64(10)], "sqlite", &|_| false).unwrap();
         assert!(matches!(f, QF::Lt(_, _)));
-        assert!(keyset_filter(&[("a".into(), true)], &[]).is_err());
+        assert!(keyset_filter(&[("a".into(), true)], &[], "sqlite", &|_| false).is_err());
     }
 
     #[test]
@@ -1465,6 +1574,8 @@ mod tests {
         let f = keyset_filter(
             &[("orders.created_at".into(), false), ("orders.id".into(), true)],
             &[QV::Str("2024".into()), QV::I64(7)],
+            "sqlite",
+            &|_| false,
         ).unwrap();
         match f {
             QF::Or(ors) => {
@@ -1480,6 +1591,33 @@ mod tests {
             }
             f => panic!("{:?}", f),
         }
+    }
+
+    #[test]
+    fn keyset_passes_nulls_as_the_database_sorts_them() {
+        let keys = [("t.d".to_string(), true), ("t.id".to_string(), true)];
+        let f = |dialect: &str, v: QV| format!("{:?}", keyset_filter(&keys, &[v, QV::I64(1)], dialect, &|k| k == "t.d").unwrap());
+        // PostgreSQL: NULL comes last, so it follows every value and only the key follows it.
+        assert!(f("postgres", QV::I64(5)).contains(r#"Or([Gt("t.d", I64(5)), IsNull("t.d")])"#));
+        assert_eq!(f("postgres", QV::Null), r#"And([IsNull("t.d"), Gt("t.id", I64(1))])"#);
+        // The others: NULL comes first.
+        assert!(!f("mysql", QV::I64(5)).contains("IsNull"));
+        assert!(f("mysql", QV::Null).starts_with(r#"Or([IsNotNull("t.d"), And([IsNull("t.d")"#));
+    }
+
+    #[test]
+    fn values_are_bound_after_the_type_of_their_column() {
+        let t = schema(&["code.eq", "qty.eq", "created_at.gte"], &["orders.id"]);
+        let first = |k: &str, v: &str| match build_read_query(&t, &params(&[(k, json!(v))]), "postgres").unwrap().query.filter {
+            Some(QF::And(mut fs)) => format!("{:?}", fs.remove(0)),
+            f => panic!("{:?}", f),
+        };
+        assert_eq!(first("code.eq", "0012"), r#"Eq("orders.code", Str("0012"))"#);
+        assert_eq!(first("code.eq", "true"), r#"Eq("orders.code", Str("true"))"#);
+        assert_eq!(first("code.eq", "A, B"), r#"In("orders.code", [Str("A"), Str("B"), Str("A, B")])"#);
+        assert_eq!(first("qty.eq", "0012"), r#"Eq("orders.qty", I64(12))"#);
+        assert_eq!(first("qty.eq", "1,2"), r#"In("orders.qty", [I64(1), I64(2)])"#);
+        assert_eq!(first("created_at.gte", "2026"), r#"Gte("orders.created_at", Str("2026"))"#);
     }
 
     #[test]

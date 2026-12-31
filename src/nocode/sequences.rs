@@ -73,6 +73,17 @@ pub async fn try_increment(tx: &mut (dyn TxStore + '_), scope: &str) -> Result<O
     Ok(Some(v))
 }
 
+/// Move an existing counter up to `value`, so that a number given by hand (import) is not handed
+/// out again. Never lowers it. An unused scope needs nothing: its first use reads the table.
+pub async fn raise_to(tx: &mut (dyn TxStore + '_), scope: &str, value: i64) -> Result<()> {
+    tx.raw_execute(
+        &format!("UPDATE {t} SET {c} = ? WHERE scope = ? AND {c} < ?", t = TABLE, c = VALUE_COL),
+        vec![DbParam::I64(value), DbParam::Str(scope.to_string()), DbParam::I64(value)],
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Rename the pre-0.5.1 `last_value` column to [`VALUE_COL`] on databases
 /// where the table could be created (PostgreSQL/SQLite/MSSQL). Best effort:
 /// fails harmlessly when the table does not exist or is already migrated.
@@ -209,6 +220,95 @@ pub async fn compare_and_set_eq(
             let _ = tx.rollback().await;
             Err(e)
         }
+    }
+}
+
+/// Value of `scope`; `None` if it was never used.
+pub async fn value(store: &dyn crate::storage::traits::DataStore, scope: &str) -> Result<Option<i64>> {
+    let q = QQ::from(TABLE).select([VALUE_COL]).r#where(QF::Eq("scope".into(), QV::Str(scope.to_string()))).limit(1);
+    let rows = store.query(&q).await?;
+    Ok(rows.first().and_then(|r| r.get(VALUE_COL)).and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))))
+}
+
+/// Count `scope` up in a transaction of its own.
+pub async fn bump(store: &dyn crate::storage::traits::DataStore, dialect: &str, scope: &str) -> Result<i64> {
+    let mut tx = store.begin_tx().await?;
+    let next = match try_increment(tx.as_mut(), scope).await? {
+        Some(v) => v,
+        None => seed_and_take(tx.as_mut(), dialect, scope, 0).await?,
+    };
+    tx.commit().await?;
+    Ok(next)
+}
+
+/// Exclusive right to do something, among all replicas. It is renewed for as long as it is held;
+/// when its process dies it ends after `ttl` seconds.
+pub struct Lease {
+    store: std::sync::Arc<dyn crate::storage::traits::DataStore>,
+    scope: String,
+    expiry: std::sync::Arc<tokio::sync::Mutex<i64>>,
+    renewal: tokio::task::JoinHandle<()>,
+}
+
+impl Lease {
+    /// `Ok(None)` = somebody else holds it.
+    pub async fn acquire(store: &std::sync::Arc<dyn crate::storage::traits::DataStore>, scope: &str, ttl: u64) -> Result<Option<Lease>> {
+        let now = chrono::Utc::now().timestamp();
+        let first = now + ttl as i64;
+        if !compare_and_set_below(store.as_ref(), scope, first, now).await? {
+            return Ok(None);
+        }
+        let expiry = std::sync::Arc::new(tokio::sync::Mutex::new(first));
+        let renewal = tokio::spawn({
+            let (store, scope, expiry) = (store.clone(), scope.to_string(), expiry.clone());
+            async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs((ttl / 3).max(1))).await;
+                    let mut held = expiry.lock().await;
+                    // At least one more: some databases count a row set to the same value as unchanged.
+                    let next = (chrono::Utc::now().timestamp() + ttl as i64).max(*held + 1);
+                    match compare_and_set_eq(store.as_ref(), &scope, next, *held).await {
+                        Ok(true) => *held = next,
+                        Ok(false) => {
+                            crate::log::log_output("ERROR", "LEASE", &scope, "taken over by another replica".into(), true);
+                            return;
+                        }
+                        Err(e) => crate::log::log_output("WARN", "LEASE", &scope, format!("not renewed: {}", e), true),
+                    }
+                }
+            }
+        });
+        Ok(Some(Lease { store: store.clone(), scope: scope.to_string(), expiry, renewal }))
+    }
+
+    /// [`Self::acquire`], asking again every second for up to `patience`.
+    pub async fn wait(
+        store: &std::sync::Arc<dyn crate::storage::traits::DataStore>,
+        scope: &str,
+        ttl: u64,
+        patience: std::time::Duration,
+    ) -> Result<Option<Lease>> {
+        let start = std::time::Instant::now();
+        loop {
+            match Self::acquire(store, scope, ttl).await? {
+                None if start.elapsed() < patience => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+                result => return Ok(result),
+            }
+        }
+    }
+
+    pub async fn release(self) {
+        let held = self.expiry.lock().await;
+        self.renewal.abort();
+        if let Err(e) = compare_and_set_eq(self.store.as_ref(), &self.scope, 0, *held).await {
+            crate::log::log_output("WARN", "LEASE", &self.scope, format!("not released, it ends on its own: {}", e), true);
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.renewal.abort();
     }
 }
 

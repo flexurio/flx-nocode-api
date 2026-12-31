@@ -100,6 +100,10 @@ pub async fn process_patch_request(
     // Call Repo
     match data_patch_repo::execute_procedure(state, table_schema, route, bind_params, param_count).await {
         Ok((rows, count)) => {
+            let mut touched = table_schema.patch.touches.clone();
+            touched.push(route.to_string());
+            touched.extend(crate::registry::line_routes(table_schema));
+            crate::database::state::invalidate_routes(state, &touched).await;
             if let Some(actor) = &actor_id_opt {
                 let ip = crate::helpers::get_client_ip(req);
                 write_audit(&AuditEntry {
