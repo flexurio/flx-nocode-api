@@ -15,6 +15,80 @@ use crate::{
 };
 use std::sync::Arc;
 
+/// Column type of an entity file in the spelling of `db_type`, so that one entity
+/// works on every database. Unknown types are passed through.
+fn dialect_type(type_data: &str, db_type: &str) -> String {
+    if !matches!(db_type, "postgres" | "mssql" | "mysql") {
+        return type_data.to_string();
+    }
+    let lower = type_data.trim().to_ascii_lowercase();
+    let unsigned = lower.contains(" unsigned") || lower.contains(" zerofill");
+    let plain = lower.replace(" unsigned", "").replace(" zerofill", "");
+    let (base, args) = match plain.split_once('(') {
+        Some((b, a)) => (b.trim(), format!("({}", a)),
+        None => (plain.trim(), String::new()),
+    };
+    let mapped = match (db_type, base) {
+        // Display widths exist only in MySQL.
+        ("postgres", "tinyint" | "smallint" | "bit") => "smallint",
+        ("postgres", "mediumint" | "int" | "integer") => "integer",
+        ("postgres", "bigint") => "bigint",
+        ("postgres", "datetime" | "datetime2" | "smalldatetime") => "timestamp",
+        ("postgres", "tinytext" | "mediumtext" | "longtext" | "ntext") => "text",
+        ("postgres", "nvarchar") if args == "(max)" => "text",
+        ("postgres", "nvarchar") => return format!("varchar{}", args),
+        ("postgres", "double") => "double precision",
+        ("postgres", "tinyblob" | "blob" | "mediumblob" | "longblob" | "varbinary") => "bytea",
+        ("mssql", "bool" | "boolean") => "bit",
+        ("mssql", "tinyint") if args == "(1)" => "bit",
+        ("mssql", "tinyint" | "smallint") => "smallint",
+        ("mssql", "mediumint" | "int" | "integer") => "int",
+        ("mssql", "bigint") => "bigint",
+        // `timestamp` is a row version there, not a date.
+        ("mssql", "datetime" | "timestamp" | "timestamptz") => "datetime2",
+        ("mssql", "tinytext" | "text" | "mediumtext" | "longtext" | "json" | "jsonb") => "nvarchar(max)",
+        ("mssql", "double" | "double precision") => "float",
+        ("mssql", "tinyblob" | "blob" | "mediumblob" | "longblob" | "bytea") => "varbinary(max)",
+        ("mssql", "uuid") => "uniqueidentifier",
+        ("mysql", "timestamptz" | "datetime2" | "smalldatetime") => "datetime",
+        ("mysql", "bytea") => "longblob",
+        ("mysql", "jsonb") => "json",
+        ("mysql", "uuid" | "uniqueidentifier") => "char(36)",
+        ("mysql", "nvarchar" | "varchar") if args == "(max)" => "longtext",
+        _ if unsigned && db_type != "mysql" => return plain,
+        _ => return type_data.to_string(),
+    };
+    mapped.to_string()
+}
+
+#[cfg(test)]
+mod dialect_type_tests {
+    use super::dialect_type;
+
+    #[test]
+    fn mysql_spelling_works_elsewhere() {
+        for (ty, pg, ms) in [
+            ("bigint unsigned", "bigint", "bigint"),
+            ("int(11)", "integer", "int"),
+            ("tinyint(1)", "smallint", "bit"),
+            ("datetime", "timestamp", "datetime2"),
+            ("timestamp", "timestamp", "datetime2"),
+            ("longtext", "text", "nvarchar(max)"),
+            ("double", "double precision", "float"),
+            ("decimal(18,2) unsigned", "decimal(18,2)", "decimal(18,2)"),
+            ("varchar(50)", "varchar(50)", "varchar(50)"),
+            ("nvarchar(max)", "text", "nvarchar(max)"),
+            ("boolean", "boolean", "bit"),
+        ] {
+            assert_eq!(dialect_type(ty, "postgres"), pg, "{ty}");
+            assert_eq!(dialect_type(ty, "mssql"), ms, "{ty}");
+        }
+        assert_eq!(dialect_type("bigint unsigned", "mysql"), "bigint unsigned");
+        assert_eq!(dialect_type("uuid", "mysql"), "char(36)");
+        assert_eq!(dialect_type("datetime", "sqlite"), "datetime");
+    }
+}
+
 // Helper function to add standard audit trail columns
 fn add_audit_columns(cols: &mut Vec<ColumnDef>, db_type: &str) {
     // Check if audit columns already exist to avoid duplicates
@@ -80,7 +154,7 @@ pub async fn create_table(
     table_schema: Arc<TableSchema>,
     req: actix_web::HttpRequest,
 ) -> impl Responder {
-    if state.require_auth && !state.is_public_route(&route){
+    if state.require_auth {
         let claims = match get_user_info_from_token(&req, state.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -112,57 +186,6 @@ pub async fn create_table(
             total_data: 0,
             data: Value::Null,
         });
-    }
-
-    // MongoDB: Generate indexes
-    if state.db_type == crate::model::DbType::Mongodb {
-        log_output(
-            "INFO",
-            "GENERATE TABLE",
-            route.as_str(),
-            format!("MongoDB backend: generating indexes for collection '{}'.", table_schema.table),
-            true,
-        );
-        
-        let mongo_cmds = generate_mongo_indexes(&table_schema);
-        let mut err_message = String::new();
-        
-        // Reuse generic logic below but bypass SQL generation
-        // Or handle explicitly here
-        
-        let mut tx = match state.store.begin_tx().await {
-            Ok(t) => t,
-            Err(err) => return HttpResponse::InternalServerError().json(WebResponse { success: false, message: format!("Error starting tx: {}", err), total_data: 0, data: Value::Null }),
-        };
-
-        for cmd in mongo_cmds {
-            if let Err(e) = tx.raw_sql(&cmd, vec![]).await {
-                 let err_str = e.to_string();
-                 if err_str.contains("Index with name") && err_str.contains("already exists") {
-                      // ignore
-                 } else {
-                     err_message = format!("{}\nFailed to create index: {}", err_message, e);
-                 }
-            }
-        }
-        
-        if err_message.is_empty() {
-            let _ = tx.commit().await;
-            return HttpResponse::Ok().json(WebResponse {
-                success: true,
-                message: "Table (Indexes) created (MongoDB)".to_string(),
-                total_data: 1,
-                data: Value::Null,
-            });
-        } else {
-             let _ = tx.rollback().await;
-             return HttpResponse::InternalServerError().json(WebResponse {
-                success: false,
-                message: err_message,
-                total_data: 0,
-                data: Value::Null,
-            });
-        }
     }
 
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
@@ -377,9 +400,8 @@ pub async fn execute_generate_table(stable: String, state: &AppState, sql_create
     }
 }
 
-pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>) {
-    // Map TableSchema -> DDL AST
-    let db_type = ds.dialect();
+/// Map a TableSchema to its DDL AST.
+pub fn table_ddl(data: &TableSchema, db_type: &str) -> DdlCreateTable {
     let pk_cols = data.primary_key.columns.clone();
     let pk_single = pk_cols.len() == 1;
 
@@ -399,11 +421,7 @@ pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>
     let mut any_inline_pk = false;
     for c in &data.columns {
         let is_pk_col = pk_cols.contains(&c.name);
-        let mut ty = c.type_data.clone();
-        // Dialect fixes
-        if db_type == "mssql" && ty.eq_ignore_ascii_case("timestamp") {
-            ty = "datetime".to_string();
-        }
+        let mut ty = dialect_type(&c.type_data, db_type);
 
     // Not mutated later; no need for mut
     let primary_key_inline = false;
@@ -491,15 +509,51 @@ pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>
         });
     }
 
-    let ddl = Ddl::CreateTable(DdlCreateTable {
+    DdlCreateTable {
         if_not_exists: true,
         name: data.table.clone(),
         columns: cols,
         constraints,
         collate: if data.collate.trim().is_empty() { None } else { Some(data.collate.trim().to_string()) },
-    });
+    }
+}
 
-    // Compile using SqlStore
+/// `CREATE TABLE` and the `CREATE INDEX` statements of an entity.
+/// `routes` in an order that creates a referenced table before the tables that refer to it.
+pub fn creation_order<'a>(
+    routes: impl IntoIterator<Item = &'a String>,
+    schemas: &std::collections::HashMap<String, std::sync::Arc<TableSchema>>,
+) -> Vec<&'a String> {
+    fn visit<'a>(
+        route: &'a String,
+        routes: &[&'a String],
+        schemas: &std::collections::HashMap<String, std::sync::Arc<TableSchema>>,
+        seen: &mut std::collections::HashSet<&'a String>,
+        out: &mut Vec<&'a String>,
+    ) {
+        // A table in a circle of references comes after those reached first.
+        if !seen.insert(route) {
+            return;
+        }
+        for fk in schemas.get(route).map(|s| s.foreign_keys.as_slice()).unwrap_or_default() {
+            let target = routes.iter().find(|r| schemas.get(**r).is_some_and(|s| s.table.eq_ignore_ascii_case(&fk.reference_table)));
+            if let Some(target) = target {
+                visit(target, routes, schemas, seen, out);
+            }
+        }
+        out.push(route);
+    }
+    let routes: Vec<&'a String> = routes.into_iter().collect();
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::with_capacity(routes.len()));
+    for route in &routes {
+        visit(route, &routes, schemas, &mut seen, &mut out);
+    }
+    out
+}
+
+pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>) {
+    let db_type = ds.dialect();
+    let ddl = Ddl::CreateTable(table_ddl(data, db_type));
     let (table_sql, mut index_sqls) = ds.preview_ddl_separate(&ddl);
 
     // `?search=` columns: a trigram GIN index lets `ILIKE '%term%'` use an index
@@ -518,62 +572,6 @@ pub fn generate_table(ds: &SqlStore, data: &TableSchema) -> (String, Vec<String>
     }
     (table_sql, index_sqls)
 }
-
-fn generate_mongo_indexes(data: &TableSchema) -> Vec<String> {
-    let mut cmds = Vec::new();
-    
-    // Convert table schema indexes to MongoDB `createIndexes` commands
-    // Command format: { createIndexes: <collection>, indexes: [ { key: { <col>: 1, ... }, name: <name>, unique: <bool> } ] }
-    
-    // 1. Unique Constraints & Indexes
-    for ix in &data.indexes {
-        if ix.columns.is_empty() { continue; }
-        
-        let mut key_doc = serde_json::Map::new();
-        for col in &ix.columns {
-            key_doc.insert(col.clone(), serde_json::json!(1));
-        }
-        
-        let idx_name = if ix.name.contains(&data.table) { ix.name.clone() } else { format!("{}_{}", data.table, ix.name) };
-        
-        let index_spec = serde_json::json!({
-            "key": key_doc,
-            "name": idx_name,
-            "unique": ix.unique
-        });
-        
-        let cmd = serde_json::json!({
-            "createIndexes": data.table,
-            "indexes": [ index_spec ]
-        });
-        
-        cmds.push(cmd.to_string());
-    }
-    
-    // 2. Foreign Keys (Index on foreign key column for performance, though checking is manual)
-    for fk in &data.foreign_keys {
-        let idx_name = format!("idx_fk_{}_{}", data.table, fk.column);
-        
-        // check if this column is already indexed by explicit indexes (simple check)
-        let already_indexed = data.indexes.iter().any(|ix| ix.columns.len() == 1 && ix.columns[0] == fk.column);
-        if already_indexed { continue; }
-        
-        let index_spec = serde_json::json!({
-            "key": { fk.column.clone(): 1 },
-            "name": idx_name,
-            "unique": false
-        });
-        
-        let cmd = serde_json::json!({
-            "createIndexes": data.table,
-            "indexes": [ index_spec ]
-        });
-        cmds.push(cmd.to_string());
-    }
-    
-    cmds
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -627,6 +625,18 @@ mod tests {
     }
 
     #[test]
+    fn referenced_tables_come_first() {
+        let entity = |table: &str, refs: &[&str]| {
+            let fks: Vec<_> = refs.iter().map(|r| serde_json::json!({ "column": "x", "reference_table": r, "reference_column": "id" })).collect();
+            let schema: TableSchema = serde_json::from_value(serde_json::json!({ "table": table, "foreign_keys": fks })).unwrap();
+            (format!("r_{table}"), std::sync::Arc::new(schema))
+        };
+        let schemas = std::collections::HashMap::from([entity("a", &["b", "a", "elsewhere"]), entity("b", &["c"]), entity("c", &["a"]), entity("d", &[])]);
+        let routes: Vec<String> = ["r_d", "r_a", "r_b", "r_c"].map(String::from).to_vec();
+        assert_eq!(creation_order(&routes, &schemas), ["r_d", "r_c", "r_b", "r_a"]);
+    }
+
+    #[test]
     fn test_generate_table_with_default() {
         let repo = Arc::new(MockDbRepo);
         // Use "mysql" dialect for testing as it was the context of the issue
@@ -637,6 +647,9 @@ mod tests {
             ..Default::default()
         };
         schema.columns.push(Column {
+            decrypt_roles: Vec::new(),
+            compute: String::new(),
+            required_when: String::new(),
             name: "col_default".to_string(),
             type_data: "tinyint".to_string(),
             nullable: false,
@@ -647,7 +660,7 @@ mod tests {
             function_endpoint_path: "".to_string(),
             encrypt: false,
             collate: "".to_string(),
-            rules: Default::default(),
+            ..Default::default()
         });
         schema.primary_key = PrimaryKey { columns: vec![] }; // No PK for simple test
 

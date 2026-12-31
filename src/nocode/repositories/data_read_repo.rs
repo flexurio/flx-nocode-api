@@ -8,7 +8,7 @@ use crate::log::{log_output, log_output_lazy};
 use crate::model::{ParamJoin, TableSchema};
 use crate::AppState;
 use crate::database::state::DbParam;
-use crate::nocode::pk_utils::{dbparam_from_str_and_type, validate_pk_path};
+use crate::nocode::pk_utils::{dbparam_from_str_and_type, dbparam_from_value_and_type, validate_pk_path};
 use crate::storage::ast::{Filter as QF, Query as QQ, Val as QV, Expr as QE, Join as QJ, JoinKind as QJK};
 use crate::helpers::{escape_like, is_supported_operator, operator_query};
 
@@ -25,7 +25,7 @@ static LIMIT_MAX_ENV: Lazy<i32> = Lazy::new(|| {
 /// even when `get.parameters` does not list them and are never treated as filters.
 pub const RESERVED_PARAMS: &[&str] = &[
     "page", "limit", "sort", "ascending", "search", "count", "with_count", "redis",
-    "fields", "filter", "after",
+    "fields", "filter", "after", "agg", "group_by",
 ];
 
 /// Maximum nesting depth of a `?filter=` JSON tree (`and`/`or` groups).
@@ -33,7 +33,7 @@ pub const FILTER_MAX_DEPTH: usize = 5;
 /// Maximum number of leaf conditions in a `?filter=` JSON tree.
 pub const FILTER_MAX_LEAVES: usize = 50;
 
-fn is_reserved(name: &str) -> bool { RESERVED_PARAMS.contains(&name) }
+pub fn is_reserved(name: &str) -> bool { RESERVED_PARAMS.contains(&name) }
 
 /// Result of `build_read_query`: the AST query plus what the executor needs to
 /// run an optional COUNT and to produce the next keyset cursor.
@@ -54,7 +54,11 @@ fn to_val(s: &str) -> QV {
     if s.eq_ignore_ascii_case("true") { return QV::Bool(true); }
     if s.eq_ignore_ascii_case("false") { return QV::Bool(false); }
     if let Ok(i) = s.parse::<i64>() { return QV::I64(i); }
-    if let Ok(f) = s.parse::<f64>() { return QV::F64(f); }
+    if let Ok(f) = s.parse::<f64>()
+        && crate::database::numeric::fits_f64(s)
+    {
+        return QV::F64(f);
+    }
     QV::Str(s.to_string())
 }
 
@@ -241,6 +245,25 @@ fn wrap_like(raw: &str) -> String {
 // Schema helpers
 // ---------------------------------------------------------------------------
 
+/// One entry of `?sort=`: `[-]column` or `column asc|desc`, the column optionally qualified by
+/// its table. `None` when it is anything else, since the name ends up in ORDER BY.
+pub(crate) fn parse_sort_token(token: &str) -> Option<(&str, Option<bool>)> {
+    let token = token.trim();
+    let (column, asc) = match token.strip_prefix('-') {
+        Some(rest) => (rest.trim(), Some(false)),
+        None => match token.split_once(char::is_whitespace) {
+            Some((name, dir)) if dir.trim().eq_ignore_ascii_case("asc") => (name, Some(true)),
+            Some((name, dir)) if dir.trim().eq_ignore_ascii_case("desc") => (name, Some(false)),
+            Some(_) => return None,
+            None => (token, None),
+        },
+    };
+    let identifier = |s: &str| {
+        !s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    (column.split('.').count() <= 2 && column.split('.').all(identifier)).then_some((column, asc))
+}
+
 fn bare(name: &str) -> &str { name.rsplit('.').next().unwrap_or(name).trim() }
 
 /// `(bare column name, alias)` for a configured select column such as
@@ -257,7 +280,7 @@ fn column_names(c: &str) -> (String, Option<String>) {
     (bare(s).to_string(), None)
 }
 
-fn is_text_type(t: &str) -> bool {
+pub(crate) fn is_text_type(t: &str) -> bool {
     let t = t.trim().to_ascii_lowercase();
     ["varchar", "char", "text", "string", "nvarchar", "nchar", "enum", "json", "uuid", "clob"]
         .iter().any(|p| t.starts_with(p))
@@ -453,7 +476,7 @@ fn compute_declared_columns(table_schema: &TableSchema, dialect: &str) -> HashSe
 pub fn undeclared_filter_keys(table_schema: &TableSchema, params_map: &serde_json::Map<String, Value>) -> Vec<String> {
     params_map
         .keys()
-        .filter(|k| !is_reserved(k) && !k.contains("paramjoin"))
+        .filter(|k| !is_reserved(k) && !k.contains("paramjoin") && !crate::nocode::report::is_parameter(table_schema, k))
         .filter(|k| {
             k.contains('.') || k.contains('|') || k.contains("->") || table_schema.columns.iter().any(|c| c.name == **k)
         })
@@ -473,6 +496,73 @@ pub fn undeclared_filter_keys(table_schema: &TableSchema, params_map: &serde_jso
         })
         .cloned()
         .collect()
+}
+
+/// Columns of this entity that a request filters or sorts by although the caller may not read
+/// them: the rows that match would tell their values.
+pub fn hidden_columns_used(table_schema: &TableSchema, params_map: &serde_json::Map<String, Value>, allowed: Option<&[String]>) -> Vec<String> {
+    fn leaves(node: &Value, out: &mut Vec<String>) {
+        match node {
+            Value::Array(items) => items.iter().for_each(|n| leaves(n, out)),
+            Value::Object(map) => {
+                for (key, value) in map {
+                    match key.to_ascii_lowercase().as_str() {
+                        "and" | "or" | "not" => leaves(value, out),
+                        _ => out.push(key.clone()),
+                    }
+                }
+            }
+            Value::String(text) => {
+                if let Ok(parsed @ (Value::Array(_) | Value::Object(_))) = serde_json::from_str::<Value>(text) {
+                    leaves(&parsed, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(allowed) = allowed else { return Vec::new() };
+    let mut keys: Vec<String> = params_map.keys().filter(|k| !is_reserved(k)).flat_map(|k| k.split('|').map(str::to_string)).collect();
+    if let Some(filter) = params_map.get("filter") {
+        leaves(filter, &mut keys);
+    }
+    let mut names: Vec<String> = keys
+        .iter()
+        .filter_map(|k| parse_param_key(k, &table_schema.table, "", false).ok())
+        .map(|(col, _, _)| col.key.split("->").next().unwrap_or_default().to_string())
+        .collect();
+    if let Some(sort) = params_map.get("sort") {
+        names.extend(param_str(sort).split(',').filter_map(parse_sort_token).map(|(name, _)| name.to_string()));
+    }
+    let own = |name: &str| name.rsplit_once('.').is_none_or(|(table, _)| table.eq_ignore_ascii_case(&table_schema.table));
+    names.retain(|n| own(n));
+    let mut hidden: Vec<String> = names.iter().map(|n| bare(n).to_string()).filter(|n| hides(table_schema, allowed, n)).collect();
+    hidden.sort();
+    hidden.dedup();
+    hidden
+}
+
+fn hides(table_schema: &TableSchema, allowed: &[String], column: &str) -> bool {
+    table_schema.columns.iter().any(|c| c.name == column)
+        && !table_schema.primary_key.columns.iter().any(|c| bare(c) == column)
+        && !allowed.iter().any(|a| bare(a) == column)
+}
+
+/// `?search=` looks only into columns the caller may read. `None` = the entity as it is.
+pub fn searchable_for(table_schema: &TableSchema, allowed: Option<&[String]>) -> Option<TableSchema> {
+    let allowed = allowed?;
+    let used: Vec<&String> = if table_schema.search_columns.is_empty() {
+        table_schema.primary_key.columns.iter().chain(table_schema.indexes.iter().flat_map(|i| &i.columns)).collect()
+    } else {
+        table_schema.search_columns.iter().collect()
+    };
+    if !used.iter().any(|c| hides(table_schema, allowed, bare(c))) {
+        return None;
+    }
+    let mut visible: Vec<String> = used.into_iter().filter(|c| !hides(table_schema, allowed, bare(c))).cloned().collect();
+    if visible.is_empty() {
+        visible = table_schema.primary_key.columns.clone();
+    }
+    Some(TableSchema { search_columns: visible, ..table_schema.clone() })
 }
 
 /// Parse a `?filter=` JSON value into an AST filter, enforcing the allow-list,
@@ -602,12 +692,7 @@ pub fn build_read_query(
     }
     if let Some(v) = params_map.get("sort") {
         let value_str = param_str(v);
-        if !value_str.is_empty() {
-            order_col_ast = value_str
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '.' || *c == ',' || *c == ' ' || *c == '_' || *c == '-')
-                .collect();
-        }
+        if !value_str.is_empty() { order_col_ast = value_str; }
     }
     if let Some(v) = params_map.get("ascending") {
         order_type_ast = if param_str(v).eq_ignore_ascii_case("true") { "ASC".into() } else { "DESC".into() };
@@ -667,7 +752,7 @@ pub fn build_read_query(
     }
 
     // default deleted_at IS NULL if not requested otherwise (skip for append-only flx_audit_trail)
-    if is_deleted_at && table_schema.table != crate::nocode::audit_trail::TABLE {
+    if is_deleted_at && table_schema.report.is_none() && table_schema.table != crate::nocode::audit_trail::TABLE {
         filters.push(QF::IsNull(format!("{}.deleted_at", table_schema.table)));
     }
 
@@ -715,20 +800,7 @@ pub fn build_read_query(
     let global_asc = order_type_ast.eq_ignore_ascii_case("ASC");
     let mut any_order = false;
     for token in order_col_ast.split(',') {
-        let raw = token.trim();
-        if raw.is_empty() { continue; }
-        let mut col_str = raw;
-        let mut asc_opt: Option<bool> = None;
-        if let Some(stripped) = raw.strip_prefix('-') {
-            col_str = stripped.trim();
-            asc_opt = Some(false);
-        } else if let Some((name, dir)) = raw.rsplit_once(' ') {
-            let d = dir.trim().to_ascii_lowercase();
-            if d == "asc" || d == "desc" {
-                col_str = name.trim();
-                asc_opt = Some(d == "asc");
-            }
-        }
+        let Some((col_str, asc_opt)) = parse_sort_token(token) else { continue };
         if !allowed_unqualified.contains(bare(col_str)) { continue; }
         q = q.order_by(col_str.to_string(), asc_opt.unwrap_or(global_asc));
         any_order = true;
@@ -790,6 +862,14 @@ pub fn build_read_query(
     if !table_schema.get.having.is_empty() {
         let hv = table_schema.get.having.iter().cloned().map(QE::Raw).collect::<Vec<_>>();
         q = q.having_expr(hv);
+    }
+
+    if crate::nocode::report::is_requested(params_map) {
+        crate::nocode::report::aggregate(table_schema, params_map, dialect, &mut q)
+            .map_err(|e| format!("{}{}", crate::nocode::repositories::data_update_repo::BAD_REQUEST_PREFIX, e))?;
+        let offset = (i_page_ast - 1).saturating_mul(i_limit_ast);
+        q = q.limit(i_limit_ast as u32).offset(offset.max(0) as u32);
+        return Ok(ReadQueryPlan { query: q, count_query: None, sort_keys: Vec::new(), limit: u32::MAX });
     }
 
     // Total count is opt-in (`?count=true` / `?with_count=true`).
@@ -862,18 +942,191 @@ pub fn pk_read_filter(table_schema: &TableSchema, id_raw: &str) -> Result<Option
     Ok(Some(QF::And(filters)))
 }
 
+/// What one caller sees of one `details[]` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailView {
+    /// Index into `TableSchema::details`.
+    index: usize,
+    /// Columns to return; `None` = all.
+    columns: Option<Vec<String>>,
+    /// Lines to return; `None` = all.
+    scope: Option<crate::nocode::row_scope::Scope>,
+    /// Lines of the lines.
+    below: Vec<DetailView>,
+}
+
+/// The `details[]` a caller may see. The parent's rule grants its lines, unless the child route has
+/// `GET` rules of its own: then those decide, with their `allowed_fields`. A line shows the same
+/// columns as `GET` on its own route (key columns always). A refused detail is left out of the
+/// record, not shown empty: an empty array sent back on `PUT` would delete the lines.
+pub fn detail_views(state: &AppState, table_schema: &TableSchema, claims: Option<&crate::auth::Claims>) -> Vec<DetailView> {
+    views_below(state, table_schema, claims, &mut vec![table_schema.table.clone()])
+}
+
+/// `path`: the tables from the document down to `table_schema`, so a table that refers to itself
+/// (a tree) is shown one level deep.
+fn views_below(
+    state: &AppState,
+    table_schema: &TableSchema,
+    claims: Option<&crate::auth::Claims>,
+    path: &mut Vec<String>,
+) -> Vec<DetailView> {
+    let registry = crate::registry::current();
+    let mut views = Vec::new();
+    for (index, detail) in table_schema.details.iter().enumerate() {
+        if detail.field.is_empty() || detail.target_table.is_empty() || detail.foreign_key_column.is_empty() {
+            continue;
+        }
+        let mut columns = None;
+        let mut scope = None;
+        let mut below = Vec::new();
+        let child = registry
+            .schemas
+            .get_key_value(&detail.target_table)
+            .or_else(|| registry.schemas.iter().find(|(_, s)| s.table.eq_ignore_ascii_case(&detail.target_table)));
+        if let Some((child_route, child)) = child {
+            if child.get.enable_method {
+                columns = projected_columns(child);
+            }
+            if !state.is_anonymous(child_route, "GET") && crate::auth::has_rule(child_route, "GET") {
+                let access = claims.ok_or_else(String::new).and_then(|c| crate::auth::check_read_access(c, child_route));
+                match access {
+                    Ok(allowed) => columns = crate::auth::intersect_fields(columns, allowed),
+                    Err(_) => continue,
+                }
+            }
+            scope = crate::nocode::row_scope::lines_scope(state, child_route, child, claims);
+            if !path.contains(&child.table) {
+                path.push(child.table.clone());
+                below = views_below(state, child, claims, path);
+                path.pop();
+            }
+            if let Some(cols) = &mut columns {
+                cols.extend(child.primary_key.columns.iter().cloned());
+                cols.extend(below.iter().filter_map(|v| child.details[v.index].parent_key_column.clone()).filter(|c| !c.is_empty()));
+                cols.push(detail.foreign_key_column.clone());
+                cols.sort();
+                cols.dedup();
+            }
+        }
+        views.push(DetailView { index, columns, scope, below });
+    }
+    views
+}
+
+/// Plain column names in `get.columns`; `None` when it selects everything.
+fn projected_columns(schema: &TableSchema) -> Option<Vec<String>> {
+    if schema.get.columns.is_empty() || schema.get.columns.iter().any(|c| bare(c.trim()) == "*") {
+        return None;
+    }
+    let names = schema.get.columns.iter().map(|c| bare(c.trim()));
+    Some(names.filter(|n| schema.columns.iter().any(|c| c.name == *n)).map(str::to_string).collect())
+}
+
+/// Text form of a key, to match a line's foreign key with its parent's key.
+fn key_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+async fn embed_details(
+    state: &AppState,
+    route: &str,
+    table_schema: &TableSchema,
+    views: &[DetailView],
+    rows: &mut [Value],
+) -> Result<(), String> {
+    for view in views {
+        let Some(detail) = table_schema.details.get(view.index) else { continue };
+        let parent_key = detail.parent_key_column.as_deref().filter(|s| !s.is_empty()).unwrap_or("id");
+        let child = crate::registry::schema_of_table(&detail.target_table);
+        // Typed after the line's own column: PostgreSQL compares no text with a number, and
+        // "0001" must stay text.
+        let fk_type = child
+            .as_ref()
+            .and_then(|s| s.columns.iter().find(|c| c.name == detail.foreign_key_column))
+            .map_or("", |c| c.type_data.as_str());
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<QV> = rows
+            .iter()
+            .filter_map(|r| r.get(parent_key))
+            .filter(|v| !v.is_null() && seen.insert(key_text(v)))
+            .map(|v| match dbparam_from_value_and_type(v, fk_type) {
+                DbParam::I64(i) => QV::I64(i),
+                DbParam::F64(f) => QV::F64(f),
+                DbParam::Bool(b) => QV::Bool(b),
+                DbParam::Str(s) => QV::Str(s),
+                DbParam::Null => QV::Null,
+            })
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let mut filter = QF::In(detail.foreign_key_column.clone(), ids);
+        if child.as_ref().is_some_and(|s| s.columns.iter().any(|c| c.name == "deleted_at")) {
+            filter = QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]);
+        }
+        let mut query = QQ::from(child.as_ref().map_or_else(|| detail.target_table.clone(), |s| s.table.clone()))
+            .select(view.columns.clone().unwrap_or_else(|| vec!["*".to_string()]))
+            .r#where(filter);
+        if let (Some(scope), Some(child)) = (&view.scope, &child) {
+            scope.restrict(child, &mut query);
+        }
+        // Without an order PostgreSQL returns updated lines last.
+        for col in child.as_ref().map(|s| s.primary_key.columns.as_slice()).unwrap_or_default() {
+            query = query.order_by(col.clone(), true);
+        }
+        let mut lines = state.store.query(&query).await.map_err(|e| {
+            log_output("ERROR", "DATA READ DETAILS", route, format!("{}: {}. Query: {:?}", detail.field, e, query), true);
+            format!("Error executing database query on {}.{}: {}", route, detail.field, e)
+        })?;
+        if let Some(child) = child.as_ref().filter(|_| !view.below.is_empty() && !lines.is_empty()) {
+            Box::pin(embed_details(state, route, child, &view.below, &mut lines)).await?;
+        }
+        let mut groups: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
+        for line in lines {
+            if let Some(fk) = line.get(&detail.foreign_key_column).map(key_text) {
+                groups.entry(fk).or_default().push(line);
+            }
+        }
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(key) = row.get(parent_key).map(key_text) {
+                let lines = groups.get(&key).cloned().unwrap_or_default();
+                row.insert(detail.field.clone(), Value::Array(lines));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns `(rows, total, next_cursor)`. `pk_filter` (see [`pk_read_filter`])
 /// narrows the read to one record. `next_cursor` is `Some` when the page
 /// is full and the last row carries all active sort-key values.
 #[allow(clippy::collapsible_if)]
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_dynamic_data(
     state: &AppState,
     route: &str,
     table_schema: &Arc<TableSchema>,
     params_map: &serde_json::Map<String, Value>,
     pk_filter: Option<QF>,
+    details: &[DetailView],
+    scope: Option<&crate::nocode::row_scope::Scope>,
+    claims: Option<&crate::auth::Claims>,
 ) -> Result<(Vec<Value>, usize, Option<String>), String> {
-    let plan = build_read_query(table_schema, params_map, state.db_type.as_str())?;
+    let mut plan = build_read_query(table_schema, params_map, state.db_type.as_str())?;
+    plan.query.with = crate::nocode::report::source(table_schema, params_map, claims, state.db_type.as_str())?;
+    if let Some(count) = &mut plan.count_query {
+        count.with = plan.query.with.clone();
+    }
+    if let Some(scope) = scope {
+        scope.restrict(table_schema, &mut plan.query);
+        if let Some(count) = &mut plan.count_query {
+            scope.restrict(table_schema, count);
+        }
+    }
     let mut q = plan.query;
     let by_id = pk_filter.is_some();
     if let Some(pk) = pk_filter {
@@ -888,85 +1141,19 @@ pub async fn fetch_dynamic_data(
 
     let rows = match state.store.query(&q).await {
         Ok(rs) => rs,
-        Err(e) => return Err(format!("Error NCO-GET(AST) route {}: {}. Query : {:?}", route, e, q)),
+        Err(e) => {
+            log_output("ERROR", "DATA READ", route, format!("{}. Query: {:?}", e, q), true);
+            return Err(format!("Error executing database query on {}: {}", route, e));
+        }
     };
 
     let next_cursor = if !by_id && rows.len() as u32 >= plan.limit {
         rows.last().and_then(|r| next_cursor_from_row(r, &plan.sort_keys))
     } else { None };
 
-    // Embed child details if configured and rows are present
     let mut enriched_rows = rows;
-    if !table_schema.details.is_empty() && !enriched_rows.is_empty() {
-        for detail in &table_schema.details {
-            if detail.field.is_empty()
-                || detail.target_table.is_empty()
-                || detail.foreign_key_column.is_empty()
-            {
-                continue;
-            }
-
-            let parent_key_col = detail
-                .parent_key_column
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("id");
-
-            let parent_ids: Vec<QV> = enriched_rows
-                .iter()
-                .filter_map(|r| r.get(parent_key_col))
-                .map(|v| match v {
-                    Value::Number(n) => {
-                        if let Some(i) = n.as_i64() { QV::I64(i) } else { QV::F64(n.as_f64().unwrap_or(0.0)) }
-                    }
-                    Value::String(s) => {
-                        if let Ok(i) = s.parse::<i64>() { QV::I64(i) } else { QV::Str(s.clone()) }
-                    }
-                    _ => QV::Null,
-                })
-                .collect();
-
-            if !parent_ids.is_empty() {
-                let mut detail_filter = QF::In(detail.foreign_key_column.clone(), parent_ids);
-                if let Some(d_schema) = crate::registry::current().schemas.get(&detail.target_table)
-                    && d_schema.columns.iter().any(|c| c.name == "deleted_at")
-                {
-                    detail_filter = QF::And(vec![detail_filter, QF::IsNull("deleted_at".to_string())]);
-                }
-                let detail_query = QQ::from(detail.target_table.clone())
-                    .select(vec!["*".to_string()])
-                    .r#where(detail_filter);
-
-                if let Ok(detail_rows) = state.store.query(&detail_query).await {
-                    let mut detail_groups: std::collections::HashMap<String, Vec<Value>> =
-                        std::collections::HashMap::new();
-                    for d_row in detail_rows {
-                        if let Some(fk_val) = d_row.get(&detail.foreign_key_column) {
-                            let fk_key = match fk_val {
-                                Value::Number(n) => n.to_string(),
-                                Value::String(s) => s.clone(),
-                                _ => fk_val.to_string(),
-                            };
-                            detail_groups.entry(fk_key).or_default().push(d_row);
-                        }
-                    }
-
-                    for row in &mut enriched_rows {
-                        if let Some(parent_id_val) = row.get(parent_key_col) {
-                            let parent_key = match parent_id_val {
-                                Value::Number(n) => n.to_string(),
-                                Value::String(s) => s.clone(),
-                                _ => parent_id_val.to_string(),
-                            };
-                            let items = detail_groups.get(&parent_key).cloned().unwrap_or_default();
-                            if let Some(row_obj) = row.as_object_mut() {
-                                row_obj.insert(detail.field.clone(), Value::Array(items));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if !crate::nocode::report::is_requested(params_map) {
+        embed_details(state, route, table_schema, details, &mut enriched_rows).await?;
     }
 
     let total = match plan.count_query {
@@ -1184,6 +1371,28 @@ mod tests {
         for k in ["qty.gt", "code.like", "ghost.eq", "code.equals", "code", "meta->a.gt", "meta->*.eq", "metadata->a.eq"] {
             assert_eq!(keys(&[k]), vec![k.to_string()]);
         }
+    }
+
+    #[test]
+    fn unreadable_columns_cannot_be_used() {
+        let t: TableSchema = serde_json::from_value(json!({
+            "table": "orders", "primary_key": { "columns": ["id"] },
+            "columns": [{ "name": "id" }, { "name": "code", "type_data": "varchar(9)" }, { "name": "cost", "type_data": "varchar(9)" }],
+            "search_columns": ["code", "cost"]
+        }))
+        .unwrap();
+        let allowed = vec!["code".to_string()];
+        let used = |p: Value| hidden_columns_used(&t, p.as_object().unwrap(), Some(&allowed));
+        assert!(used(json!({ "id.eq": 1, "code.eq": "a", "sort": "-code", "other.cost.eq": 1, "limit": 5 })).is_empty());
+        for p in [
+            json!({ "cost.gt": 1 }), json!({ "orders.cost.gt": 1 }), json!({ "code.eq|cost.eq": 1 }), json!({ "sort": "code,-cost" }),
+            json!({ "cost->a.eq": 1 }), json!({ "filter": { "or": [{ "code.eq": 1 }, { "and": [{ "cost.eq": 1 }] }] } }), json!({ "filter": "{\"cost.eq\":1}" }),
+        ] {
+            assert_eq!(used(p.clone()), ["cost"], "{p}");
+        }
+        assert!(hidden_columns_used(&t, json!({ "cost.gt": 1 }).as_object().unwrap(), None).is_empty());
+        assert_eq!(searchable_for(&t, Some(&allowed)).unwrap().search_columns, ["code"]);
+        assert!(searchable_for(&t, None).is_none());
     }
 
     // --- filter JSON ---

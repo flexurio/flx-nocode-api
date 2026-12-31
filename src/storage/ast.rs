@@ -62,6 +62,18 @@ pub struct Query {
     pub group_by: Vec<String>,
     pub having_exprs: Vec<Expr>,     // new expr path
     pub aggs: Vec<Agg>,              // aggregate functions with aliases
+    /// `WITH name AS (sql)` in front of the query.
+    #[serde(skip)]
+    pub with: Option<With>,
+}
+
+/// A named query (from the configuration) that `collection` reads. `sql` has the placeholders of
+/// the dialect, numbered from 1.
+#[derive(Clone, Debug)]
+pub struct With {
+    pub name: String,
+    pub sql: String,
+    pub params: Vec<crate::database::state::DbParam>,
 }
 
 #[allow(dead_code)]

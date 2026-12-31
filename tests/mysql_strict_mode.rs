@@ -184,7 +184,7 @@ async fn drop_tables(pool: &sqlx::MySqlPool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mysql_strict_mode_decimal_details_and_triggers() {
-    let Ok(mysql_url) = std::env::var("FLX_TEST_MYSQL_URL") else {
+    let Some(mysql_url) = std::env::var("FLX_TEST_MYSQL_URL").ok().filter(|v| !v.is_empty()) else {
         eprintln!("skipped: FLX_TEST_MYSQL_URL not set");
         return;
     };

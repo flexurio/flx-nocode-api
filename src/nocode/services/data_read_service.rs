@@ -11,6 +11,7 @@ use crate::metrics::METRICS;
 use crate::log::{log_output, log_output_lazy};
 use crate::model::{TableSchema, WebResponse};
 use crate::nocode::repositories::data_read_repo;
+use crate::nocode::row_scope::Scope;
 
 /// `Cache-Control` for a GET page of `schema`: an explicit lifetime when the
 /// entity opts in (`http_cache_secs`), otherwise `no-cache` so clients keep the
@@ -62,9 +63,11 @@ pub async fn process_get_request(
 ) -> HttpResponse {
     // Role-specific projection from rules.json `allowed_fields` (None = no restriction).
     let mut field_filter: Option<Vec<String>> = None;
-    
+    let mut decrypt_columns: Vec<&str> = Vec::new();
+    let mut caller = None;
+
     // Auth Check
-    if state.require_auth && !state.is_public_route(route) {
+    if !state.is_anonymous(route, "GET") {
         let claims = match get_user_info_from_token(req, state.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -77,12 +80,10 @@ pub async fn process_get_request(
             }
         };
 
-        // NOTE: the cache key is intentionally NOT scoped to the user. Read results
-        // are not user-specific (rules.json only gates route+method), and every
+        // NOTE: the cache key is intentionally NOT scoped to the user. Read results depend
+        // on the caller only through its details and row scope (part of the key), and every
         // writer invalidates `flx:public:<route>*`; a per-user key was never
         // invalidated and served stale rows until the Redis TTL expired.
-        let _ = &claims.id;
-
         if let Err(e) = check_access(&claims, req) {
             return HttpResponse::Unauthorized().json(WebResponse {
                 success: false,
@@ -92,7 +93,13 @@ pub async fn process_get_request(
             });
         }
         field_filter = crate::auth::allowed_fields_for(&claims, req);
+        decrypt_columns = super::decryptable_columns(table_schema, Some(&claims));
+        caller = Some(claims);
     }
+    let details = data_read_repo::detail_views(state, table_schema, caller.as_ref());
+    // One record is among the rows the caller sees in the list.
+    let list_path = format!("/{}", route);
+    let scope = Scope::of(table_schema, caller.as_ref(), &[(req.path(), "GET"), (&list_path, "GET")]);
 
     // Schema Validations
     if table_schema.table.is_empty() {
@@ -172,6 +179,24 @@ pub async fn process_get_request(
         return HttpResponse::BadRequest().json(super::web_err(message));
     }
 
+    if let Err(e) = super::refuse_hidden_columns(table_schema, &params_map, field_filter.as_deref()) {
+        return crate::error::ApiError::respond_message(&e);
+    }
+    let visible = data_read_repo::searchable_for(table_schema, field_filter.as_deref()).map(Arc::new);
+    let table_schema = visible.as_ref().unwrap_or(table_schema);
+
+    // Totals have columns of their own: the columns they read are checked instead of trimmed.
+    let mut trim = field_filter.clone();
+    if crate::nocode::report::is_requested(&params_map) && id.is_none() {
+        if let Err(e) = crate::nocode::report::check_fields(&params_map, field_filter.as_deref()) {
+            return crate::error::ApiError::respond_message(&e);
+        }
+        trim = None;
+    } else {
+        params_map.remove("agg");
+        params_map.remove("group_by");
+    }
+
     // `?redis=` is a control parameter: honoured, then removed before planning.
     let isredis = match params_map.remove("redis") {
         Some(Value::Bool(b)) => b,
@@ -184,15 +209,26 @@ pub async fn process_get_request(
     };
     log_output_lazy("DEBUG", "ISREDIS", route, || format!("isredis: {}", isredis), true);
 
-    // A role-specific projection must never be served from, or written to, the shared cache.
-    let use_cache = (isredis || table_schema.redis.ttl > 0) && field_filter.is_none();
+    // A role-specific projection or plaintext must never be served from, or written to, the shared cache.
+    let use_cache = (isredis || table_schema.redis.ttl > 0) && field_filter.is_none() && decrypt_columns.is_empty();
 
     if use_cache {
         let version = route_version(route, state.is_cachedb).await;
+        // Callers who see other details share no page.
+        let mut key_params = params_map.clone();
+        if !details.is_empty() {
+            key_params.insert("__details".to_string(), Value::String(format!("{:?}", details)));
+        }
+        if let Some(scope) = &scope {
+            key_params.insert("__scope".to_string(), Value::String(format!("{:?}", scope)));
+        }
+        if crate::nocode::report::is_personal(table_schema) {
+            key_params.insert("__caller".to_string(), serde_json::to_value(&caller).unwrap_or_default());
+        }
         // A route never contains '/', so by-id keys cannot collide with list keys.
         let key = match id {
-            Some(id) => build_cache_key(&format!("{}/{}", route, Value::from(id)), version, &params_map),
-            None => build_cache_key(route, version, &params_map),
+            Some(id) => build_cache_key(&format!("{}/{}", route, Value::from(id)), version, &key_params),
+            None => build_cache_key(route, version, &key_params),
         };
         let if_none_match = req
             .headers()
@@ -206,6 +242,7 @@ pub async fn process_get_request(
         let route_s = route.to_string();
         let schema = table_schema.clone();
         let pm = params_map.clone();
+        let who = caller.clone();
         let k2 = key.clone();
         let ttl = if table_schema.redis.ttl > 0 { table_schema.redis.ttl as usize } else { 300 };
         let loaded = state
@@ -228,7 +265,7 @@ pub async fn process_get_request(
                 METRICS.record_cache_miss();
 
                 let (rows, total, next_cursor) =
-                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter).await?;
+                    data_read_repo::fetch_dynamic_data(&st, &route_s, &schema, &pm, pk_filter, &details, scope.as_ref(), who.as_ref()).await?;
                 let result = WebResponse {
                     success: true,
                     message: "Data found".to_string(),
@@ -268,23 +305,19 @@ pub async fn process_get_request(
                 // `Bytes` clone is a ref-count increment: no copy, no re-serialization.
                 resp.body(page.body.clone())
             }
-            Err(e) => HttpResponse::InternalServerError().json(WebResponse {
-                success: false,
-                message: e.to_string(),
-                total_data: 0,
-                data: Value::Null,
-            }),
+            Err(e) => crate::error::ApiError::respond_message(&e),
         };
     }
 
     // Uncached path (role-specific projection, or caching disabled for the entity).
-    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter).await {
-        Ok((rows, total, next_cursor)) => {
+    match data_read_repo::fetch_dynamic_data(state, route, table_schema, &params_map, pk_filter, &details, scope.as_ref(), caller.as_ref()).await {
+        Ok((mut rows, total, next_cursor)) => {
+            super::decrypt_rows(&state.encrypt_key, &decrypt_columns, &mut rows);
             if let Some(id) = id && rows.is_empty() {
                 return not_found(route, id);
             }
             let mut data = Value::Array(rows);
-            if let Some(allowed) = field_filter.as_deref() {
+            if let Some(allowed) = trim.as_deref() {
                 crate::auth::retain_fields_on(allowed, &mut data);
             }
             let result = WebResponse {
@@ -307,14 +340,7 @@ pub async fn process_get_request(
             apply_page_headers(&mut resp, req, table_schema, &etag, next_cursor.as_deref());
             resp.body(body)
         }
-        Err(e) => {
-            HttpResponse::InternalServerError().json(WebResponse {
-                success: false,
-                message: e, // Error message formatted in repo
-                total_data: 0,
-                data: Value::Null,
-            })
-        }
+        Err(e) => crate::error::ApiError::respond_message(&e),
     }
 }
 

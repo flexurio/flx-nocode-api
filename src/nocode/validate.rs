@@ -18,7 +18,7 @@ pub async fn check_table_design(
     table_schema_in: Arc<TableSchema>,
     req: actix_web::HttpRequest,
 ) -> impl Responder {
-    if state.require_auth && !state.is_public_route(&route){
+    if state.require_auth {
         let claims = match get_user_info_from_token(&req, state.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -57,15 +57,19 @@ pub async fn check_table_design(
     // Check table schema
     let mut design = validate_table_design(&table_schema);
     let mut guard_errors = crate::nocode::transition_guard::lint(&table_schema);
-    if state.db_type != crate::model::DbType::Mongodb {
-        guard_errors.extend(
-            crate::nocode::transition_guard::check_against_database(
-                state.db.as_ref(),
-                state.db_type.as_str(),
-                &table_schema,
-            )
-            .await,
-        );
+    guard_errors.extend(
+        crate::nocode::transition_guard::check_against_database(
+            state.db.as_ref(),
+            state.db_type.as_str(),
+            &table_schema,
+        )
+        .await,
+    );
+    if table_schema.report.is_some() {
+        // A report has neither keys nor storage types of its own.
+        design = Ok(());
+        guard_errors.extend(crate::nocode::report::lint(&table_schema));
+        guard_errors.extend(crate::nocode::report::check_against_database(state.db.as_ref(), state.db_type.as_str(), &table_schema).await);
     }
     if !guard_errors.is_empty() {
         let mut errors = design.err().unwrap_or_default();
@@ -244,19 +248,19 @@ pub const SUPPORTED_PARAM_OPERATORS: &[&str] = crate::helpers::SUPPORTED_OPERATO
 pub const RESERVED_GET_PARAMS: &[&str] = &["search", "page", "sort", "ascending", "limit", "redis"];
 
 /// Trigger events after `normalize_trigger_event`.
-pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "status_change", "any"];
+pub const SUPPORTED_TRIGGER_EVENTS: &[&str] = &["update", "create", "delete", "restore", "status_change", "any"];
 
 /// Top-level keys an entity JSON file may contain.
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "table", "primary_key", "foreign_keys", "columns", "indexes", "details",
     "action_triggers", "triggers", "redis", "get", "post", "put", "del", "patch", "trace",
-    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters",
+    "locked_when", "state_machine", "audit_trail", "auto_generate", "seed", "collate", "position", "search_columns", "webhooks", "schedules", "http_cache_secs", "strict_filters", "row_scope", "validations", "report", "label", "description", "ui",
 ];
 
 /// Keys a `columns[]` object may contain (mirrors `model::Column` + aliases).
 pub const KNOWN_COLUMN_KEYS: &[&str] = &[
     "name", "auto_increment", "nullable", "type_data", "function", "function_endpoint",
-    "function_endpoint_path", "encrypt", "collate", "default", "default_value",
+    "function_endpoint_path", "encrypt", "decrypt_roles", "collate", "default", "default_value", "compute", "required_when", "label", "ui", "file",
     // flattened `model::FieldRules`
     "enum", "values", "enum_values", "pattern", "min", "max", "min_length", "max_length",
     "email", "url", "message",
@@ -265,7 +269,7 @@ pub const KNOWN_COLUMN_KEYS: &[&str] = &[
 /// Keys a `state_machine.transitions[]` object may contain (mirrors `model::StateTransition`).
 pub const KNOWN_TRANSITION_KEYS: &[&str] = &[
     "from", "to", "roles", "actor_column", "actor_claim", "not_same_as", "require_signature", "guard", "guards",
-    "require_columns", "require_reason",
+    "require_columns", "require_reason", "approval",
 ];
 
 /// Keys the `del` object may contain (mirrors `model::OperationDelete`).
@@ -458,6 +462,12 @@ fn default_looks_like_bare_literal(default: &str) -> bool {
     d.parse::<f64>().is_err()
 }
 
+const TRIGGER_ACTION_TYPES: &[&str] = &[
+    "lookup", "fetch", "accumulate", "sum", "iterate_detail", "loop_detail", "for_each_detail", "update", "decrement",
+    "insert", "create_record", "insert_batch", "create_records", "create_via_route", "update_via_route", "delete",
+    "delete_via_route", "email", "webhook", "sql",
+];
+
 fn lint_trigger_actions(
     ctx: &LintCtx<'_>,
     report: &mut LintReport,
@@ -494,8 +504,71 @@ fn lint_trigger_actions(
                 );
             }
         }
-        if action.action_type.eq_ignore_ascii_case("create_via_route") {
-            lint_create_via_route(ctx, report, route, &format!("action_triggers '{}' action '{}'", trigger_name, label), action);
+        let action_type = action.action_type.to_ascii_lowercase();
+        if matches!(action_type.as_str(), "update" | "decrement" | "insert" | "insert_batch")
+            && let Some(target) = ctx.find_schema(&action.target_table)
+        {
+            let state = target.state_machine.as_ref().map(|s| s.field.as_str()).filter(|f| !f.is_empty());
+            let update = matches!(action_type.as_str(), "update" | "decrement");
+            let skipped = if update && !target.locked_when.is_empty() {
+                Some("locked_when")
+            } else if state.is_some_and(|s| !update || action.set.as_ref().is_some_and(|set| set.contains_key(s))) {
+                Some("state_machine")
+            } else {
+                None
+            };
+            if let Some(rule) = skipped {
+                report.warn(
+                    route,
+                    format!(
+                        "action_triggers '{}' action '{}' writes '{}' directly and skips its {}; use {} to apply it",
+                        trigger_name,
+                        label,
+                        action.target_table,
+                        rule,
+                        if update { "update_via_route" } else { "create_via_route" }
+                    ),
+                );
+            }
+        }
+        let what = format!("action_triggers '{}' action '{}'", trigger_name, label);
+        match action_type.as_str() {
+            "email" => action.email.lint().into_iter().for_each(|e| report.error(route, format!("{} {}", what, e))),
+            "webhook" => {
+                if let Err(e) = crate::nocode::message::webhook_url(action.url.as_deref().unwrap_or(""), &|_| String::new()) {
+                    report.error(route, format!("{} {}", what, e));
+                }
+            }
+            "delete" => {
+                if action.target_table.trim().is_empty() || action.filter.as_ref().is_none_or(|f| f.is_empty()) {
+                    report.error(route, format!("{} requires 'target_table' and a non-empty 'filter'", what));
+                }
+                if ctx.find_schema(&action.target_table).is_some_and(|t| !t.locked_when.is_empty() || !t.del.allowed_when.is_empty()) {
+                    report.warn(route, format!("{} deletes from '{}' directly and skips its locked_when / del.allowed_when; use delete_via_route to apply them", what, action.target_table));
+                }
+            }
+            "delete_via_route" => {
+                let target = action.route.as_deref().unwrap_or("");
+                if !ctx.schemas.contains_key(target) {
+                    report.error(route, format!("{} route '{}' is not a loaded route (routes.json)", what, target));
+                }
+            }
+            _ => {}
+        }
+        if !TRIGGER_ACTION_TYPES.contains(&action_type.as_str()) {
+            report.error(route, format!("action_triggers '{}' has unsupported action type '{}'", trigger_name, action.action_type));
+        }
+        if matches!(action_type.as_str(), "update_via_route" | "delete_via_route") && action.id.as_deref().is_none_or(|i| i.trim().is_empty()) {
+            report.error(route, format!("action_triggers '{}' action '{}' requires 'id'", trigger_name, label));
+        }
+        if matches!(action_type.as_str(), "create_via_route" | "update_via_route") {
+            lint_via_route(ctx, report, route, &format!("action_triggers '{}' action '{}'", trigger_name, label), action);
+        }
+        if let Some(e) = action.condition.as_ref().and_then(|c| c.expression.as_deref())
+            && let Some(schema) = ctx.schemas.get(route)
+        {
+            let what = format!("action_triggers '{}' action '{}' condition.expression", trigger_name, label);
+            lint_expression(ctx, report, route, &what, e, schema, &[], false);
         }
         if let Some(nested) = &action.actions {
             lint_trigger_actions(ctx, report, route, trigger_name, nested);
@@ -503,7 +576,60 @@ fn lint_trigger_actions(
     }
 }
 
-fn lint_create_via_route(
+/// Parse `src` and check its names against `schema`. `prefixes` are the namespaces available where
+/// the expression runs; with `strict` every other name must be a column or a detail.
+#[allow(clippy::too_many_arguments)]
+fn lint_expression(
+    ctx: &LintCtx<'_>,
+    report: &mut LintReport,
+    route: &str,
+    what: &str,
+    src: &str,
+    schema: &TableSchema,
+    prefixes: &[&str],
+    strict: bool,
+) {
+    let expr = match crate::nocode::expr::Expr::parse(src) {
+        Ok(e) => e,
+        Err(e) => return report.error(route, format!("{} '{}': {}", what, src, e)),
+    };
+    let detail = |name: &str| schema.details.iter().find(|d| d.field == name);
+    for (name, list) in expr.names() {
+        let (first, rest) = name.split_once('.').map_or((name.as_str(), None), |(a, b)| (a, Some(b)));
+        if first == "user" {
+            continue;
+        }
+        // `parent.<column>` on a line; in a trigger `parent` is the record itself.
+        if first == "parent" && !prefixes.contains(&"parent") {
+            let owners: Vec<&Arc<TableSchema>> =
+                ctx.schemas.values().filter(|p| p.details.iter().any(|d| d.target_table.eq_ignore_ascii_case(&schema.table))).collect();
+            let column = rest.unwrap_or("");
+            if owners.is_empty() {
+                report.error(route, format!("{} '{}': no entity has '{}' as details[], so there is no parent", what, src, schema.table));
+            } else if owners.iter().any(|p| !LintCtx::has_column(p, column)) {
+                report.error(route, format!("{} '{}': '{}' is not a column of the parent", what, src, column));
+            }
+            continue;
+        }
+        let (first, rest) = match rest {
+            Some(rest) if prefixes.contains(&first) => rest.split_once('.').map_or((rest, None), |(a, b)| (a, Some(b))),
+            _ => (first, rest),
+        };
+        let line = list.as_deref().and_then(detail).and_then(|d| ctx.find_schema(&d.target_table));
+        if !strict || line.is_some_and(|l| LintCtx::has_column(l, first)) {
+            continue;
+        }
+        if let (Some(d), Some(col)) = (detail(first), rest) {
+            if ctx.find_schema(&d.target_table).is_some_and(|l| !LintCtx::has_column(l, col)) {
+                report.error(route, format!("{} '{}': '{}' is not a column of '{}'", what, src, col, d.target_table));
+            }
+        } else if detail(first).is_none() && !LintCtx::has_column(schema, first) {
+            report.error(route, format!("{} '{}': unknown name '{}'", what, src, name));
+        }
+    }
+}
+
+fn lint_via_route(
     ctx: &LintCtx<'_>,
     report: &mut LintReport,
     route: &str,
@@ -617,15 +743,139 @@ fn lint_webhooks(report: &mut LintReport, route: &str, schema: &TableSchema) {
         if !(w.url.starts_with("http://") || w.url.starts_with("https://")) {
             report.error(route, format!("webhooks[{}].url '{}' must start with http:// or https://", i, w.url));
         }
-        if !matches!(w.event.as_str(), "on_create" | "on_update" | "on_delete" | "*") {
-            report.error(route, format!("webhooks[{}].event '{}' must be on_create, on_update, on_delete or *", i, w.event));
+        if !matches!(w.event.as_str(), "on_create" | "on_update" | "on_delete" | "on_restore" | "on_approval" | "*") {
+            report.warn(route, format!("webhooks[{}].event '{}' is not on_create, on_update, on_delete, on_restore, on_approval or *; only a schedule can send it", i, w.event));
         }
     }
+}
+
+fn lint_computed(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &TableSchema) {
+    let lint = |report: &mut LintReport, what: String, src: &str| {
+        lint_expression(ctx, report, route, &what, src, schema, &["record", "old"], true);
+    };
+    for col in &schema.columns {
+        if !col.required_when.is_empty() {
+            lint(report, format!("required_when of '{}'", col.name), &col.required_when);
+        }
+        if col.compute.is_empty() {
+            continue;
+        }
+        lint(report, format!("compute of '{}'", col.name), &col.compute);
+        if col.encrypt || col.auto_increment || !col.function.is_empty() || schema.primary_key.columns.contains(&col.name) {
+            report.error(route, format!("column '{}': compute cannot be combined with encrypt, auto_increment, function or the primary key", col.name));
+        }
+        if schema.post.columns.iter().chain(&schema.put.columns).any(|c| c.split_once('=').is_some_and(|(n, _)| n == col.name)) {
+            report.error(route, format!("column '{}' has both compute and a formula in post/put.columns", col.name));
+        }
+    }
+    for name in crate::nocode::computed::cycles(schema) {
+        report.error(route, format!("compute of '{}' depends on itself", name));
+    }
+    for (i, rule) in schema.validations.iter().enumerate() {
+        lint(report, format!("validations[{}].expr", i), &rule.expr);
+        if let Some(when) = &rule.when {
+            lint(report, format!("validations[{}].when", i), when);
+        }
+        if rule.message.trim().is_empty() {
+            report.error(route, format!("validations[{}] needs a message", i));
+        }
+        for event in rule.on.iter().filter(|e| !["create", "update"].contains(&e.to_ascii_lowercase().as_str())) {
+            report.error(route, format!("validations[{}].on: '{}' is not 'create' or 'update'", i, event));
+        }
+    }
+}
+
+fn lint_row_scope(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &TableSchema) {
+    let Some(def) = &schema.row_scope else { return };
+    for problem in crate::nocode::row_scope::lint(schema, &def.filter) {
+        report.error(route, problem);
+    }
+    // `POST` keeps only its `columns`: a scope column missing there is never stored.
+    let accepted = |name: &str| {
+        schema.post.columns.is_empty()
+            || schema.post.columns.iter().any(|c| c.split('=').next().unwrap_or(c).trim_end_matches('*').trim() == name)
+    };
+    for (column, _) in def.filter.as_object().into_iter().flatten() {
+        if schema.post.enable_method && !accepted(column) && column != "created_by_id" {
+            report.warn(route, format!("row_scope column '{}' is not in post.columns: a scoped caller cannot create records", column));
+        }
+    }
+    for detail in &schema.details {
+        let Some(child) = ctx.by_table.get(&detail.target_table) else { continue };
+        if child.get.enable_method && child.row_scope.is_none() {
+            report.warn(
+                route,
+                format!("'{}' has no row_scope: lines of records outside the scope can be read on its own route", detail.target_table),
+            );
+        }
+    }
+}
+
+/// Lint `rules.json`: a rule that does not parse grants nothing, and `row_scope` must name columns.
+pub fn lint_rules(raw: &Value, schemas: &HashMap<String, Arc<TableSchema>>) -> LintReport {
+    let mut report = LintReport::default();
+    let rules = crate::auth::parse_rules_value(raw);
+    let declared = raw.get("rule").unwrap_or(raw).as_array().map_or(0, Vec::len);
+    if rules.is_empty() && declared > 0 {
+        report.error("rules.json", "the rules cannot be read (wrong type or missing key); every request would be refused");
+    }
+    let mut scoped: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    for rule in &rules {
+        let Some(route) = rule.endpoint.split('/').find(|s| !s.is_empty()) else { continue };
+        let Some(schema) = schemas.get(route) else { continue };
+        for allow in &rule.allows {
+            for problem in allow.row_scope.iter().flat_map(|f| crate::nocode::row_scope::lint(schema, f)) {
+                report.error(route, format!("rules.json {} {}: {}", allow.method, rule.endpoint, problem));
+            }
+            let methods = scoped.entry(route.to_string()).or_default();
+            let name = format!("{} {}", allow.method.to_uppercase(), rule.endpoint);
+            match methods.iter_mut().find(|(m, _)| *m == name) {
+                Some((_, has)) => *has |= allow.row_scope.is_some(),
+                None => methods.push((name, allow.row_scope.is_some())),
+            }
+        }
+    }
+    for (route, methods) in scoped {
+        let open: Vec<&str> = methods.iter().filter(|(_, has)| !has).map(|(m, _)| m.as_str()).collect();
+        if open.len() < methods.len() && !open.is_empty() {
+            report.warn(&route, format!("rules.json limits rows on some endpoints but not on: {}", open.join(", ")));
+        }
+    }
+    report
+}
+
+/// Every `template` of an `email` action has its file in `dir`.
+pub fn lint_email_templates(dir: &str, schemas: &HashMap<String, Arc<TableSchema>>, schedules: &[crate::model::ScheduleDef]) -> LintReport {
+    fn walk<'a>(actions: &'a [crate::model::TriggerAction], out: &mut Vec<&'a crate::nocode::message::EmailDef>) {
+        for action in actions {
+            out.push(&action.email);
+            walk(action.actions.as_deref().unwrap_or(&[]), out);
+        }
+    }
+    let mut report = LintReport::default();
+    let mut check = |label: &str, emails: Vec<&crate::nocode::message::EmailDef>| {
+        for name in emails.iter().map(|e| e.template.trim()).filter(|t| !t.is_empty()) {
+            if let Err(e) = crate::nocode::message::template_file(dir, name) {
+                report.error(label, e);
+            }
+        }
+    };
+    for (route, schema) in schemas {
+        let mut emails = Vec::new();
+        schema.action_triggers.iter().for_each(|t| walk(&t.actions, &mut emails));
+        check(route, emails);
+    }
+    for schedule in schedules {
+        check(&format!("schedule:{}", schedule.name), schedule.actions.iter().map(|a| &a.email).collect());
+    }
+    report
 }
 
 fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &TableSchema) {
     lint_index_coverage(report, route, schema);
     lint_webhooks(report, route, schema);
+    lint_row_scope(ctx, report, route, schema);
+    lint_computed(ctx, report, route, schema);
     if (schema.state_machine.is_some() || !schema.locked_when.is_empty())
         && !LintCtx::has_column(schema, "version")
     {
@@ -658,17 +908,28 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
     }
 
     // ── Generated id pattern ─────────────────────────────────────────────
-    if let Some(col) = schema.columns.iter().find(|c| c.name == "id" && !c.function.is_empty()) {
+    if schema.primary_key.columns.len() > 1
+        && let Some(col) = schema.columns.iter().find(|c| c.function.contains('~') && schema.primary_key.columns.contains(&c.name))
+    {
+        report.error(
+            route,
+            format!("column '{}' function '{}' contains '~', which separates the parts of a composite key in URLs", col.name, col.function),
+        );
+    }
+    for col in schema.columns.iter().filter(|c| !c.function.is_empty()) {
+        if !crate::nocode::repositories::data_read_repo::is_text_type(&col.type_data) {
+            report.error(route, format!("column '{}' has a function but type '{}'; generated values are text", col.name, col.type_data));
+        }
         match IdPattern::parse(&col.function) {
-            Err(e) => report.error(route, format!("column 'id': {}", e)),
+            Err(e) => report.error(route, format!("column '{}': {}", col.name, e)),
             Ok(Some(_)) => {}
             Ok(None) => {
                 for (segment, problem) in crate::nocode::id_pattern::misread_segments(&col.function) {
                     report.warn(
                         route,
                         format!(
-                            "column 'id' function '{}': segment '{}' {}; use the brace syntax for other separators, e.g. \"DRAF-{{YYYY}}-{{0000ID}}\"",
-                            col.function, segment, problem
+                            "column '{}' function '{}': segment '{}' {}; use the brace syntax for other separators, e.g. \"DRAF-{{YYYY}}-{{0000ID}}\"",
+                            col.name, col.function, segment, problem
                         ),
                     );
                 }
@@ -768,7 +1029,7 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
             report.error(
                 route,
                 format!(
-                    "action_triggers '{}' has unknown event '{}' (supported: on_update, on_create/insert, on_delete, on_status_change, any)",
+                    "action_triggers '{}' has unknown event '{}' (supported: on_update, on_create/insert, on_delete, on_restore, on_status_change, any)",
                     trig.name, trig.event
                 ),
             );
@@ -784,6 +1045,12 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
                     trig.name, cond.field
                 ),
             );
+        }
+        if let Some(e) = trig.condition.as_ref().and_then(|c| c.expression.as_deref()) {
+            let what = format!("action_triggers '{}' condition.expression", trig.name);
+            // `request.` and `lookup.` names depend on the client and on earlier steps.
+            let strict = !e.contains("request.") && !e.contains("lookup.");
+            lint_expression(ctx, report, route, &what, e, schema, &["parent", "old"], strict);
         }
         lint_trigger_actions(ctx, report, route, &trig.name, &trig.actions);
     }
@@ -1043,7 +1310,7 @@ fn lint_one(ctx: &LintCtx<'_>, report: &mut LintReport, route: &str, schema: &Ta
             }
         }
     }
-    for e in crate::nocode::transition_guard::lint(schema) {
+    for e in crate::nocode::transition_guard::lint(schema).into_iter().chain(crate::nocode::approval::lint(schema)).chain(crate::nocode::report::lint(schema)) {
         report.error(route, e);
     }
     for field in schema.del.allowed_when.keys() {
@@ -1155,6 +1422,9 @@ pub fn lint_schemas(schemas: &HashMap<String, Arc<TableSchema>>, routes: &[Strin
                     continue;
                 }
                 lint_one(&ctx, &mut report, route, s);
+                for problem in crate::files::lint(s) {
+                    report.error(route, problem);
+                }
             }
         }
     }
@@ -1247,6 +1517,9 @@ pub fn lint_schedules(
                     if !has_event && !has_url {
                         report.error(&label, format!("action[{}] webhook requires 'event' or 'url'", idx));
                     }
+                    if has_url && let Err(e) = crate::nocode::message::webhook_url(act.url.as_deref().unwrap_or(""), &|_| String::new()) {
+                        report.error(&label, format!("action[{}] webhook {}", idx, e));
+                    }
                     let has_table = !act.table.trim().is_empty();
                     if has_table && !has_url && !resolves(&act.table) {
                         report.error(&label, format!("action[{}] webhook table '{}' is not a configured entity", idx, act.table));
@@ -1258,6 +1531,24 @@ pub fn lint_schedules(
                         );
                     }
                 }
+                "delete" => {
+                    if !is_valid_identifier(act.table.trim()) {
+                        report.error(&label, format!("action[{}] delete has invalid table '{}'", idx, act.table));
+                    }
+                    if act.r#where.as_ref().is_none_or(|m| m.is_empty()) {
+                        report.error(&label, format!("action[{}] delete requires non-empty 'where'", idx));
+                    }
+                }
+                "create_via_route" => {
+                    let target = act.route.as_deref().unwrap_or("");
+                    if !schemas.contains_key(target) {
+                        report.error(&label, format!("action[{}] create_via_route route '{}' is not a loaded route", idx, target));
+                    }
+                    if act.body.is_none() {
+                        report.error(&label, format!("action[{}] create_via_route requires 'body'", idx));
+                    }
+                }
+                "email" => act.email.lint().into_iter().for_each(|e| report.error(&label, format!("action[{}] email {}", idx, e))),
                 "insert" => {
                     if act.table.trim().is_empty() || !is_valid_identifier(act.table.trim()) {
                         report.error(&label, format!("action[{}] insert has invalid table '{}'", idx, act.table));
@@ -1362,7 +1653,7 @@ pub async fn validate_api_formula(
         Ok(url) => {
             // log_output untuk debug
             log_output("DEBUG", "API VALIDATION","URL", url.to_string(), true);
-            let client = reqwest::Client::new();
+            let client = &*crate::helpers::OUTBOUND_HTTP;
             let mut builder = match method.as_str() {
                 "GET" => client.get(&url),
                 "POST" => client.post(&url).json(body),
@@ -1938,6 +2229,8 @@ mod lint_tests {
 
         for (bad, message) in [
             (json!({ "type": "create_via_route", "route": "nope", "body": {} }), "is not a loaded route"),
+            (json!({ "type": "update_via_route", "route": "nope", "id": "1", "body": {} }), "is not a loaded route"),
+            (json!({ "type": "update_via_route", "route": target, "body": {} }), "requires 'id'"),
             (json!({ "type": "create_via_route", "route": target }), "requires 'body'"),
             (json!({ "type": "create_via_route", "route": target, "body": {}, "as": "parent" }), "reserved name"),
             (json!({ "type": "create_via_route", "route": target, "body": {}, "then_set_parent": { "nope": "1" } }), "then_set_parent 'nope'"),

@@ -80,7 +80,7 @@ async fn roundtrip(repo: &dyn DbRepository, table: &str, placeholder: &str) {
 #[cfg(feature = "mysql")]
 #[tokio::test]
 async fn mysql_decimal_roundtrip() {
-    let Ok(url) = std::env::var("FLX_TEST_MYSQL_URL") else {
+    let Some(url) = std::env::var("FLX_TEST_MYSQL_URL").ok().filter(|v| !v.is_empty()) else {
         eprintln!("skipped: FLX_TEST_MYSQL_URL not set");
         return;
     };
@@ -92,11 +92,11 @@ async fn mysql_decimal_roundtrip() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn postgres_decimal_roundtrip() {
-    let Ok(url) = std::env::var("FLX_TEST_POSTGRES_URL") else {
+    let Some(url) = std::env::var("FLX_TEST_POSTGRES_URL").ok().filter(|v| !v.is_empty()) else {
         eprintln!("skipped: FLX_TEST_POSTGRES_URL not set");
         return;
     };
     let pool = sqlx::PgPool::connect(&url).await.expect("connect postgres");
-    let repo = flx_nocode_api::database::postgres::PostgresRepo { pool };
+    let repo = flx_nocode_api::database::postgres::PostgresRepo::new(pool);
     roundtrip(&repo, "flx_decimal_roundtrip_test", "$1").await;
 }

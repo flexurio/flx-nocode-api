@@ -20,8 +20,9 @@ pub async fn process_patch_request(
     
     // Auth Check
     let mut actor_id_opt: Option<String> = None;
+    let mut caller = None;
 
-    if state.require_auth && !state.is_public_route(route) {
+    if !state.is_anonymous(route, "PATCH") {
         let claims = match get_user_info_from_token(req, state.clone()) {
              Ok(c) => c,
              Err(_) => {
@@ -43,6 +44,10 @@ pub async fn process_patch_request(
             });
         }
         actor_id_opt = Some(claims.id.clone());
+        caller = Some(claims);
+    }
+    if let Err(e) = crate::nocode::row_scope::refuse_unscoped(table_schema, caller.as_ref(), req.path(), "PATCH") {
+        return crate::error::ApiError::respond_message(&e);
     }
 
     // Schema Check
@@ -133,26 +138,11 @@ pub async fn process_patch_request(
             }
         }
         Err(e) => {
-             // Repo error includes BadRequest logic if unsupported, but generic error format
-             // The original code returned BadRequest for unsupported MongoDB/Invalid SP call, and InternalServerError for DB errors.
-             // Here we wrap in generic error. We can differentiate if needed, but error message usually suffices.
-             // If "Unsupported" is in message, maybe 400? For now 500 or 400 based on message check if we want strict compatibility,
-             // but 500 is safe default for "failed execution".
-             // Actually, original code returned 400 for unsupported.
              if e.contains("Unsupported") || e.contains("not supported") {
-                 HttpResponse::BadRequest().json(WebResponse {
-                    success: false,
-                    message: e,
-                    total_data: 0,
-                    data: Value::Null,
-                })
+                 tracing::warn!(route = %route, detail = %e, "procedure call refused");
+                 HttpResponse::BadRequest().json(super::web_err("Unsupported or invalid procedure call"))
              } else {
-                 HttpResponse::InternalServerError().json(WebResponse {
-                    success: false,
-                    message: e,
-                    total_data: 0,
-                    data: Value::Null,
-                })
+                 crate::error::ApiError::respond_message(&e)
              }
         }
     }

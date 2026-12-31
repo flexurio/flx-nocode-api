@@ -2,8 +2,12 @@ use crate::storage::ast::{Filter as QF, Val as QV};
 use crate::database::state::DbParam;
 use serde_json::Value as JsonValue;
 
-/// Parse primary key values from path parameter using `~` as delimiter.
-pub fn parse_pk_values(id_raw: &str) -> Vec<String> {
+/// Split a `/{route}/{id}` segment into the values of a key with `columns` columns.
+/// `~` delimits composite keys only: in a single-column key it is an ordinary character.
+pub fn parse_pk_values(id_raw: &str, columns: usize) -> Vec<String> {
+    if columns <= 1 {
+        return vec![id_raw.to_string()];
+    }
     id_raw.split('~').map(|s| s.to_string()).collect()
 }
 
@@ -11,13 +15,12 @@ pub fn parse_pk_values(id_raw: &str) -> Vec<String> {
 /// and every part is non-empty after trimming. Returns an error message suitable
 /// for a 400 response when the input is malformed.
 ///
-/// Note: because `~` is the delimiter, callers must encode `~` in literal PK
-/// values (it is reserved). This function does not attempt to decode escapes.
+/// `~` is reserved in the values of composite keys (there is no escape).
 pub fn validate_pk_path(id_raw: &str, expected_parts: usize) -> Result<Vec<String>, String> {
     if id_raw.is_empty() {
         return Err("Primary key path is empty".to_string());
     }
-    let parts = parse_pk_values(id_raw);
+    let parts = parse_pk_values(id_raw, expected_parts);
     if parts.len() != expected_parts {
         return Err(format!(
             "Expected {} primary key parts (delimited by '~'), got {}",
@@ -33,29 +36,43 @@ pub fn validate_pk_path(id_raw: &str, expected_parts: usize) -> Result<Vec<Strin
     Ok(parts)
 }
 
-/// Build a primary key filter, including composite PK support.
-pub fn build_pk_filter(pk_columns: &[String], pk_values: &[String]) -> Result<QF, String> {
-    if pk_columns.is_empty() {
+/// Typed filter selecting the row addressed by a `/{route}/{id}` path.
+pub fn pk_filter(schema: &crate::model::TableSchema, id_raw: &str) -> Result<QF, String> {
+    let cols = &schema.primary_key.columns;
+    if cols.is_empty() {
         return Err("No primary key columns defined".to_string());
     }
-    if pk_columns.len() != pk_values.len() {
-        return Err(format!(
-            "Primary key mismatch: expected {} values for {} columns",
-            pk_columns.len(),
-            pk_values.len()
-        ));
-    }
+    let values = validate_pk_path(id_raw, cols.len())?;
+    let mut filters: Vec<QF> = cols
+        .iter()
+        .zip(&values)
+        .map(|(col, raw)| {
+            let type_data = schema.columns.iter().find(|c| c.name == *col).map_or("", |c| c.type_data.as_str());
+            let val = match dbparam_from_str_and_type(raw, type_data) {
+                DbParam::I64(v) => QV::I64(v),
+                DbParam::F64(v) => QV::F64(v),
+                DbParam::Bool(v) => QV::Bool(v),
+                DbParam::Str(v) => QV::Str(v),
+                DbParam::Null => QV::Null,
+            };
+            QF::Eq(col.clone(), val)
+        })
+        .collect();
+    Ok(if filters.len() == 1 { filters.remove(0) } else { QF::And(filters) })
+}
 
-    if pk_columns.len() == 1 {
-        Ok(QF::Eq(pk_columns[0].clone(), QV::Str(pk_values[0].clone())))
-    } else {
-        let filters = pk_columns
-            .iter()
-            .zip(pk_values.iter())
-            .map(|(col, val)| QF::Eq(col.clone(), QV::Str(val.clone())))
-            .collect();
-        Ok(QF::And(filters))
+/// 404 for an id that cannot be a key of `schema` (`/orders/abc` where the key is a number):
+/// PostgreSQL refuses the comparison instead of finding nothing.
+pub fn check_key_types(schema: &crate::model::TableSchema, id_raw: &str) -> Result<(), String> {
+    let keys = &schema.primary_key.columns;
+    for (column, raw) in keys.iter().zip(parse_pk_values(id_raw, keys.len())) {
+        let type_data = schema.columns.iter().find(|c| c.name == *column).map_or("", |c| c.type_data.as_str());
+        let numeric = type_data.to_ascii_lowercase().contains("int") && !is_bool_type(type_data);
+        if numeric && raw.trim().parse::<i64>().is_err() {
+            return Err(format!("{}{} not found", crate::nocode::repositories::data_update_repo::NOT_FOUND_PREFIX, id_raw));
+        }
     }
+    Ok(())
 }
 
 /// `WHERE` text (`a = ? AND b = ?`) and typed parameters selecting the row
@@ -69,7 +86,7 @@ pub fn pk_where_clause(schema: &crate::model::TableSchema, id_raw: &str) -> (Str
         [] => ("id = ?".to_string(), vec![typed("id", id_raw)]),
         [col] => (format!("{} = ?", col), vec![typed(col, id_raw)]),
         cols => {
-            let parts = parse_pk_values(id_raw);
+            let parts = parse_pk_values(id_raw, cols.len());
             let part = |i: usize| parts.get(i).map_or("", String::as_str);
             (
                 cols.iter().map(|c| format!("{} = ?", c)).collect::<Vec<_>>().join(" AND "),
@@ -172,7 +189,9 @@ pub fn dbparam_from_str_and_type(raw: &str, type_data: &str) -> DbParam {
         return DbParam::Str(raw.to_string());
     }
     if td.contains("float") || td.contains("double") || td.contains("decimal") || td.contains("money") || td.contains("numeric") || td.contains("real") {
-        if let Ok(n) = raw.parse::<f64>() {
+        if let Ok(n) = raw.parse::<f64>()
+            && crate::database::numeric::fits_f64(raw)
+        {
             return DbParam::F64(n);
         }
         return DbParam::Str(raw.to_string());
@@ -258,7 +277,9 @@ pub fn json_value_from_str_and_type(raw: &str, type_data: &str) -> JsonValue {
         return serde_json::json!(raw);
     }
     if td.contains("float") || td.contains("double") || td.contains("decimal") || td.contains("money") || td.contains("numeric") || td.contains("real") {
-        if let Ok(n) = raw.parse::<f64>() {
+        if let Ok(n) = raw.parse::<f64>()
+            && crate::database::numeric::fits_f64(raw)
+        {
             return serde_json::json!(n);
         }
         return serde_json::json!(raw);
@@ -270,44 +291,34 @@ pub fn json_value_from_str_and_type(raw: &str, type_data: &str) -> JsonValue {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_pk_values() {
-        assert_eq!(parse_pk_values("123"), vec!["123"]);
-        assert_eq!(parse_pk_values("123~456"), vec!["123", "456"]);
-        assert_eq!(parse_pk_values("abc~def~ghi"), vec!["abc", "def", "ghi"]);
+    fn keyed(cols: &[(&str, &str)]) -> crate::model::TableSchema {
+        let mut t = crate::model::TableSchema::default();
+        t.primary_key.columns = cols.iter().map(|(n, _)| n.to_string()).collect();
+        t.columns = cols
+            .iter()
+            .map(|(n, ty)| crate::model::Column { name: n.to_string(), type_data: ty.to_string(), ..Default::default() })
+            .collect();
+        t
     }
 
     #[test]
-    fn test_build_pk_filter_single() {
-        let pk_cols = vec!["id".to_string()];
-        let pk_vals = vec!["1".to_string()];
-        let filter = build_pk_filter(&pk_cols, &pk_vals).unwrap();
-        match filter {
-            QF::Eq(col, val) => {
-                assert_eq!(col, "id");
-                assert!(matches!(val, QV::Str(v) if v == "1"));
-            }
-            _ => panic!("Expected QF::Eq"),
+    fn tilde_splits_composite_keys_only() {
+        assert_eq!(parse_pk_values("A~1", 1), vec!["A~1"]);
+        assert_eq!(parse_pk_values("A~1", 2), vec!["A", "1"]);
+        assert_eq!(validate_pk_path("A~1", 1).unwrap(), vec!["A~1"]);
+        assert!(validate_pk_path("A", 2).is_err());
+        assert!(validate_pk_path("A~ ", 2).is_err());
+    }
+
+    #[test]
+    fn pk_filter_is_typed() {
+        assert!(matches!(pk_filter(&keyed(&[("id", "bigint")]), "7"), Ok(QF::Eq(c, QV::I64(7))) if c == "id"));
+        assert!(matches!(pk_filter(&keyed(&[("id", "varchar(20)")]), "0~7"), Ok(QF::Eq(_, QV::Str(s))) if s == "0~7"));
+        match pk_filter(&keyed(&[("a", "varchar(5)"), ("b", "int")]), "x~3").unwrap() {
+            QF::And(f) => assert!(matches!(f.as_slice(), [QF::Eq(_, QV::Str(_)), QF::Eq(_, QV::I64(3))])),
+            other => panic!("{:?}", other),
         }
-    }
-
-    #[test]
-    fn test_build_pk_filter_composite() {
-        let pk_cols = vec!["id1".to_string(), "id2".to_string()];
-        let pk_vals = vec!["1".to_string(), "2".to_string()];
-        let filter = build_pk_filter(&pk_cols, &pk_vals).unwrap();
-        match filter {
-            QF::And(filters) => assert_eq!(filters.len(), 2),
-            _ => panic!("Expected QF::And"),
-        }
-    }
-
-    #[test]
-    fn test_build_pk_filter_mismatch() {
-        let pk_cols = vec!["id1".to_string()];
-        let pk_vals = vec!["1".to_string(), "2".to_string()];
-        let result = build_pk_filter(&pk_cols, &pk_vals);
-        assert!(result.is_err());
+        assert!(pk_filter(&keyed(&[]), "1").is_err());
     }
 
     #[test]

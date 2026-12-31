@@ -6,6 +6,8 @@
 //! - `replace` (backward-compatible delete + re-insert)
 //! - `action_triggers` `iterate_detail` operating on the final active child rows inside the same tx
 
+mod common;
+
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -258,12 +260,12 @@ async fn start_server() -> Server {
     .unwrap();
 
     let env_file = format!(
-        "DB_TYPE=sqlite\nSQLITE_URL=sqlite://{db}\nSECRET_KEY=e2e-secret-key-not-for-prod\n\
+        "{db}\nSECRET_KEY=e2e-secret-key-not-for-prod\n\
          ENCRYPT_KEY=0123456789abcdef0123456789abcdef\nPORT={port}\nREQUIRE_AUTH=false\n\
          ACTIX_WORKERS=2\nCONFIG_LINT=warn\nDEBUG=false\nLOGGING=false\n\
          LOC_CONFIG={cfgdir}\nLOC_STATIC={st}\nLOC_SEED={seed}\nLOC_AUDIT={audit}\n\
          RUST_LOG=warn\nMCP_ENABLED=false\nRATE_LIMIT_MUTATE_PER_SEC=1000\nRATE_LIMIT_GET_PER_SEC=1000\n",
-        db = dir.join("data.db").display(),
+        db = common::fresh_db_dotenv(&dir).await,
         port = port,
         cfgdir = dir.join("config").display(),
         st = dir.join("static").display(),

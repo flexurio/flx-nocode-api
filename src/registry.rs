@@ -27,7 +27,7 @@ pub struct Registry {
     pub loaded_at: chrono::DateTime<chrono::Utc>,
     /// `routes.json` order.
     pub routes: Vec<String>,
-    pub route_publics: HashSet<String>,
+    pub route_publics: Vec<crate::model::PublicRoute>,
     pub schemas: Arc<HashMap<String, Arc<TableSchema>>>,
     pub ref_foreign_keys: Arc<Vec<ReferenceForeignKey>>,
     /// `rules.json` as JSON (served by `/roles` and the MCP resource).
@@ -38,6 +38,7 @@ pub struct Registry {
     pub fingerprints: HashMap<String, u64>,
     /// Merged declarative cron schedules (hot-reloaded with the registry).
     pub schedules: Arc<Vec<ScheduleDef>>,
+    pub oidc: Vec<crate::oidc::Provider>,
 }
 
 impl Registry {
@@ -53,6 +54,7 @@ impl Registry {
             rules: Arc::new(crate::auth::parse_rules_value(&loaded.rules)),
             fingerprints: loaded.fingerprints.clone(),
             schedules: Arc::new(loaded.schedules.clone()),
+            oidc: loaded.config.oidc.clone(),
         }
     }
 
@@ -60,8 +62,8 @@ impl Registry {
         self.schemas.get(route).cloned()
     }
 
-    pub fn is_public(&self, route: &str) -> bool {
-        self.route_publics.contains(route)
+    pub fn is_public(&self, route: &str, method: &str) -> bool {
+        self.route_publics.iter().any(|p| p.route() == route && p.allows(method))
     }
 
     pub fn schedule(&self, name: &str) -> Option<ScheduleDef> {
@@ -89,9 +91,65 @@ pub fn schema(route: &str) -> Option<Arc<TableSchema>> {
     REGISTRY.load().schema(route)
 }
 
-/// Is `route` listed in `route_publics` of the live registry?
-pub fn is_public(route: &str) -> bool {
-    REGISTRY.load().is_public(route)
+/// Does `route_publics` of the live registry open `method` on `route`?
+/// Schema of a database table. Triggers, details and foreign keys name tables, the registry is
+/// keyed by route.
+pub fn schema_of_table(table: &str) -> Option<Arc<TableSchema>> {
+    let registry = current();
+    registry
+        .schema(table)
+        .filter(|s| s.table == table)
+        .or_else(|| registry.schemas.values().find(|s| s.table.eq_ignore_ascii_case(table)).cloned())
+}
+
+/// Route and schema that manage `table`.
+pub fn route_of_table(table: &str) -> Option<(String, Arc<TableSchema>)> {
+    let registry = current();
+    registry
+        .schemas
+        .get_key_value(table)
+        .or_else(|| registry.schemas.iter().find(|(_, s)| s.table.eq_ignore_ascii_case(table)))
+        .map(|(route, schema)| (route.clone(), schema.clone()))
+}
+
+/// Other routes whose `details[]`, or theirs, show rows of `route`'s table.
+pub fn routes_embedding(route: &str) -> Vec<String> {
+    let registry = current();
+    let mut tables = vec![registry.schema(route).map_or_else(|| route.to_string(), |s| s.table.clone())];
+    let mut found: Vec<String> = Vec::new();
+    while let Some(table) = tables.pop() {
+        for (name, schema) in registry.schemas.iter() {
+            if name != route && !found.contains(name) && schema.details.iter().any(|d| d.target_table.eq_ignore_ascii_case(&table)) {
+                found.push(name.clone());
+                tables.push(schema.table.clone());
+            }
+        }
+    }
+    found
+}
+
+/// Routes of the lines of `schema`, and of their lines.
+pub fn line_routes(schema: &TableSchema) -> Vec<String> {
+    let mut tables: Vec<String> = schema.details.iter().map(|d| d.target_table.clone()).collect();
+    let mut found: Vec<String> = Vec::new();
+    while let Some(table) = tables.pop() {
+        if let Some((route, child)) = route_of_table(&table)
+            && !found.contains(&route)
+        {
+            found.push(route);
+            tables.extend(child.details.iter().map(|d| d.target_table.clone()));
+        }
+    }
+    found
+}
+
+/// Does a registered `table` have soft-deleted rows to leave out?
+pub fn is_soft_deletable(table: &str) -> bool {
+    schema_of_table(table).is_some_and(|s| s.columns.iter().any(|c| c.name == "deleted_at"))
+}
+
+pub fn is_public(route: &str, method: &str) -> bool {
+    REGISTRY.load().is_public(route, method)
 }
 
 /// Result of a reload, returned to the caller (`POST /admin/reload`) and logged.
@@ -107,6 +165,36 @@ pub struct ReloadReport {
     pub elapsed_ms: u128,
 }
 
+/// Lint a loaded configuration as `CONFIG_LINT` asks. Returns the warnings.
+pub fn check(loaded: &LoadedConfig, dir: &str) -> Result<Vec<String>, String> {
+    let mode = crate::startup::LintMode::from_env();
+    let mut lint_warnings = Vec::new();
+    if mode != crate::startup::LintMode::Off {
+        let mut report = crate::nocode::validate::lint_schemas(&loaded.schemas, &loaded.config.routes);
+        let mut raw_routes: Vec<&String> = loaded.raw.keys().collect();
+        raw_routes.sort();
+        for route in raw_routes {
+            report.merge(crate::nocode::validate::lint_raw_entity(route, &loaded.raw[route]));
+        }
+        report.merge(crate::nocode::validate::lint_rules(&loaded.rules, &loaded.schemas));
+        report.merge(crate::nocode::validate::lint_schedules(&loaded.schedules, &loaded.schemas));
+        report.errors.extend(crate::oidc::lint(&loaded.config.oidc));
+        report.merge(crate::nocode::validate::lint_email_templates(dir, &loaded.schemas, &loaded.schedules));
+        if !report.errors.is_empty() && mode == crate::startup::LintMode::Strict {
+            return Err(format!("configuration lint failed ({} error(s)): {}", report.errors.len(), report.errors.join(" | ")));
+        }
+        lint_warnings = report.warnings;
+    }
+    // Same rule as at boot.
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (route, s) in loaded.schemas.iter() {
+        if !s.table.is_empty() && !seen.insert(s.table.as_str()) {
+            return Err(format!("table '{}' (route '{}') is declared more than once", s.table, route));
+        }
+    }
+    Ok(lint_warnings)
+}
+
 /// Re-read the configuration directory and, if it is valid, swap it in.
 ///
 /// Steps: load (no panics) → configuration lint (strict unless
@@ -120,34 +208,7 @@ pub async fn reload(state: &AppState) -> Result<ReloadReport, String> {
     let dir = CONFIG_LOCATION.as_str();
     let loaded = load_config_from(dir, state.db_type.as_str())?;
 
-    // ── Lint ─────────────────────────────────────────────────────────────
-    let mode = crate::startup::LintMode::from_env();
-    let mut lint_warnings = Vec::new();
-    if mode != crate::startup::LintMode::Off {
-        let mut report = crate::nocode::validate::lint_schemas(&loaded.schemas, &loaded.config.routes);
-        let mut raw_routes: Vec<&String> = loaded.raw.keys().collect();
-        raw_routes.sort();
-        for route in raw_routes {
-            report.merge(crate::nocode::validate::lint_raw_entity(route, &loaded.raw[route]));
-        }
-        report.merge(crate::nocode::validate::lint_schedules(&loaded.schedules, &loaded.schemas));
-        lint_warnings = report.warnings.clone();
-        if !report.errors.is_empty() && mode == crate::startup::LintMode::Strict {
-            return Err(format!(
-                "configuration lint failed ({} error(s)): {}",
-                report.errors.len(),
-                report.errors.join(" | ")
-            ));
-        }
-    }
-
-    // ── Duplicate table guard (same rule as boot) ────────────────────────
-    let mut seen: HashSet<&str> = HashSet::new();
-    for (route, s) in loaded.schemas.iter() {
-        if !s.table.is_empty() && !seen.insert(s.table.as_str()) {
-            return Err(format!("table '{}' (route '{}') is declared more than once", s.table, route));
-        }
-    }
+    let lint_warnings = check(&loaded, dir)?;
 
     // ── Diff against the running registry ───────────────────────────────
     let old = snapshot();
@@ -165,30 +226,28 @@ pub async fn reload(state: &AppState) -> Result<ReloadReport, String> {
 
     // ── DDL for new / changed entities (idempotent CREATE IF NOT EXISTS) ──
     let mut tables_generated = Vec::new();
-    if state.db_type != crate::model::DbType::Mongodb {
-        let ds = crate::storage::sql_store::SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-        for route in added.iter().chain(changed.iter()) {
-            let Some(schema) = loaded.schemas.get(route) else { continue };
-            let should_generate = if schema.table == "flx_users" || schema.table == "flx_roles" {
-                state.require_auth
-            } else {
-                schema.auto_generate
-            };
-            if !should_generate {
-                continue;
-            }
-            let mut with_collate = schema.as_ref().clone();
-            if with_collate.collate.trim().is_empty() && state.db_type == crate::model::DbType::Mysql {
-                with_collate.collate = state.default_collate.clone();
-            }
-            let (sql_table, sql_indexes) = crate::nocode::generate::generate_table(&ds, &with_collate);
-            let (ok, msg) =
-                crate::nocode::generate::execute_generate_table(route.clone(), state, sql_table, sql_indexes).await;
-            if !ok {
-                return Err(format!("table generation failed for '{}': {}", route, msg));
-            }
-            tables_generated.push(route.clone());
+    let ds = crate::storage::sql_store::SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+    for route in crate::nocode::generate::creation_order(added.iter().chain(changed.iter()), &loaded.schemas) {
+        let Some(schema) = loaded.schemas.get(route) else { continue };
+        let should_generate = if schema.table == "flx_users" || schema.table == "flx_roles" {
+            state.require_auth
+        } else {
+            schema.auto_generate
+        };
+        if !should_generate {
+            continue;
         }
+        let mut with_collate = schema.as_ref().clone();
+        if with_collate.collate.trim().is_empty() && state.db_type == crate::model::DbType::Mysql {
+            with_collate.collate = state.default_collate.clone();
+        }
+        let (sql_table, sql_indexes) = crate::nocode::generate::generate_table(&ds, &with_collate);
+        let (ok, msg) =
+            crate::nocode::generate::execute_generate_table(route.clone(), state, sql_table, sql_indexes).await;
+        if !ok {
+            return Err(format!("table generation failed for '{}': {}", route, msg));
+        }
+        tables_generated.push(route.clone());
     }
 
     // ── Swap ─────────────────────────────────────────────────────────────

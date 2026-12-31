@@ -6,7 +6,6 @@ use actix_web::{
     web::{self, Data},
 };
 use base64::{self, Engine};
-use rand::RngExt;
 use serde_json::{Value, json};
 
 use crate::rate_limit::{RL_WINDOW_LOGIN, RL_WINDOW_LOGIN_FAIL, RL_WINDOW_VERIFY_PASSWORD};
@@ -63,7 +62,7 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
     let limit_i64: i64 = *RATE_LIMIT_LOGIN_PER_MIN;
     if limit_i64 > 0 {
         let limit = (limit_i64.min(u32::MAX as i64)) as u32;
-        if !RL_WINDOW_LOGIN.check_and_increment(&format!("login:{}", ip_key), limit) {
+        if !RL_WINDOW_LOGIN.allow(&format!("login:{}", ip_key), limit).await {
             return HttpResponse::TooManyRequests().json(WebResponse {
                 success: false,
                 message: "Too many login attempts".into(),
@@ -119,34 +118,20 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
 
     // Query via DataStore; for SQL we can still use SqlStore preview in debug
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-    // DB-specific cast for password so we always read it as string (skip casts for Mongo)
+    // DB-specific cast for password so we always read it as string
     let pass_expr: &str = match state.db_type.as_str() {
         "mysql" | "postgres" => "CAST(password as CHAR(255)) as password",
         "sqlite" => "CAST(password as TEXT) as password",
         "mssql" => "CAST(password as NVARCHAR(255)) as password",
-        "mongodb" => "password",
         _ => "password",
     };
     let q_user = QQ::from("flx_users")
         .select(["id", "name", pass_expr]) // columns needed for auth
-        .r#where(QF::And(vec![
-            QF::Eq("email".into(), QV::Str(email.to_string())),
-            QF::Eq("enabled".into(), QV::Bool(true)),
-        ]))
+        .r#where(active_user(QF::Eq("email".into(), QV::Str(email.to_string()))))
         .limit(1);
     if *crate::ISDEBUG {
-        if state.db_type == crate::model::DbType::Mongodb {
-            log_output(
-                "QUERY",
-                "POST",
-                "login",
-                "AST (mongo) flx_users by email".to_string(),
-                true,
-            );
-        } else {
-            let (sql_dbg, _params_dbg) = ds.preview_sql(&q_user);
-            log_output("QUERY", "POST", "login", sql_dbg.clone(), true);
-        }
+        let (sql_dbg, _params_dbg) = ds.preview_sql(&q_user);
+        log_output("QUERY", "POST", "login", sql_dbg.clone(), true);
     } else {
         log_output(
             "QUERY",
@@ -211,6 +196,30 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         ("".to_string(), String::new(), "".to_string())
     };
 
+    // Failure limits within a 5-minute window, per user and per IP. Checked before the
+    // password: once exhausted, even the right one is refused, otherwise guessing
+    // could simply continue. A value <= 0 disables that limiter.
+    let as_limit = |v: i64| u32::try_from(v.min(u32::MAX as i64)).ok().filter(|l| *l > 0);
+    let fail_limits: Vec<(String, u32)> = [
+        as_limit(*RATE_LIMIT_LOGIN_FAIL_USER).map(|l| (format!("loginfail:user:{}", email.to_lowercase()), l)),
+        as_limit(*RATE_LIMIT_LOGIN_FAIL_IP).map(|l| (format!("loginfail:ip:{}", ip_key), l)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut exhausted = false;
+    for (key, limit) in &fail_limits {
+        exhausted = exhausted || RL_WINDOW_LOGIN_FAIL.exhausted(key, *limit).await;
+    }
+    if exhausted {
+        return HttpResponse::TooManyRequests().json(WebResponse {
+            success: false,
+            message: "Too many login attempts".into(),
+            total_data: 0,
+            data: Value::Null,
+        });
+    }
+
     // Verify credentials. New credentials are stored as one-way Argon2 hashes.
     // Legacy deployments may still hold AES-encrypted (reversible) passwords, so
     // we transparently verify those and opportunistically re-hash on success.
@@ -220,7 +229,7 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         verify_password_async(pass_in.to_string(), password_db.clone()).await
     } else if stored_is_legacy {
         // Legacy reversible format: compare against the decrypted value.
-        pass_in == decrypt(state.encrypt_key.clone(), password_db.clone())
+        decrypt(&state.encrypt_key, &password_db).is_ok_and(|p| p == pass_in)
     } else {
         // No stored credential (user absent/disabled). Run a dummy verify so the
         // response time is comparable to the valid-user path.
@@ -229,33 +238,8 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
     };
 
     if !password_ok {
-        // Apply per-user and per-IP failure rate limits within a 5-minute window.
-        // Any of these env values <= 0 disables that specific limiter.
-        // Defaults if env not set: user=5 per 5 min, ip=20 per 5 min
-        let fail_user_limit_i64: i64 = *RATE_LIMIT_LOGIN_FAIL_USER;
-        let fail_ip_limit_i64: i64 = *RATE_LIMIT_LOGIN_FAIL_IP;
-
-        let mut over_user = false;
-        let mut over_ip = false;
-        let user_key = email.to_lowercase();
-        if fail_user_limit_i64 > 0 {
-            let limit = (fail_user_limit_i64.min(u32::MAX as i64)) as u32;
-            over_user = !RL_WINDOW_LOGIN_FAIL
-                .check_and_increment(&format!("loginfail:user:{}", user_key), limit);
-        }
-        if fail_ip_limit_i64 > 0 {
-            let limit = (fail_ip_limit_i64.min(u32::MAX as i64)) as u32;
-            over_ip = !RL_WINDOW_LOGIN_FAIL
-                .check_and_increment(&format!("loginfail:ip:{}", ip_key), limit);
-        }
-
-        if over_user || over_ip {
-            return HttpResponse::TooManyRequests().json(WebResponse {
-                success: false,
-                message: "Too many login attempts".into(),
-                total_data: 0,
-                data: Value::Null,
-            });
+        for (key, limit) in &fail_limits {
+            RL_WINDOW_LOGIN_FAIL.allow(key, *limit).await;
         }
 
         return HttpResponse::Unauthorized().json(WebResponse {
@@ -268,9 +252,8 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
 
     // Opportunistic migration: now that we have a verified plaintext, replace a
     // legacy reversible credential with an Argon2 hash. Best-effort; failures are
-    // logged but never block login. Skipped for MongoDB (uses the document store
-    // path rather than the SQL helpers below).
-    if user_found && stored_is_legacy && state.db_type != crate::model::DbType::Mongodb {
+    // logged but never block login.
+    if user_found && stored_is_legacy {
         let new_hash = hash_password_async(pass_in.to_string()).await;
         if !new_hash.is_empty() {
             let id_val = if let Ok(n) = id_user_str.parse::<i64>() {
@@ -348,6 +331,17 @@ pub async fn login(state: web::Data<AppState>, req: actix_web::HttpRequest) -> i
         })
 }
 
+/// `filter`, without the soft-deleted rows of `table`.
+fn not_deleted(table: &str, filter: QF) -> QF {
+    let soft = crate::registry::schema_of_table(table).is_some_and(|s| s.columns.iter().any(|c| c.name == "deleted_at"));
+    if soft { QF::And(vec![filter, QF::IsNull("deleted_at".into())]) } else { filter }
+}
+
+/// The accounts that `filter` selects and that may be used: enabled and not deleted.
+pub(crate) fn active_user(filter: QF) -> QF {
+    not_deleted("flx_users", QF::And(vec![filter, QF::Eq("enabled".into(), QV::Bool(true))]))
+}
+
 /// Comma-separated `<flx_roles.endpoint>/<flx_roles.role>` entries of a user, as
 /// embedded in the JWT `rl` claim (e.g. `"plant_qa_manager/1,flx_roles/127"`).
 /// Every name-based check (`transitions[].roles`, `{user.roles}`, `{user.has_role:x}`,
@@ -362,7 +356,7 @@ pub async fn roles_for_user(state: &AppState, id_user_str: &str) -> String {
     };
     let q_roles = QQ::from("flx_roles")
         .select(["endpoint", "role"])
-        .r#where(QF::Eq("id_users".into(), id_roles_filter));
+        .r#where(not_deleted("flx_roles", QF::Eq("id_users".into(), id_roles_filter)));
     let roles_rows = state.store.query(&q_roles).await.unwrap_or_default();
 
     let mut result = String::with_capacity(roles_rows.len() * 20);
@@ -403,27 +397,6 @@ pub(crate) fn role_entry(endpoint: Option<&serde_json::Value>, role: Option<&ser
     }
 }
 
-#[cfg(test)]
-mod role_entry_tests {
-    use super::role_entry;
-    use serde_json::json;
-
-    #[test]
-    fn name_and_bitmask() {
-        assert_eq!(role_entry(Some(&json!("plant_qa_manager")), Some(&json!(1))).as_deref(), Some("plant_qa_manager/1"));
-        assert_eq!(role_entry(Some(&json!("flx_roles")), Some(&json!("127"))).as_deref(), Some("flx_roles/127"));
-    }
-
-    #[test]
-    fn legacy_and_sanitised() {
-        assert_eq!(role_entry(None, Some(&json!(127))).as_deref(), Some("127"));
-        assert_eq!(role_entry(Some(&json!("")), Some(&json!(1))).as_deref(), Some("1"));
-        assert_eq!(role_entry(Some(&json!("a,b/c")), Some(&json!(1))).as_deref(), Some("abc/1"));
-        assert_eq!(role_entry(Some(&json!("qa")), None).as_deref(), Some("qa"));
-        assert_eq!(role_entry(None, None), None);
-    }
-}
-
 /// `POST /token/refresh` — `Authorization: Bearer <refresh token>`.
 /// Issues a new access token (roles re-read from the database, so role changes
 /// apply) and rotates the refresh token (the presented one is revoked).
@@ -440,10 +413,7 @@ pub async fn refresh_token(state: web::Data<AppState>, req: actix_web::HttpReque
     // The user must still exist and be enabled.
     let q_user = QQ::from("flx_users")
         .select(["id", "name"])
-        .r#where(QF::And(vec![
-            QF::Eq("id".into(), if let Ok(n) = claims.id.parse::<i64>() { QV::I64(n) } else { QV::Str(claims.id.clone()) }),
-            QF::Eq("enabled".into(), QV::Bool(true)),
-        ]))
+        .r#where(active_user(QF::Eq("id".into(), if let Ok(n) = claims.id.parse::<i64>() { QV::I64(n) } else { QV::Str(claims.id.clone()) })))
         .limit(1);
     let rows = match state.store.query(&q_user).await {
         Ok(r) => r,
@@ -493,6 +463,10 @@ struct VerifyPasswordRequest {
     password: String,
     #[serde(default)]
     meaning: String,
+    /// Record and target state the signature is for; all three or none.
+    entity: Option<String>,
+    record_id: Option<Value>,
+    to: Option<String>,
 }
 
 /// `POST /auth/verify-password` (Bearer access token required).
@@ -544,7 +518,7 @@ pub async fn verify_password(
     let limit_i64: i64 = *RATE_LIMIT_VERIFY_PASSWORD_PER_MIN;
     if limit_i64 > 0 {
         let limit = (limit_i64.min(u32::MAX as i64)) as u32;
-        if !RL_WINDOW_VERIFY_PASSWORD.check_and_increment(&format!("verify_pw:{}", claims.id), limit) {
+        if !RL_WINDOW_VERIFY_PASSWORD.allow(&format!("verify_pw:{}", claims.id), limit).await {
             return HttpResponse::TooManyRequests().json(WebResponse {
                 success: false,
                 message: "Too many password verification attempts".into(),
@@ -584,6 +558,23 @@ pub async fn verify_password(
         });
     }
 
+    let scope = match (payload.entity, payload.record_id, payload.to) {
+        (None, None, None) => None,
+        (Some(entity), Some(id @ (Value::String(_) | Value::Number(_))), Some(to)) => Some(crate::auth::SignatureScope {
+            entity,
+            record_id: id.as_str().map_or_else(|| id.to_string(), str::to_string),
+            to,
+        }),
+        _ => {
+            return HttpResponse::BadRequest().json(WebResponse {
+                success: false,
+                message: "Fields 'entity', 'record_id' and 'to' go together".into(),
+                total_data: 0,
+                data: Value::Null,
+            });
+        }
+    };
+
     let pass_in = payload.password;
     if pass_in.is_empty() {
         let _ = verify_password_async(String::new(), DUMMY_PASSWORD_HASH.clone()).await;
@@ -594,7 +585,6 @@ pub async fn verify_password(
         "mysql" | "postgres" => "CAST(password as CHAR(255)) as password",
         "sqlite" => "CAST(password as TEXT) as password",
         "mssql" => "CAST(password as NVARCHAR(255)) as password",
-        "mongodb" => "password",
         _ => "password",
     };
     let id_val = if let Ok(n) = claims.id.parse::<i64>() {
@@ -604,10 +594,7 @@ pub async fn verify_password(
     };
     let q_user = QQ::from("flx_users")
         .select(["id", pass_expr])
-        .r#where(QF::And(vec![
-            QF::Eq("id".into(), id_val),
-            QF::Eq("enabled".into(), QV::Bool(true)),
-        ]))
+        .r#where(active_user(QF::Eq("id".into(), id_val)))
         .limit(1);
 
     let rows = match state.store.query(&q_user).await {
@@ -640,7 +627,7 @@ pub async fn verify_password(
     let password_ok = if is_argon2_hash(&password_db) {
         verify_password_async(pass_in, password_db).await
     } else if stored_is_legacy {
-        pass_in == decrypt(state.encrypt_key.clone(), password_db)
+        decrypt(&state.encrypt_key, &password_db).is_ok_and(|p| p == pass_in)
     } else {
         let _ = verify_password_async(pass_in, DUMMY_PASSWORD_HASH.clone()).await;
         false
@@ -650,7 +637,7 @@ pub async fn verify_password(
         return generic_401();
     }
 
-    match crate::auth::create_signature_token(&claims, meaning) {
+    match crate::auth::create_signature_token(&claims, meaning, scope) {
         Ok((signature_token, _exp, ttl)) => HttpResponse::Ok().json(WebResponse {
             success: true,
             message: "Password verified".into(),
@@ -674,33 +661,34 @@ pub async fn verify_password(
 
 // NCO-POST
 pub async fn register(state: Data<AppState>, multipart: Multipart) -> impl Responder {
-    let body = match multipart_to_json(multipart).await {
-        Ok(v) => v,
-        Err(e) => {
-            return HttpResponse::BadRequest().json(WebResponse {
-                success: false,
-                message: format!("Invalid multipart: {}", e),
-                total_data: 0,
-                data: Value::Null,
-            });
-        }
-    };
-
-    if body["email"] == "" || body["password"] == "" || body["name"] == "" || body["phone"] == "" {
-        return HttpResponse::BadRequest().json(WebResponse {
+    let refuse = |status: actix_web::http::StatusCode, message: &str| {
+        HttpResponse::build(status).json(WebResponse {
             success: false,
-            message: "Email and Password is required".to_string(),
+            message: message.to_string(),
             total_data: 0,
             data: Value::Null,
-        });
-    }
-
-    let password_value = &body["password"];
-    let password = if let Some(s) = password_value.as_str() {
-        s.to_string()
-    } else {
-        password_value.to_string()
+        })
     };
+    let enabled = std::env::var("ALLOW_REGISTER")
+        .is_ok_and(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"));
+    if !enabled {
+        return refuse(actix_web::http::StatusCode::FORBIDDEN, "Registration is disabled");
+    }
+    let body = match multipart_to_json(multipart, None).await {
+        Ok(v) => v,
+        Err(e) => return refuse(actix_web::http::StatusCode::BAD_REQUEST, &format!("Invalid multipart: {}", e)),
+    };
+
+    // Numeric-looking form fields arrive as JSON numbers.
+    let text = |key: &str| match &body[key] {
+        Value::String(s) => s.trim().to_string(),
+        Value::Null => String::new(),
+        v => v.to_string(),
+    };
+    let (email, phone, name, password) = (text("email"), text("phone"), text("name"), text("password"));
+    if [&email, &phone, &name, &password].iter().any(|v| v.is_empty()) {
+        return refuse(actix_web::http::StatusCode::BAD_REQUEST, "email, password, name and phone are required");
+    }
 
     let encrypt_password = hash_password_async(password).await;
 
@@ -710,13 +698,9 @@ pub async fn register(state: Data<AppState>, multipart: Multipart) -> impl Respo
         .naive_local()
         .format("%Y-%m-%d %H:%M:%S")
         .to_string();
-    let email = body["email"].to_string().trim_matches('"').to_string();
-    let phone = body["phone"].to_string().trim_matches('"').to_string();
-    let name = body["name"].to_string().trim_matches('"').to_string();
-
     // enabled type depends on DB: Postgres expects boolean, others accept 1/0
     let enabled_val = match state.db_type.as_str() {
-        "postgres" | "mongodb" => Value::Bool(true),
+        "postgres" => Value::Bool(true),
         _ => Value::Number(1.into()),
     };
 
@@ -731,15 +715,7 @@ pub async fn register(state: Data<AppState>, multipart: Multipart) -> impl Respo
     });
 
     if *crate::ISDEBUG {
-        if state.db_type == crate::model::DbType::Mongodb {
-            log_output(
-                "QUERY",
-                "POST",
-                "register",
-                "AST(mongo) insert flx_users".to_string(),
-                true,
-            );
-        } else if let Ok((sql_dbg, params_dbg)) = ds.preview_insert("flx_users", &doc) {
+        if let Ok((sql_dbg, params_dbg)) = ds.preview_insert("flx_users", &doc) {
             log_output("QUERY", "POST", "register", sql_dbg, true);
             log_output(
                 "PARAM",
@@ -766,12 +742,7 @@ pub async fn register(state: Data<AppState>, multipart: Multipart) -> impl Respo
             total_data: 1,
             data: Value::Null,
         }),
-        Err(err) => HttpResponse::InternalServerError().json(WebResponse {
-            success: false,
-            message: format!("Error NCO-POST: {}", err),
-            total_data: 0,
-            data: Value::Null,
-        }),
+        Err(err) => crate::error::ApiError::respond_message(&format!("Error NCO-POST: {}", err)),
     }
 }
 
@@ -793,401 +764,311 @@ pub async fn generate_users(
     state: Data<AppState>,
     schemas: &std::collections::HashMap<String, std::sync::Arc<crate::model::TableSchema>>,
 ) -> String {
-    // MongoDB: no DDL. Seed collections and default data using DataStore.
-    if state.db_type == crate::model::DbType::Mongodb {
-        use crate::storage::ast::{Filter as QF, Query as QQ, Val as QV};
-        // Check if admin exists
-        let q_admin = QQ::from("flx_users")
-            .select(["id"]) // expect numeric id if we seed
-            .r#where(QF::Eq("email".into(), QV::Str("admin".into())))
-            .limit(1);
+    // Create tables via DDL AST from Schema (Single Source of Truth)
+    let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
 
-        let rows = state.store.query(&q_admin).await.unwrap_or_default();
-
-        let mut id_user_str: String = rows
-            .first()
-            .and_then(|row| row.get("id"))
-            .and_then(|v| {
-                if let Some(n) = v.as_i64() {
-                    Some(n.to_string())
-                } else if let Some(s) = v.as_str() {
-                    Some(s.to_string())
-                } else if let Some(obj) = v.as_object() {
-                    obj.get("$oid")
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
-
-        if id_user_str.is_empty() {
-            // create random password, encrypt, then insert admin
-            let random_pass = rand::rng().random_range(1000..9999).to_string();
-            let encrypt_password = hash_password(&random_pass);
-
-            println!("==========================================");
-            println!("Your admin Password: {:?}", random_pass);
-            println!("==========================================");
-
-            let now_iso = chrono::Local::now().to_rfc3339();
-            // Do not set explicit id; let Mongo generate _id, then capture it
-            let user_doc = serde_json::json!({
-                "email": "admin",
-                "phone": "5758",
-                "password": encrypt_password,
-                "name": "Admin Flexurio",
-                "created_at": now_iso,
-                "updated_at": now_iso,
-                "enabled": true
-            });
-            match state.store.insert("flx_users", user_doc).await {
-                Ok(resp) => {
-                    // Expect { inserted_id: ... }
-                    if let Some(v) = resp.get("inserted_id") {
-                        if let Some(s) = v.as_str() {
-                            id_user_str = s.to_string();
-                        } else if let Some(n) = v.as_i64() {
-                            id_user_str = n.to_string();
-                        } else if v.is_object() {
-                            // Try $oid style
-                            if let Some(oid) = v.get("$oid").and_then(|x| x.as_str()) {
-                                id_user_str = oid.to_string();
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    // Do not terminate app; log and continue (duplicate key or other)
-                    log_output(
-                        "ERROR",
-                        "POST",
-                        "insert-flx_users-admin",
-                        format!("Failed to insert admin user (continuing): {}", err),
-                        true,
-                    );
-                    return id_user_str;
-                }
-            }
-
-            // Insert default roles
-            let role1 = serde_json::json!({
-                "id_users": id_user_str,
-                "endpoint": "flx_users",
-                "role": 127,
-                "created_at": now_iso
-            });
-            let role2 = serde_json::json!({
-                "id_users": id_user_str,
-                "endpoint": "flx_roles",
-                "role": 127,
-                "created_at": now_iso
-            });
-            if *crate::ISDEBUG {
-                log_output(
-                    "INSERT",
-                    "POST",
-                    "generate/mongodb/insert-flx_roles",
-                    format!("{} | {}", role1, role2),
-                    true,
-                );
-            }
-            let _ = state.store.insert("flx_roles", role1).await;
-            let _ = state.store.insert("flx_roles", role2).await;
-        }
-        id_user_str
-    } else {
-        // Create tables via DDL AST from Schema (Single Source of Truth)
-        let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-
-        // Ensure flx_users exists
-        if let Some(schema) = schemas.get("flx_users") {
-            // Apply default collate if needed (consistent with main.rs logic)
-            let mut schema_with_collate = schema.as_ref().clone();
-            if schema_with_collate.collate.trim().is_empty()
-                && state.db_type == crate::model::DbType::Mysql
-            {
-                schema_with_collate.collate = state.default_collate.clone();
-            }
-
-            let (sql_create_table, sql_create_index) =
-                crate::nocode::generate::generate_table(&ds, &schema_with_collate);
-
-            // Log the Create Table query
-            log_output(
-                "QUERY",
-                "BOOT",
-                "generate/table/flx_users",
-                format!("Executing SQL: {}", sql_create_table),
-                true,
-            );
-
-            // Execute Create Table
-            if let Err(e) = state.db.query(&sql_create_table).await {
-                log_output(
-                    "ERROR QUERY",
-                    "POST",
-                    "generate/table/flx_users",
-                    format!("{} ~ ERROR : {}", sql_create_table, e),
-                    true,
-                );
-            }
-
-            // Execute Create Index
-            for sql_idx in sql_create_index {
-                if let Err(e) = state.db.query(&sql_idx).await {
-                    // Start ignoring duplicate index errors similar to generate.rs if needed, or just log
-                    log_output(
-                        "ERROR QUERY",
-                        "POST",
-                        "generate/index/flx_users",
-                        format!("{} ~ ERROR : {}", sql_idx, e),
-                        true,
-                    );
-                }
-            }
-        } else {
-            log_output(
-                "ERROR",
-                "BOOT",
-                "generate_users",
-                "Schema for flx_users not found!".to_string(),
-                true,
-            );
+    // Ensure flx_users exists
+    if let Some(schema) = schemas.get("flx_users") {
+        // Apply default collate if needed (consistent with main.rs logic)
+        let mut schema_with_collate = schema.as_ref().clone();
+        if schema_with_collate.collate.trim().is_empty()
+            && state.db_type == crate::model::DbType::Mysql
+        {
+            schema_with_collate.collate = state.default_collate.clone();
         }
 
-        // Ensure flx_roles exists
-        if let Some(schema) = schemas.get("flx_roles") {
-            // Apply default collate if needed
-            let mut schema_with_collate = schema.as_ref().clone();
-            if schema_with_collate.collate.trim().is_empty()
-                && state.db_type == crate::model::DbType::Mysql
-            {
-                schema_with_collate.collate = state.default_collate.clone();
-            }
+        let (sql_create_table, sql_create_index) =
+            crate::nocode::generate::generate_table(&ds, &schema_with_collate);
 
-            let (sql_create_table, sql_create_index) =
-                crate::nocode::generate::generate_table(&ds, &schema_with_collate);
-
-            // Log the Create Table query
-            log_output(
-                "QUERY",
-                "BOOT",
-                "generate/table/flx_roles",
-                format!("Executing SQL: {}", sql_create_table),
-                true,
-            );
-
-            // Execute Create Table
-            if let Err(e) = state.db.query(&sql_create_table).await {
-                log_output(
-                    "ERROR QUERY",
-                    "POST",
-                    "generate/table/flx_roles",
-                    format!("{} ~ ERROR : {}", sql_create_table, e),
-                    true,
-                );
-            }
-
-            // Execute Create Index
-            for sql_idx in sql_create_index {
-                if let Err(e) = state.db.query(&sql_idx).await {
-                    log_output(
-                        "ERROR QUERY",
-                        "POST",
-                        "generate/index/flx_roles",
-                        format!("{} ~ ERROR : {}", sql_idx, e),
-                        true,
-                    );
-                }
-            }
-        } else {
-            log_output(
-                "ERROR",
-                "BOOT",
-                "generate_users",
-                "Schema for flx_roles not found!".to_string(),
-                true,
-            );
-        }
-
-        // AST query to check if admin user exists: SELECT id FROM flx_users WHERE email='admin' LIMIT 1
-        let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-        use crate::storage::ast::{Filter as QF, Query as QQ, Val as QV};
-        let q_admin = QQ::from("flx_users")
-            .select(["id"])
-            .r#where(QF::Eq("email".into(), QV::Str("admin".into())))
-            .limit(1);
-        let (sql_admin, params_admin) = ds.preview_sql(&q_admin);
-        let built_admin =
-            crate::database::state::rehydrate_placeholders(&sql_admin, state.db_type.as_str());
-        println!("=========================================================");
-        println!("ADMIN ID QUERY : {}", built_admin);
-        println!("=========================================================");
-        let mut id_user: i64 = match &state.db.query_with_params(&built_admin, params_admin).await {
-            Ok(rows) => {
-                if rows.is_empty() {
-                    0
-                } else {
-                    rows[0].get("id").and_then(|v| v.as_i64()).unwrap_or(0)
-                }
-            }
-            Err(err) => {
-                log_output(
-                    "ERROR QUERY",
-                    "POST",
-                    "generate/table/select-flx_users-admin",
-                    format!(" ~ ERROR : {}", err),
-                    true,
-                );
-                0
-            }
-        };
+        // Log the Create Table query
         log_output(
             "QUERY",
-            "POST",
-            "generate/table/users",
-            sql_admin.to_string(),
+            "BOOT",
+            "generate/table/flx_users",
+            format!("Executing SQL: {}", sql_create_table),
             true,
         );
 
-        if id_user == 0 {
-            id_user = 1;
-            // create string number
-            let random_pass = rand::rng().random_range(1000..9999).to_string();
-            let encrypt_password = hash_password(&random_pass);
-
-            println!("==========================================");
-            println!("Your admin Password: {:?}", random_pass);
-            println!("==========================================");
-
-            // Insert admin using AST insert_with for cross-db NOW()
-            let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
-            let now_fn = state.query_converter.datetime_now.clone();
-            let insert_fields = [
-                (
-                    "id".into(),
-                    crate::storage::sql_store::InsertValue::Param(
-                        crate::database::state::DbParam::I64(1),
-                    ),
-                ),
-                (
-                    "email".into(),
-                    crate::storage::sql_store::InsertValue::Param(
-                        crate::database::state::DbParam::Str("admin".into()),
-                    ),
-                ),
-                (
-                    "phone".into(),
-                    crate::storage::sql_store::InsertValue::Param(
-                        crate::database::state::DbParam::Str("5758".into()),
-                    ),
-                ),
-                (
-                    "password".into(),
-                    crate::storage::sql_store::InsertValue::Param(
-                        crate::database::state::DbParam::Str(encrypt_password),
-                    ),
-                ),
-                (
-                    "name".into(),
-                    crate::storage::sql_store::InsertValue::Param(
-                        crate::database::state::DbParam::Str("Admin Flexurio".into()),
-                    ),
-                ),
-                (
-                    "created_at".into(),
-                    crate::storage::sql_store::InsertValue::Raw(now_fn.clone()),
-                ),
-                (
-                    "updated_at".into(),
-                    crate::storage::sql_store::InsertValue::Raw(now_fn.clone()),
-                ),
-                (
-                    "enabled".into(),
-                    crate::storage::sql_store::InsertValue::Param(
-                        crate::database::state::DbParam::Bool(true),
-                    ),
-                ),
-                (
-                    "email_verified".into(),
-                    crate::storage::sql_store::InsertValue::Param(
-                        crate::database::state::DbParam::I64(1),
-                    ),
-                ),
-            ];
-            let (sql_insert_admin, params_insert_admin) =
-                match ds.preview_insert_with("flx_users", &insert_fields) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        log_output(
-                            "ERROR",
-                            "QUERY",
-                            "generate/table/insert-flx_users-admin",
-                            format!("Failed to build insert for admin user: {}", err),
-                            true,
-                        );
-                        return id_user.to_string();
-                    }
-                };
-            let built = crate::database::state::rehydrate_placeholders(
-                &sql_insert_admin,
-                state.db_type.as_str(),
+        // Execute Create Table
+        if let Err(e) = state.db.query(&sql_create_table).await {
+            log_output(
+                "ERROR QUERY",
+                "POST",
+                "generate/table/flx_users",
+                format!("{} ~ ERROR : {}", sql_create_table, e),
+                true,
             );
-            // For MSSQL identity column, allow explicit ID insertion by toggling IDENTITY_INSERT
-            let result = if state.db_type == crate::model::DbType::Mssql {
-                let _ = state.db.query("SET IDENTITY_INSERT flx_users ON").await;
-                let r = state
-                    .db
-                    .query_with_params(&built, params_insert_admin.clone())
-                    .await;
-                let _ = state.db.query("SET IDENTITY_INSERT flx_users OFF").await;
-                r
-            } else {
-                state
-                    .db
-                    .query_with_params(&built, params_insert_admin.clone())
-                    .await
-            };
-            if let Err(err) = &result {
-                log_output(
-                    "ERROR",
-                    "QUERY",
-                    "generate/table/insert-flx_users-admin",
-                    format!(" ~ ERROR : {}, QUERY : {}", err, built),
-                    true,
-                );
-                log_output(
-                    "PARAM",
-                    "QUERY",
-                    "generate/table/insert-flx_users-admin",
-                    format!(" ~ PARAM INSERT : {:?}", params_insert_admin),
-                    true,
-                );
-            }
+        }
 
-            // Insert default roles (two rows) with AST bulk insert
-            if let Err(err) = generate_role_admin(
-                &state,
-                ds,
-                id_user,
-                vec!["flx_users".into(), "flx_roles".into()],
-            )
-            .await
-            {
+        // Execute Create Index
+        for sql_idx in sql_create_index {
+            if let Err(e) = state.db.query(&sql_idx).await {
+                // Start ignoring duplicate index errors similar to generate.rs if needed, or just log
                 log_output(
-                    "ERROR",
-                    "generate_users",
-                    "generate_role_admin",
-                    format!("Failed to generate roles: {}", err),
+                    "ERROR QUERY",
+                    "POST",
+                    "generate/index/flx_users",
+                    format!("{} ~ ERROR : {}", sql_idx, e),
                     true,
                 );
             }
         }
-
-        "1".into()
+    } else {
+        log_output(
+            "ERROR",
+            "BOOT",
+            "generate_users",
+            "Schema for flx_users not found!".to_string(),
+            true,
+        );
     }
+
+    // Ensure flx_roles exists
+    if let Some(schema) = schemas.get("flx_roles") {
+        // Apply default collate if needed
+        let mut schema_with_collate = schema.as_ref().clone();
+        if schema_with_collate.collate.trim().is_empty()
+            && state.db_type == crate::model::DbType::Mysql
+        {
+            schema_with_collate.collate = state.default_collate.clone();
+        }
+
+        let (sql_create_table, sql_create_index) =
+            crate::nocode::generate::generate_table(&ds, &schema_with_collate);
+
+        // Log the Create Table query
+        log_output(
+            "QUERY",
+            "BOOT",
+            "generate/table/flx_roles",
+            format!("Executing SQL: {}", sql_create_table),
+            true,
+        );
+
+        // Execute Create Table
+        if let Err(e) = state.db.query(&sql_create_table).await {
+            log_output(
+                "ERROR QUERY",
+                "POST",
+                "generate/table/flx_roles",
+                format!("{} ~ ERROR : {}", sql_create_table, e),
+                true,
+            );
+        }
+
+        // Execute Create Index
+        for sql_idx in sql_create_index {
+            if let Err(e) = state.db.query(&sql_idx).await {
+                log_output(
+                    "ERROR QUERY",
+                    "POST",
+                    "generate/index/flx_roles",
+                    format!("{} ~ ERROR : {}", sql_idx, e),
+                    true,
+                );
+            }
+        }
+    } else {
+        log_output(
+            "ERROR",
+            "BOOT",
+            "generate_users",
+            "Schema for flx_roles not found!".to_string(),
+            true,
+        );
+    }
+
+    // AST query to check if admin user exists: SELECT id FROM flx_users WHERE email='admin' LIMIT 1
+    let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+    use crate::storage::ast::{Filter as QF, Query as QQ, Val as QV};
+    let q_admin = QQ::from("flx_users")
+        .select(["id"])
+        .r#where(QF::Eq("email".into(), QV::Str("admin".into())))
+        .limit(1);
+    let (sql_admin, params_admin) = ds.preview_sql(&q_admin);
+    let built_admin =
+        crate::database::state::rehydrate_placeholders(&sql_admin, state.db_type.as_str());
+    println!("=========================================================");
+    println!("ADMIN ID QUERY : {}", built_admin);
+    println!("=========================================================");
+    let mut id_user: i64 = match &state.db.query_with_params(&built_admin, params_admin).await {
+        Ok(rows) => {
+            if rows.is_empty() {
+                0
+            } else {
+                rows[0].get("id").and_then(|v| v.as_i64()).unwrap_or(0)
+            }
+        }
+        Err(err) => {
+            log_output(
+                "ERROR QUERY",
+                "POST",
+                "generate/table/select-flx_users-admin",
+                format!(" ~ ERROR : {}", err),
+                true,
+            );
+            0
+        }
+    };
+    log_output(
+        "QUERY",
+        "POST",
+        "generate/table/users",
+        sql_admin.to_string(),
+        true,
+    );
+
+    if id_user == 0 {
+        id_user = 1;
+        let random_pass = crate::cli::generate_random_password();
+        let encrypt_password = hash_password(&random_pass);
+
+        println!("==========================================");
+        println!("Your admin Password: {:?}", random_pass);
+        println!("==========================================");
+
+        // Insert admin using AST insert_with for cross-db NOW()
+        let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+        let now_fn = state.query_converter.datetime_now.clone();
+        let insert_fields = [
+            (
+                "id".into(),
+                crate::storage::sql_store::InsertValue::Param(
+                    crate::database::state::DbParam::I64(1),
+                ),
+            ),
+            (
+                "email".into(),
+                crate::storage::sql_store::InsertValue::Param(
+                    crate::database::state::DbParam::Str("admin".into()),
+                ),
+            ),
+            (
+                "phone".into(),
+                crate::storage::sql_store::InsertValue::Param(
+                    crate::database::state::DbParam::Str("5758".into()),
+                ),
+            ),
+            (
+                "password".into(),
+                crate::storage::sql_store::InsertValue::Param(
+                    crate::database::state::DbParam::Str(encrypt_password),
+                ),
+            ),
+            (
+                "name".into(),
+                crate::storage::sql_store::InsertValue::Param(
+                    crate::database::state::DbParam::Str("Admin Flexurio".into()),
+                ),
+            ),
+            (
+                "created_at".into(),
+                crate::storage::sql_store::InsertValue::Raw(now_fn.clone()),
+            ),
+            (
+                "updated_at".into(),
+                crate::storage::sql_store::InsertValue::Raw(now_fn.clone()),
+            ),
+            (
+                "enabled".into(),
+                crate::storage::sql_store::InsertValue::Param(
+                    crate::database::state::DbParam::Bool(true),
+                ),
+            ),
+            (
+                "email_verified".into(),
+                crate::storage::sql_store::InsertValue::Param(
+                    crate::database::state::DbParam::I64(1),
+                ),
+            ),
+        ];
+        let (sql_insert_admin, params_insert_admin) =
+            match ds.preview_insert_with("flx_users", &insert_fields) {
+                Ok(v) => v,
+                Err(err) => {
+                    log_output(
+                        "ERROR",
+                        "QUERY",
+                        "generate/table/insert-flx_users-admin",
+                        format!("Failed to build insert for admin user: {}", err),
+                        true,
+                    );
+                    return id_user.to_string();
+                }
+            };
+        let built = crate::database::state::rehydrate_placeholders(
+            &sql_insert_admin,
+            state.db_type.as_str(),
+        );
+        // For MSSQL identity column, allow explicit ID insertion by toggling IDENTITY_INSERT
+        let result = if state.db_type == crate::model::DbType::Mssql {
+            let _ = state.db.query("SET IDENTITY_INSERT flx_users ON").await;
+            let r = state
+                .db
+                .query_with_params(&built, params_insert_admin.clone())
+                .await;
+            let _ = state.db.query("SET IDENTITY_INSERT flx_users OFF").await;
+            r
+        } else {
+            state
+                .db
+                .query_with_params(&built, params_insert_admin.clone())
+                .await
+        };
+        if let Err(err) = &result {
+            log_output(
+                "ERROR",
+                "QUERY",
+                "generate/table/insert-flx_users-admin",
+                format!(" ~ ERROR : {}, QUERY : {}", err, built),
+                true,
+            );
+            log_output(
+                "PARAM",
+                "QUERY",
+                "generate/table/insert-flx_users-admin",
+                format!(" ~ PARAM INSERT : {:?}", params_insert_admin),
+                true,
+            );
+        }
+
+        // The explicit id does not advance the PostgreSQL sequence: the first user created
+        // afterwards would collide with the admin.
+        if state.db_type == crate::model::DbType::Postgres
+            && let Err(err) = state
+                .db
+                .query("SELECT setval(pg_get_serial_sequence('flx_users', 'id'), (SELECT MAX(id) FROM flx_users))")
+                .await
+        {
+            log_output("ERROR", "QUERY", "generate/table/flx_users-sequence", err.to_string(), true);
+        }
+
+        let endpoints = vec!["flx_users".into(), "flx_roles".into()];
+        if let Err(err) = generate_role_admin(&state, ds, id_user, endpoints).await {
+            log_output(
+                "ERROR",
+                "generate_users",
+                "generate_role_admin",
+                format!("Failed to generate roles: {}", err),
+                true,
+            );
+        }
+    }
+
+    // The bootstrap account administers by role, not by its id. Accounts created before
+    // 0.7 do not have that role yet.
+    let admin = crate::auth::Claims {
+        rl: roles_for_user(&state, &id_user.to_string()).await,
+        ..Default::default()
+    };
+    if !admin.has_role("admin") {
+        let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+        if let Err(err) = generate_role_admin(&state, ds, id_user, vec!["admin".into()]).await {
+            log_output("ERROR", "generate_users", "generate_role_admin", format!("Failed to grant the admin role: {}", err), true);
+        }
+    }
+
+    "1".into()
 }
 
 // create function generate flx_roles
@@ -1198,72 +1079,91 @@ pub async fn generate_role_admin(
     _routes: Vec<String>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let now_fn = state.query_converter.datetime_now.clone();
-    if state.db_type != crate::model::DbType::Mongodb {
-        // Insert default roles (two rows) with AST bulk insert
-        use crate::storage::sql_store::InsertValue as IV;
-        let cols = vec![
-            "id_users".into(),
-            "endpoint".into(),
-            "role".into(),
-            "created_at".into(),
-        ];
+    // Insert default roles (two rows) with AST bulk insert
+    use crate::storage::sql_store::InsertValue as IV;
+    let cols = vec![
+        "id_users".into(),
+        "endpoint".into(),
+        "role".into(),
+        "created_at".into(),
+    ];
 
-        let mut rows = Vec::new();
-        // Just insert for every route provided in '_routes'
-        if _routes.is_empty() {
-            // Fallback if empty? Or just do nothing?
-            // But usually it's flx_users and flx_roles at least.
-        }
-        for r in _routes {
-            rows.push(vec![
-                IV::Param(crate::database::state::DbParam::I64(id_user)),
-                IV::Param(crate::database::state::DbParam::Str(r)),
-                IV::Param(crate::database::state::DbParam::I64(127)),
-                IV::Raw(now_fn.clone()),
-            ]);
-        }
-        if let Ok((sql_roles_ins, params_roles_ins)) =
-            ds.preview_insert_bulk("flx_roles", &cols, &rows)
+    let mut rows = Vec::new();
+    // Just insert for every route provided in '_routes'
+    if _routes.is_empty() {
+        // Fallback if empty? Or just do nothing?
+        // But usually it's flx_users and flx_roles at least.
+    }
+    for r in _routes {
+        rows.push(vec![
+            IV::Param(crate::database::state::DbParam::I64(id_user)),
+            IV::Param(crate::database::state::DbParam::Str(r)),
+            IV::Param(crate::database::state::DbParam::I64(127)),
+            IV::Raw(now_fn.clone()),
+        ]);
+    }
+    if let Ok((sql_roles_ins, params_roles_ins)) =
+        ds.preview_insert_bulk("flx_roles", &cols, &rows)
+    {
+        let built_roles = crate::database::state::rehydrate_placeholders(
+            &sql_roles_ins,
+            state.db_type.as_str(),
+        );
+        // Properly await the async query and handle errors
+        match state
+            .db
+            .query_with_params(&built_roles, params_roles_ins)
+            .await
         {
-            let built_roles = crate::database::state::rehydrate_placeholders(
-                &sql_roles_ins,
-                state.db_type.as_str(),
-            );
-            // Properly await the async query and handle errors
-            match state
-                .db
-                .query_with_params(&built_roles, params_roles_ins)
-                .await
-            {
-                Ok(_) => {
-                    log_output(
-                        "INSERT",
-                        "generate_role_admin",
-                        "flx_roles",
-                        format!("Role inserted for user {}", id_user),
-                        true,
-                    );
-                }
-                Err(err) => {
-                    log_output(
-                        "ERROR",
-                        "generate_role_admin",
-                        "flx_roles",
-                        format!("Failed to insert role for user {}: {}", id_user, err),
-                        true,
-                    );
-                    return Err(err.into());
-                }
+            Ok(_) => {
+                log_output(
+                    "INSERT",
+                    "generate_role_admin",
+                    "flx_roles",
+                    format!("Role inserted for user {}", id_user),
+                    true,
+                );
             }
-        } else {
-            log_output(
-                "ERROR",
-                "generate_role_admin",
-                "flx_roles",
-                format!("Failed to generate SQL for user {}", id_user),
-                true,
-            );
+            Err(err) => {
+                log_output(
+                    "ERROR",
+                    "generate_role_admin",
+                    "flx_roles",
+                    format!("Failed to insert role for user {}: {}", id_user, err),
+                    true,
+                );
+                return Err(err.into());
+            }
         }
+    } else {
+        log_output(
+            "ERROR",
+            "generate_role_admin",
+            "flx_roles",
+            format!("Failed to generate SQL for user {}", id_user),
+            true,
+        );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod role_entry_tests {
+    use super::role_entry;
+    use serde_json::json;
+
+    #[test]
+    fn name_and_bitmask() {
+        assert_eq!(role_entry(Some(&json!("plant_qa_manager")), Some(&json!(1))).as_deref(), Some("plant_qa_manager/1"));
+        assert_eq!(role_entry(Some(&json!("flx_roles")), Some(&json!("127"))).as_deref(), Some("flx_roles/127"));
+    }
+
+    #[test]
+    fn legacy_and_sanitised() {
+        assert_eq!(role_entry(None, Some(&json!(127))).as_deref(), Some("127"));
+        assert_eq!(role_entry(Some(&json!("")), Some(&json!(1))).as_deref(), Some("1"));
+        assert_eq!(role_entry(Some(&json!("a,b/c")), Some(&json!(1))).as_deref(), Some("abc/1"));
+        assert_eq!(role_entry(Some(&json!("qa")), None).as_deref(), Some("qa"));
+        assert_eq!(role_entry(None, None), None);
+    }
 }

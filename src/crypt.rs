@@ -10,78 +10,61 @@ use base64::Engine;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 
-/// Fungsi untuk mengenkripsi data dengan AES-256-GCM
-pub fn encrypt(key: String, plaintext: String) -> String {
+fn cipher_for(key: &str) -> Result<Aes256Gcm, String> {
     // Hash kunci sembarang panjang jadi 32 byte dengan SHA-256
-    let mut hasher = Sha256::default();
-    hasher.update(key.as_bytes());
-    let key_hash = hasher.finalize();
-    let Ok(gcm_key) = Key::<Aes256Gcm>::try_from(key_hash.as_slice()) else {
-        eprintln!("Encryption failed: invalid key length");
-        return String::new();
-    };
-    let cipher = Aes256Gcm::new(&gcm_key);
-
-    // Generate IV (nonce)
-    let mut iv = [0u8; 12];
-    rand::rng().fill(&mut iv);
-    let Ok(nonce) = Nonce::try_from(iv.as_slice()) else {
-        eprintln!("Encryption failed: invalid nonce length");
-        return String::new();
-    };
-
-    // Enkripsi plaintext
-    let ciphertext = match cipher.encrypt(&nonce, plaintext.as_bytes()) {
-        Ok(encrypted) => encrypted,
-        Err(e) => {
-            eprintln!("Encryption failed: {}", e);
-            return String::new();
-        }
-    };
-
-    // Gabungkan IV dan ciphertext
-    let mut encrypted_data = Vec::new();
-    encrypted_data.extend_from_slice(&iv);
-    encrypted_data.extend_from_slice(&ciphertext);
-
-    base64::engine::general_purpose::STANDARD.encode(encrypted_data)
+    let key_hash = Sha256::digest(key.as_bytes());
+    let gcm_key = Key::<Aes256Gcm>::try_from(key_hash.as_slice()).map_err(|_| "invalid key length".to_string())?;
+    Ok(Aes256Gcm::new(&gcm_key))
 }
 
-/// Fungsi untuk mendekripsi data dengan AES-256-GCM
-pub fn decrypt(key: String, encrypted_string: String) -> String {
-    // Hash kunci sembarang panjang jadi 32 byte dengan SHA-256
-    let mut hasher = Sha256::default();
-    hasher.update(key.as_bytes());
-    let key_hash = hasher.finalize();
-    let Ok(gcm_key) = Key::<Aes256Gcm>::try_from(key_hash.as_slice()) else {
-        return "Gagal dekripsi".to_string();
-    };
-    let cipher = Aes256Gcm::new(&gcm_key);
+/// Encrypt with AES-256-GCM: base64 of a random 12-byte nonce followed by the ciphertext.
+pub fn encrypt(key: &str, plaintext: &str) -> Result<String, String> {
+    let mut iv = [0u8; 12];
+    rand::rng().fill(&mut iv);
+    let nonce = Nonce::try_from(iv.as_slice()).map_err(|_| "invalid nonce length".to_string())?;
+    let ciphertext =
+        cipher_for(key)?.encrypt(&nonce, plaintext.as_bytes()).map_err(|e| format!("encryption failed: {}", e))?;
+    let mut data = iv.to_vec();
+    data.extend_from_slice(&ciphertext);
+    Ok(base64::engine::general_purpose::STANDARD.encode(data))
+}
 
-    // Decode dari Base64
-    let encrypted_data =
-        match base64::engine::general_purpose::STANDARD.decode(encrypted_string.as_bytes()) {
-            Ok(data) => data,
-            Err(_) => return "Gagal decode Base64".to_string(),
-        };
-
-    // Pisahkan IV dan ciphertext
-    if encrypted_data.len() < 12 {
-        return "Data terenkripsi tidak valid".to_string();
+/// Reverse of [`encrypt`]. `Err` when the text was not produced by `encrypt` with
+/// this key: GCM authenticates the content, so there are no false positives.
+pub fn decrypt(key: &str, encrypted: &str) -> Result<String, String> {
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encrypted.as_bytes())
+        .map_err(|_| "not a base64 text".to_string())?;
+    if data.len() < 12 {
+        return Err("encrypted data is too short".to_string());
     }
-    let (iv, ciphertext) = encrypted_data.split_at(12);
-    let Ok(nonce) = Nonce::try_from(iv) else {
-        return "Data terenkripsi tidak valid".to_string();
-    };
+    let (iv, ciphertext) = data.split_at(12);
+    let nonce = Nonce::try_from(iv).map_err(|_| "invalid nonce length".to_string())?;
+    let plain = cipher_for(key)?.decrypt(&nonce, ciphertext).map_err(|_| "decryption failed".to_string())?;
+    String::from_utf8(plain).map_err(|_| "decrypted data is not text".to_string())
+}
 
-    // Dekripsi
-    match cipher.decrypt(&nonce, ciphertext) {
-        Ok(plaintext) => match String::from_utf8(plaintext) {
-            Ok(text) => text,
-            Err(_) => "Gagal konversi ke string".to_string(),
-        },
-        Err(_) => "Gagal dekripsi".to_string(),
+/// Stored form of a value written to an `encrypt: true` column.
+///
+/// A value that already is ciphertext of this key (a client sending back what it
+/// read) is kept. `flx_users.password` is a credential: it is hashed, never
+/// stored reversibly.
+pub fn protect_column(key: &str, table: &str, column: &str, value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Ok(String::new());
     }
+    // Ciphertext of this key: a client writing back what it read (also legacy passwords).
+    if decrypt(key, value).is_ok() {
+        return Ok(value.to_string());
+    }
+    if table == "flx_users" && column == "password" {
+        if is_argon2_hash(value) {
+            return Ok(value.to_string());
+        }
+        let hash = hash_password(value);
+        return if hash.is_empty() { Err("password hashing failed".into()) } else { Ok(hash) };
+    }
+    encrypt(key, value)
 }
 
 /// Hash sebuah password plaintext dengan Argon2id (one-way, salt acak per-hash).
@@ -136,124 +119,42 @@ pub fn is_argon2_hash(s: &str) -> bool {
     s.starts_with("$argon2")
 }
 
-/// Fungsi untuk check apakah string sudah di enkripsi atau belum
-pub fn is_encrypted_string(s: &str) -> bool {
-    // Cek apakah panjang string lebih dari 12 karakter
-    if s.len() < 12 {
-        return false;
-    }
-
-    // Cek apakah string dapat didecode dari Base64
-    base64::engine::general_purpose::STANDARD
-        .decode(s.as_bytes())
-        .is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_encrypt_decrypt_roundtrip() {
-        let key = "my_secret_key".to_string();
-        let plaintext = "Hello, World!".to_string();
-        let encrypted = encrypt(key.clone(), plaintext.clone());
-        assert!(!encrypted.is_empty());
-        let decrypted = decrypt(key, encrypted);
-        assert_eq!(decrypted, plaintext);
+    fn roundtrip() {
+        for text in ["Hello, World!", "", "ünïcödé"] {
+            assert_eq!(decrypt("k", &encrypt("k", text).unwrap()).unwrap(), text);
+        }
+        assert_ne!(encrypt("k", "x").unwrap(), encrypt("k", "x").unwrap());
     }
 
     #[test]
-    fn test_encrypt_empty_string_roundtrip() {
-        let key = "test_key".to_string();
-        let plaintext = "".to_string();
-        let encrypted = encrypt(key.clone(), plaintext.clone());
-        let decrypted = decrypt(key, encrypted);
-        assert_eq!(decrypted, plaintext);
+    fn foreign_text_is_an_error_not_a_message() {
+        assert!(decrypt("other", &encrypt("k", "secret").unwrap()).is_err());
+        assert!(decrypt("k", "%%%").is_err());
+        assert!(decrypt("k", "AAAA").is_err());
     }
 
     #[test]
-    fn test_encrypt_different_keys_produce_different_ciphertext() {
-        let plaintext = "same plaintext".to_string();
-        let enc1 = encrypt("key1".to_string(), plaintext.clone());
-        let enc2 = encrypt("key2".to_string(), plaintext.clone());
-        assert_ne!(enc1, enc2);
+    fn base64_looking_values_are_encrypted_and_ciphertext_is_kept() {
+        // 16 digits (NIK, card number) are valid base64.
+        for v in ["3174012345678901", "abcdefghijkl", "x"] {
+            let stored = protect_column("k", "employee", "nik", v).unwrap();
+            assert_ne!(stored, v);
+            assert_eq!(decrypt("k", &stored).unwrap(), v);
+            assert_eq!(protect_column("k", "employee", "nik", &stored).unwrap(), stored);
+        }
+        assert_eq!(protect_column("k", "employee", "nik", "").unwrap(), "");
     }
 
     #[test]
-    fn test_decrypt_wrong_key_does_not_match_original() {
-        let plaintext = "secret data".to_string();
-        let encrypted = encrypt("correct_key".to_string(), plaintext.clone());
-        let result = decrypt("wrong_key".to_string(), encrypted);
-        assert_ne!(result, plaintext);
-    }
-
-    #[test]
-    fn test_encrypt_produces_valid_base64_output() {
-        let encrypted = encrypt("key".to_string(), "value".to_string());
-        use base64::Engine;
-        assert!(base64::engine::general_purpose::STANDARD
-            .decode(encrypted.as_bytes())
-            .is_ok());
-    }
-
-    #[test]
-    fn test_encrypt_same_plaintext_random_nonce_different_output() {
-        // Random nonce means the same plaintext should produce different ciphertext each call
-        let enc1 = encrypt("key".to_string(), "data".to_string());
-        let enc2 = encrypt("key".to_string(), "data".to_string());
-        assert_ne!(enc1, enc2, "Two encryptions should differ due to random nonce");
-    }
-
-    #[test]
-    fn test_encrypt_decrypt_unicode_content() {
-        let key = "unicode_key".to_string();
-        let plaintext = "Indonesian: selamat pagi 🌅".to_string();
-        let encrypted = encrypt(key.clone(), plaintext.clone());
-        let decrypted = decrypt(key, encrypted);
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
-    fn test_decrypt_invalid_base64_returns_error_message() {
-        let result = decrypt("key".to_string(), "not_valid_base64!!!".to_string());
-        assert!(result.contains("Gagal"), "Expected Indonesian error message, got: {}", result);
-    }
-
-    #[test]
-    fn test_decrypt_too_short_data_returns_error_message() {
-        // Base64 of something shorter than 12 bytes
-        use base64::Engine;
-        let short = base64::engine::general_purpose::STANDARD.encode(b"short");
-        let result = decrypt("key".to_string(), short);
-        assert!(!result.is_empty());
-    }
-
-    #[test]
-    fn test_is_encrypted_string_valid_encrypted_value() {
-        let encrypted = encrypt("key".to_string(), "data".to_string());
-        assert!(is_encrypted_string(&encrypted));
-    }
-
-    #[test]
-    fn test_is_encrypted_string_too_short() {
-        assert!(!is_encrypted_string("short"));
-        assert!(!is_encrypted_string(""));
-    }
-
-    #[test]
-    fn test_is_encrypted_string_invalid_chars() {
-        // Contains characters outside base64 alphabet
-        assert!(!is_encrypted_string("not!@#$%^&*()encrypted"));
-    }
-
-    #[test]
-    fn test_encrypt_large_payload() {
-        let key = "big_key".to_string();
-        let plaintext = "A".repeat(10_000);
-        let encrypted = encrypt(key.clone(), plaintext.clone());
-        let decrypted = decrypt(key, encrypted);
-        assert_eq!(decrypted, plaintext);
+    fn user_password_is_hashed() {
+        let h = protect_column("k", "flx_users", "password", "s3cret").unwrap();
+        assert!(verify_password("s3cret", &h));
+        assert_eq!(protect_column("k", "flx_users", "password", &h).unwrap(), h);
     }
 
     // --- password hashing (Argon2) ---
@@ -284,7 +185,7 @@ mod tests {
 
     #[test]
     fn test_is_argon2_hash_discriminates_from_aes() {
-        let aes = encrypt("k".to_string(), "data".to_string());
+        let aes = encrypt("k", "data").unwrap();
         assert!(!is_argon2_hash(&aes), "AES base64 must not look like an argon2 hash");
         assert!(is_argon2_hash(&hash_password("x")));
     }

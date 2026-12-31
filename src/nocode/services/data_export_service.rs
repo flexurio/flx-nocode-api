@@ -6,14 +6,12 @@ use std::sync::Arc;
 use chrono::Local;
 
 use crate::AppState;
-use crate::model::{ParamJoin, TableSchema, WebResponse};
+use crate::model::{TableSchema, WebResponse};
 use crate::audit::{AuditEntry, write_audit};
 use crate::auth::{check_access, get_user_info_from_token};
-use crate::helpers::{multipart_to_json, split_column_operator};
+use crate::helpers::multipart_to_json;
 use crate::log::log_output;
-use crate::nocode::repositories::data_export_repo;
-use crate::storage::ast::{Filter as QF, Query as QQ, Val as QV, Expr as QE}; // Removed Join import if unused
-// JoinKind unused
+use crate::nocode::repositories::{data_export_repo, data_read_repo};
 
 use once_cell::sync::Lazy;
 
@@ -47,16 +45,6 @@ fn safe_filename_base(raw: &str, fallback: &str) -> String {
     }
 }
 
-// Helper to parse primitive to QV (Same as get, maybe verify if we can share this?)
-// Leaving here to decouple from get service details.
-fn to_val(s: &str) -> QV {
-    if s.eq_ignore_ascii_case("true") { return QV::Bool(true); }
-    if s.eq_ignore_ascii_case("false") { return QV::Bool(false); }
-    if let Ok(i) = s.parse::<i64>() { return QV::I64(i); }
-    if let Ok(f) = s.parse::<f64>() { return QV::F64(f); }
-    QV::Str(s.to_string())
-}
-
 #[allow(clippy::collapsible_if)]
 pub async fn process_export_request(
     state: &web::Data<AppState>,
@@ -69,8 +57,11 @@ pub async fn process_export_request(
 
     // Auth matches GET (read)
     let mut actor_id_opt: Option<String> = None;
+    let mut field_filter: Option<Vec<String>> = None;
+    let mut decrypt_columns: Vec<&str> = Vec::new();
+    let mut caller = None;
 
-    if state.require_auth && !state.is_public_route(route) {
+    if !state.is_anonymous(route, "GET") {
         let claims = match get_user_info_from_token(req, state.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -90,7 +81,14 @@ pub async fn process_export_request(
                 data: Value::Null,
             });
         }
-        actor_id_opt = Some(claims.id);
+        // A field hidden from `GET /<route>` stays hidden in its export.
+        field_filter = crate::auth::intersect_fields(
+            crate::auth::allowed_fields_for(&claims, req),
+            crate::auth::allowed_fields_at(&claims, &format!("/{}", route), "GET"),
+        );
+        decrypt_columns = super::decryptable_columns(table_schema, Some(&claims));
+        actor_id_opt = Some(claims.id.clone());
+        caller = Some(claims);
     }
 
     // Merge parameters from URL query string and multipart body
@@ -113,7 +111,7 @@ pub async fn process_export_request(
 
     // 2. From multipart body if provided
     if let Some(mp) = multipart {
-        if let Ok(body_val) = multipart_to_json(mp).await {
+        if let Ok(body_val) = multipart_to_json(mp, None).await {
             if let Some(obj) = body_val.as_object() {
                 for (k, v) in obj {
                     merged_map.insert(k.clone(), v.clone());
@@ -176,8 +174,7 @@ pub async fn process_export_request(
         }
     };
 
-    let mut is_deleted_at = true;
-    let params_map = body_json.as_object().cloned().unwrap_or_default();
+    let mut params_map = body_json.as_object().cloned().unwrap_or_default();
     let mut table_schema_get_params = table_schema.get.parameters.clone();
 
     // Required Params
@@ -190,145 +187,52 @@ pub async fn process_export_request(
         )));
     }
 
-    // Filters this endpoint would not apply: undeclared keys, plus `?filter=` and
-    // `col->*` wildcards, which only `GET /<route>` implements.
-    let mut ignored = crate::nocode::repositories::data_read_repo::undeclared_filter_keys(table_schema, &params_map);
-    ignored.retain(|k| k != "type" && k != "filename");
-    ignored.extend(
-        params_map
-            .iter()
-            .filter(|(k, v)| {
-                (k.as_str() == "filter" && v.as_str() != Some(""))
-                    || (k.contains("->") && !ignored.contains(k) && !table_schema_get_params.contains(k))
-            })
-            .map(|(k, _)| k.clone())
-            .collect::<Vec<_>>(),
-    );
+    // Paging and output options are not filters; everything else means what it means on GET.
+    for p in ["type", "filename", "page", "limit", "after", "count", "with_count", "redis"] {
+        params_map.remove(p);
+    }
+    let ignored = data_read_repo::undeclared_filter_keys(table_schema, &params_map);
     if let Some(message) = super::refuse_ignored_filters(table_schema, route, &ignored) {
         return HttpResponse::BadRequest().json(super::web_err(message));
     }
-
-    // Build AST Logic (shared with GET, adapted)
-    let mut order_col_ast = table_schema.get.order_by.join(", ");
-    let mut order_type_ast = "ASC".to_string();
-    let mut paramjoins_ast: Vec<ParamJoin> = Vec::new();
-
-    // `table_schema_get_params` has the `*` of required names stripped.
-    for p in &table_schema_get_params {
-        let v_opt = if p.contains("paramjoin") {
-            params_map.get(p).and_then(|vv| vv.as_str())
-        } else { None };
-        if let Some(v) = v_opt {
-             paramjoins_ast.push(ParamJoin { name: p.replace(".eq", ""), value: v.to_string() });
-        }
-        if p.contains("deleted_at") && params_map.contains_key(p) {
-             is_deleted_at = false;
-        }
+    if let Err(e) = super::refuse_hidden_columns(table_schema, &params_map, field_filter.as_deref()) {
+        return crate::error::ApiError::respond_message(&e);
     }
-
-    let mut filters: Vec<QF> = Vec::new();
-    for param in &table_schema_get_params {
-         if let Some(value) = params_map.get(param) {
-             let value_str = value.as_str().unwrap_or("").to_string();
-             match param.as_str() {
-                 "sort" => {
-                      if !value_str.is_empty() {
-                           let sanitized: String = value_str
-                                .chars()
-                                .filter(|c| c.is_alphanumeric() || *c == '.' || *c == ',' || *c == ' ' || *c == '_' || *c == '-')
-                                .collect();
-                           order_col_ast = sanitized;
-                      }
-                 }
-                 "ascending" => {
-                      order_type_ast = if value_str.eq_ignore_ascii_case("true") { "ASC".into() } else { "DESC".into() };
-                 }
-                 "limit" | "page" => {}
-                 p if p.contains("paramjoin") => {}
-                 "search" => {
-                      if !value_str.is_empty() {
-                           let mut ors: Vec<QF> = Vec::new();
-                           for column in table_schema.primary_key.columns.iter() {
-                                let col = if column.contains('.') { column.clone() } else { format!("{}.{}", table_schema.table, column) };
-                                ors.push(QF::ILike(col, format!("%{}%", value_str)));
-                           }
-                           for index in table_schema.indexes.iter() {
-                                for column in index.columns.iter() {
-                                     let col = if column.contains('.') { column.clone() } else { format!("{}.{}", table_schema.table, column) };
-                                     ors.push(QF::ILike(col, format!("%{}%", value_str)));
-                                }
-                           }
-                           if !ors.is_empty() { filters.push(QF::Or(ors)); }
-                      }
-                 }
-                 p if p.contains('|') => {
-                      if value_str.is_empty() { continue; }
-                      let mut ors: Vec<QF> = Vec::new();
-                      for part in p.split('|') {
-                           let (column, operator, val) = split_column_operator(part, &table_schema.table, &value_str);
-                           // Logic copied from export.rs
-                           let f = build_filter_clause(&column, &operator, &val, &value_str);
-                           ors.push(f);
-                      }
-                      if !ors.is_empty() { filters.push(QF::Or(ors)); }
-                 }
-                 _ => {
-                      if value_str.is_empty() { continue; }
-                      let (column, operator, val) = split_column_operator(param, &table_schema.table, &value_str);
-                      if operator == "is" {
-                           if value_str.eq_ignore_ascii_case("NULL") { filters.push(QF::IsNull(column)); }
-                           else if value_str.eq_ignore_ascii_case("NOT NULL") { filters.push(QF::IsNotNull(column)); }
-                           else { filters.push(QF::Eq(column, to_val(&val))); }
-                      } else {
-                           let f = build_filter_clause(&column, &operator, &val, &value_str);
-                           filters.push(f);
-                      }
-                 }
-             }
-         }
+    let visible = data_read_repo::searchable_for(table_schema, field_filter.as_deref());
+    let mut q = match data_read_repo::build_read_query(visible.as_ref().unwrap_or(table_schema), &params_map, state.db_type.as_str()) {
+        Ok(plan) => plan.query,
+        Err(e) => return HttpResponse::BadRequest().json(super::web_err(e)),
+    };
+    let list_path = format!("/{}", route);
+    let endpoints = [(req.path(), req.method().as_str()), (list_path.as_str(), "GET")];
+    if let Some(scope) = crate::nocode::row_scope::Scope::of(table_schema, caller.as_ref(), &endpoints) {
+        scope.restrict(table_schema, &mut q);
     }
-
-    if is_deleted_at {
-         filters.push(QF::IsNull(format!("{}.deleted_at", table_schema.table)));
+    q.with = match crate::nocode::report::source(table_schema, &params_map, caller.as_ref(), state.db_type.as_str()) {
+        Ok(with) => with,
+        Err(e) => return crate::error::ApiError::respond_message(&e),
+    };
+    let totals = crate::nocode::report::is_requested(&params_map);
+    if totals && let Err(e) = crate::nocode::report::check_fields(&params_map, field_filter.as_deref()) {
+        return crate::error::ApiError::respond_message(&e);
     }
-
-    // Project, Join, Group, Limit
-    let mut q = QQ::from(table_schema.table.clone()).select(table_schema.get.columns.clone());
-    if !filters.is_empty() { q = q.r#where(QF::And(filters)); }
-
-    // Order By
-    apply_order_by(&mut q, &order_col_ast, &order_type_ast, table_schema);
-
-    // JOINs
-    if !table_schema.get.join_tables.is_empty() {
-         for j in &table_schema.get.join_tables {
-             let mut logical = j.logical.clone();
-             for pj in &paramjoins_ast {
-                 let safe_val: String = pj.value.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
-                 logical = logical.replace(&pj.name, &safe_val);
-             }
-             if j.type_join.eq_ignore_ascii_case("left") {
-                 q = q.join_left_expr(j.table.clone(), QE::Raw(logical));
-             } else {
-                 q = q.join_inner_expr(j.table.clone(), QE::Raw(logical));
-             }
-         }
-    }
-
-     if !table_schema.get.column_groups.is_empty() {
-         q = q.group_by(table_schema.get.column_groups.clone());
-    }
-    if !table_schema.get.having.is_empty() {
-        let hv: Vec<QE> = table_schema.get.having.iter().cloned().map(QE::Raw).collect();
-        q = q.having_expr(hv);
-    }
-    q = q.limit(i_limit as u32);
+    q.limit = Some(i_limit as u32);
+    q.offset = None;
 
     // Execute
-    let rows = match data_export_repo::execute_export_query(state, &q, route).await {
-         Ok(r) => r,
-         Err(e) => return HttpResponse::InternalServerError().json(WebResponse { success: false, message: e, total_data: 0, data: Value::Null })
+    let mut rows = match data_export_repo::execute_export_query(state, &q, route).await {
+        Ok(r) => r,
+        Err(e) => return crate::error::ApiError::respond_message(&e),
     };
+    super::decrypt_rows(&state.encrypt_key, &decrypt_columns, &mut rows);
+    if let Some(allowed) = field_filter.as_ref().filter(|_| !totals) {
+        let mut data = Value::Array(rows);
+        crate::auth::retain_fields_on(allowed, &mut data);
+        rows = match data {
+            Value::Array(rows) => rows,
+            _ => Vec::new(),
+        };
+    }
 
     // Transform rows: flatten nested JSON and stringified JSON into tabular columns
     let (headers, data_rows) = flatten_records_for_export(&rows);
@@ -406,140 +310,6 @@ pub async fn process_export_request(
         .insert_header(header::ContentEncoding::Identity)
         .body(bytes)
 
-}
-
-// Helper function to keep main logic cleaner
-fn build_filter_clause(column: &str, operator: &str, val: &str, value_str: &str) -> QF {
-      match operator {
-        "=" => {
-            let val_trim = value_str.trim();
-            if val_trim.starts_with('[') && val_trim.ends_with(']') {
-                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(val_trim) {
-                    let vs = arr.into_iter().map(|x| json_val_to_qv(&x)).collect();
-                    QF::In(column.to_string(), vs)
-                } else { QF::Eq(column.to_string(), to_val(val)) }
-            } else if value_str.contains(',') {
-                let vs = value_str.split(',').map(|s| to_val(s.trim())).collect();
-                QF::In(column.to_string(), vs)
-            } else { QF::Eq(column.to_string(), to_val(val)) }
-        }
-        "<" => QF::Lt(column.to_string(), to_val(val)),
-        "<=" => QF::Lte(column.to_string(), to_val(val)),
-        ">" => QF::Gt(column.to_string(), to_val(val)),
-        ">=" => QF::Gte(column.to_string(), to_val(val)),
-        "like" => QF::ILike(column.to_string(), val.to_string()),
-        "nin" => {
-             let val_trim = value_str.trim();
-             if val_trim.starts_with('[') && val_trim.ends_with(']') {
-                  if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(val_trim) {
-                      let vs = arr.into_iter().map(|x| json_val_to_qv(&x)).collect();
-                      QF::NotIn(column.to_string(), vs)
-                  } else { QF::NotIn(column.to_string(), vec![to_val(val)]) }
-             } else if value_str.contains(',') {
-                  let vs = value_str.split(',').map(|s| to_val(s.trim())).collect();
-                  QF::NotIn(column.to_string(), vs)
-             } else { QF::NotIn(column.to_string(), vec![to_val(val)]) }
-        }
-        "between" => {
-            let val_trim = value_str.trim();
-             if val_trim.starts_with('[') && val_trim.ends_with(']') {
-                 if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(val_trim) {
-                     if arr.len() == 2 {
-                         QF::Between(column.to_string(), json_val_to_qv(&arr[0]), json_val_to_qv(&arr[1]))
-                     } else { QF::Eq(column.to_string(), to_val(val)) }
-                 } else { QF::Eq(column.to_string(), to_val(val)) }
-             } else if value_str.contains(',') {
-                 let mut parts = value_str.split(',').map(|s| s.trim().to_string());
-                 let a = parts.next().unwrap_or_default();
-                 let b = parts.next().unwrap_or_default();
-                 QF::Between(column.to_string(), to_val(&a), to_val(&b))
-             } else { QF::Eq(column.to_string(), to_val(val)) }
-        }
-        "is" => {
-             if val.eq_ignore_ascii_case("NULL") { QF::IsNull(column.to_string()) }
-             else if val.eq_ignore_ascii_case("NOT NULL") { QF::IsNotNull(column.to_string()) }
-             else { QF::Eq(column.to_string(), to_val(val)) }
-        }
-        _ => QF::Eq(column.to_string(), to_val(val)),
-    }
-}
-
-fn json_val_to_qv(v: &serde_json::Value) -> QV {
-    match v {
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() { QV::I64(i) }
-            else if let Some(f) = n.as_f64() { QV::F64(f) } else { QV::Str(n.to_string()) }
-        }
-        serde_json::Value::Bool(b) => QV::Bool(*b),
-        serde_json::Value::String(s) => QV::Str(s.clone()),
-        serde_json::Value::Null => QV::Null,
-        other => QV::Str(other.to_string()),
-    }
-}
-
-
-fn apply_order_by(q: &mut QQ, order_col_ast: &str, order_type_ast: &str, table_schema: &TableSchema) {
-    let mut allowed_unqualified: HashSet<String> = HashSet::new();
-    for c in table_schema.get.columns.iter() {
-        let s = c.trim();
-        if let Some((left, _right_alias_lc)) = s.to_lowercase().split_once(" as ") {
-             if let Some((_l, alias_actual)) = s.split_once(" as ").or(s.split_once(" AS ")) {
-                 allowed_unqualified.insert(alias_actual.trim().to_string());
-             }
-             let left_orig = &s[..left.len()];
-             let base = left_orig.rsplit('.').next().unwrap_or(left_orig).trim();
-             if !base.is_empty() { allowed_unqualified.insert(base.to_string()); }
-        } else {
-             let base = s.rsplit('.').next().unwrap_or(s).trim();
-             if !base.is_empty() { allowed_unqualified.insert(base.to_string()); }
-        }
-    }
-    for idx in table_schema.indexes.iter() {
-         for c in idx.columns.iter() {
-             let base = c.rsplit('.').next().unwrap_or(c).trim();
-             if !base.is_empty() { allowed_unqualified.insert(base.to_string()); }
-         }
-    }
-    for j in table_schema.get.join_tables.iter() {
-         for c in j.columns.iter() {
-             let base = c.rsplit('.').next().unwrap_or(c).trim();
-             if !base.is_empty() { allowed_unqualified.insert(base.to_string()); }
-         }
-    }
-
-    let global_asc = order_type_ast.eq_ignore_ascii_case("ASC");
-    let mut any_order = false;
-    for token in order_col_ast.split(',') {
-        let raw = token.trim();
-        if raw.is_empty() { continue; }
-        let mut col_str = raw;
-        let mut asc_opt: Option<bool> = None;
-        if let Some(stripped) = raw.strip_prefix('-') {
-             col_str = stripped.trim();
-             asc_opt = Some(false);
-        } else if let Some((name, dir)) = raw.rsplit_once(' ') {
-             let d = dir.trim().to_ascii_lowercase();
-             if d == "asc" || d == "desc" {
-                 col_str = name.trim();
-                 asc_opt = Some(d == "asc");
-             }
-        }
-        let unqualified = col_str.rsplit('.').next().unwrap_or(col_str).trim();
-        if !allowed_unqualified.contains(unqualified) { continue; }
-        let asc = asc_opt.unwrap_or(global_asc);
-        q.sort.push(crate::storage::ast::Sort { field: col_str.to_string(), asc });
-        any_order = true;
-    }
-    if !any_order {
-         for col in table_schema.get.order_by.iter() {
-             let col_trim = col.trim();
-             if col_trim.is_empty() { continue; }
-             let unqualified = col_trim.rsplit('.').next().unwrap_or(col_trim);
-             if allowed_unqualified.contains(unqualified) || allowed_unqualified.contains(col_trim) {
-                 q.sort.push(crate::storage::ast::Sort { field: col_trim.to_string(), asc: global_asc });
-             }
-         }
-    }
 }
 
 pub fn write_csv(headers: &[String], rows: &[Vec<String>]) -> Result<Vec<u8>, anyhow::Error> {

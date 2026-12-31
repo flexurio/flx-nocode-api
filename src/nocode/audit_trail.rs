@@ -165,7 +165,7 @@ fn now_iso() -> String {
 pub fn extract_change_reason(req: &HttpRequest) -> Option<String> {
     req.headers()
         .get(CHANGE_REASON_HEADER)
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -188,8 +188,14 @@ pub fn extract_signature_token(req: &HttpRequest) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Audit-relevant request headers (`X-Change-Reason`, `x-request-id`,
-/// `X-Signature-Token`) to carry on a queued `WriteJob` so the consumer
+/// Version of the `If-Match` header, without quotes.
+pub fn extract_if_match(req: &HttpRequest) -> Option<String> {
+    let v = req.headers().get("if-match")?.to_str().ok()?.trim();
+    Some(v.trim_start_matches("W/").trim_matches('"').to_string()).filter(|v| !v.is_empty())
+}
+
+/// Request headers that change what a write does (`X-Change-Reason`, `x-request-id`,
+/// `X-Signature-Token`, `If-Match`, `Idempotency-Key`) to carry on a queued `WriteJob` so the consumer
 /// replays them on its synthetic request.
 pub fn forwarded_headers(req: &HttpRequest) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -201,6 +207,13 @@ pub fn forwarded_headers(req: &HttpRequest) -> Vec<(String, String)> {
     }
     if let Some(sig_tok) = extract_signature_token(req) {
         out.push((SIGNATURE_TOKEN_HEADER.to_string(), sig_tok));
+    }
+    if let Some(version) = extract_if_match(req) {
+        out.push(("if-match".to_string(), version));
+    }
+    let key = req.headers().get(crate::nocode::idempotency::HEADER).and_then(|v| v.to_str().ok());
+    if let Some(key) = key {
+        out.push((crate::nocode::idempotency::HEADER.to_string(), key.to_string()));
     }
     out
 }
@@ -904,7 +917,7 @@ pub async fn precheck_reason_for_queue(
     } else {
         schema.primary_key.columns.clone()
     };
-    let parts = crate::nocode::pk_utils::parse_pk_values(id_raw);
+    let parts = crate::nocode::pk_utils::parse_pk_values(id_raw, pk_cols.len());
     if parts.len() != pk_cols.len() {
         return Ok(());
     }

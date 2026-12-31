@@ -12,7 +12,7 @@ pub async fn execute_export_query(
     route: &str,
 ) -> Result<Vec<Value>, String> {
     // Preview for debug log
-    if *crate::ISDEBUG && state.db_type != crate::model::DbType::Mongodb {
+    if *crate::ISDEBUG {
         let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
         let (s_sql_dbg, params_dbg) = ds.preview_sql(query);
         log_output("QUERY", "EXPORT(AST)", route, s_sql_dbg.clone(), true);
@@ -21,6 +21,6 @@ pub async fn execute_export_query(
 
     match state.store.query(query).await {
         Ok(res) => Ok(res),
-        Err(e) => Err(format!("Error EXPORT(AST) query: {}", e)),
+        Err(e) => Err(format!("Error executing database export query: {}", e)),
     }
 }

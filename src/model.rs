@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 use crate::auth::ClaimsConverter;
 
@@ -10,7 +9,6 @@ pub enum DbType {
     Postgres,
     Sqlite,
     Mssql,
-    Mongodb,
 }
 
 impl DbType {
@@ -20,14 +18,9 @@ impl DbType {
             DbType::Postgres => "postgres",
             DbType::Sqlite => "sqlite",
             DbType::Mssql => "mssql",
-            DbType::Mongodb => "mongodb",
         }
     }
     
-    #[allow(dead_code)]
-    pub fn is_sql(&self) -> bool {
-        !matches!(self, DbType::Mongodb)
-    }
 }
 
 impl std::fmt::Display for DbType {
@@ -37,16 +30,45 @@ impl std::fmt::Display for DbType {
 }
 
 
+/// `route_publics` entry: `"news"` (read only) or
+/// `{ "route": "contact", "methods": ["GET", "POST"] }`.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum PublicRoute {
+    ReadOnly(String),
+    Methods { route: String, methods: Vec<String> },
+}
+
+impl PublicRoute {
+    pub fn route(&self) -> &str {
+        match self {
+            PublicRoute::ReadOnly(route) | PublicRoute::Methods { route, .. } => route,
+        }
+    }
+
+    pub fn allows(&self, method: &str) -> bool {
+        // HEAD is a GET without the body.
+        let method = if method.eq_ignore_ascii_case("HEAD") { "GET" } else { method };
+        match self {
+            PublicRoute::ReadOnly(_) => method.eq_ignore_ascii_case("GET"),
+            PublicRoute::Methods { methods, .. } => methods.iter().any(|m| m.trim().eq_ignore_ascii_case(method)),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     #[serde(default)]
     pub routes: Vec<String>,
     #[serde(default)]
-    pub route_publics: HashSet<String>,
+    pub route_publics: Vec<PublicRoute>,
     #[serde(default)]
     pub converter_token: ClaimsConverter,
     #[serde(default)]
     pub schedules: Vec<ScheduleDef>,
+    /// OpenID Connect providers whose tokens are accepted.
+    #[serde(default)]
+    pub oidc: Vec<crate::oidc::Provider>,
 }
 
 pub struct ParamJoin {
@@ -117,6 +139,10 @@ pub struct DetailSchema {
     /// When `false`, missing child rows are left untouched.
     #[serde(default)]
     pub delete_missing: Option<bool>,
+    /// Lines cannot be added, changed or deleted while the parent is locked by `locked_when`
+    /// (default: true). List `field` in the rule's `except_columns` to exempt one rule.
+    #[serde(default)]
+    pub lock_with_parent: Option<bool>,
     /// Cascade delete detail records when parent header is deleted (default: true)
     #[serde(default)]
     pub cascade_delete: Option<bool>,
@@ -129,9 +155,12 @@ pub struct Webhook {
     #[serde(default)]
     pub event: String,
     pub url: String,
-    /// Extra HTTP headers (e.g. a shared secret) sent with every delivery.
+    /// Extra HTTP headers sent with every delivery.
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// Environment variable with the signing secret (default: `WEBHOOK_SECRET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<String>,
 }
 
 fn default_schedule_timezone() -> String {
@@ -188,13 +217,13 @@ pub struct ScheduleDef {
 /// Single action inside a [`ScheduleDef`].
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ScheduleAction {
-    /// `"update"` | `"webhook"` | `"insert"` | `"sql"`
+    /// `"update"` | `"delete"` | `"insert"` | `"create_via_route"` | `"webhook"` | `"email"` | `"sql"`
     #[serde(default, rename = "type")]
     pub action_type: String,
     /// Target table (used by `update`, `insert`, and optional entity override for `webhook`).
     #[serde(default, alias = "target_table", alias = "entity")]
     pub table: String,
-    /// Equality filter map for `update` (e.g. `{ "id": "{row.id}" }`).
+    /// Equality filter map for `update` and `delete` (e.g. `{ "id": "{row.id}" }`).
     #[serde(default, rename = "where", alias = "filter")]
     pub r#where: Option<serde_json::Map<String, serde_json::Value>>,
     /// Column assignments for `update` (e.g. `{ "status": "OVERDUE" }`).
@@ -212,6 +241,18 @@ pub struct ScheduleAction {
     /// Optional extra HTTP headers when `url` is specified directly.
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+    /// Environment variable with the signing secret of `url`.
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    /// Route whose POST pipeline creates the record (`create_via_route`).
+    #[serde(default)]
+    pub route: Option<String>,
+    /// Request body for `route`, or the payload of a `webhook` with `url`.
+    #[serde(default)]
+    pub body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `to`, `cc`, `subject` and `text`, `html` or `template` of an `email`.
+    #[serde(flatten)]
+    pub email: crate::nocode::message::EmailDef,
     /// Parameterized SQL statement for `type: "sql"`.
     #[serde(default)]
     pub statement: Option<String>,
@@ -250,7 +291,7 @@ pub struct TriggerCondition {
     /// Target value that triggers the action (e.g. "SHIPPED")
     #[serde(default)]
     pub to: Option<serde_json::Value>,
-    /// Optional boolean expression or formula (e.g. "total_net > 0")
+    /// Condition in the expression language (e.g. "total > 0 and old.total == 0"), see `nocode::expr`
     #[serde(default)]
     pub expression: Option<String>,
 }
@@ -259,7 +300,8 @@ pub struct TriggerCondition {
 pub struct TriggerAction {
     #[serde(default)]
     pub name: Option<String>,
-    /// Action type: "iterate_detail", "update", "insert", "insert_batch", "create_via_route", "sql"
+    /// Action type: "iterate_detail", "update", "insert", "insert_batch", "create_via_route", "update_via_route",
+    /// "delete", "delete_via_route", "email", "webhook", "sql"
     #[serde(default, rename = "type")]
     pub action_type: String,
     /// Target table
@@ -310,18 +352,35 @@ pub struct TriggerAction {
     /// Whether lookup is optional (if false/omitted, failure returns error and aborts tx)
     #[serde(default)]
     pub optional: Option<bool>,
-    /// Route whose POST pipeline creates the record (for type "create_via_route")
+    /// Route whose pipeline is used (for the types "*_via_route")
     #[serde(default)]
     pub route: Option<String>,
-    /// Request body template for `route`, may contain `details[]` arrays
+    /// Key of the record (for types "update_via_route" and "delete_via_route"), e.g. "{parent.po_id}"
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Request body template for `route`, may contain `details[]` arrays; payload of a "webhook"
     #[serde(default)]
     pub body: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Also apply the caller's rules.json access / allowed_fields for `POST /<route>`
+    /// Also apply the caller's rules.json access / allowed_fields for `POST /<route>` (or `PUT`)
     #[serde(default)]
     pub as_caller: Option<bool>,
     /// Columns written back to the triggering record (e.g. { "capa_no": "{capa.id}" })
     #[serde(default)]
     pub then_set_parent: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Target of a "webhook"; tokens may follow the host
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Environment variable with the signing secret of `url`
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    /// Event name in the payload of a "webhook" (default: the trigger's name)
+    #[serde(default)]
+    pub event: Option<String>,
+    /// `to`, `cc`, `subject` and `text`, `html` or `template` of an "email"
+    #[serde(flatten)]
+    pub email: crate::nocode::message::EmailDef,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
@@ -382,6 +441,9 @@ pub struct RequireSignature {
     /// When empty, any non-empty meaning in the verified token is accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_meanings: Vec<String>,
+    /// Refuse tokens that were not issued for this record and target state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind_record: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
@@ -424,6 +486,9 @@ pub struct StateTransition {
     /// Accepts an object or `true` (header only, no column).
     #[serde(default, deserialize_with = "de_require_reason", skip_serializing_if = "Option::is_none")]
     pub require_reason: Option<RequireReason>,
+    /// People who must agree before the record moves (see `nocode::approval`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::nocode::approval::Approval>,
 }
 
 /// `state_machine.transitions[].require_reason`.
@@ -549,6 +614,14 @@ fn ser_locked_when<S: serde::Serializer>(rules: &[LockedWhen], s: S) -> Result<S
 pub struct TableSchema {
     #[serde(default)]
     pub table: String,
+    /// Name shown to people (`GET /meta`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Free-form hints for the client (menu group, icon, ...), passed on by `GET /meta`.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub ui: serde_json::Value,
     #[serde(default)]
     pub primary_key: PrimaryKey,
     #[serde(default)]
@@ -612,6 +685,15 @@ pub struct TableSchema {
     /// the response then holds rows the client asked to filter out.
     #[serde(default = "default_true")]
     pub strict_filters: bool,
+    /// Rows a caller may read and write, from the claims of its token.
+    #[serde(default)]
+    pub row_scope: Option<crate::nocode::row_scope::RowScopeDef>,
+    /// A query instead of a table: the route is a read-only report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::nocode::report::ReportDef>,
+    /// Conditions every saved record meets.
+    #[serde(default)]
+    pub validations: Vec<crate::nocode::computed::Validation>,
     /// Allow-list of filterable column identities (`table.col`, `table.col->path`,
     /// `table.col->*`) derived from `get.parameters`. Computed once per schema on
     /// first use instead of on every GET request.
@@ -623,6 +705,9 @@ pub struct TableSchema {
 impl Default for TableSchema {
     fn default() -> Self {
         TableSchema {
+            label: String::new(),
+            description: String::new(),
+            ui: serde_json::Value::Null,
             table: "".to_string(),
             primary_key: PrimaryKey { columns: vec![] },
             columns: vec![],
@@ -635,6 +720,7 @@ impl Default for TableSchema {
                 ttl: 0,
             },
             get: OperationGet {
+                aggregate: None,
                 enable_method: false,
                 columns: vec![],
                 parameters: vec![],
@@ -693,6 +779,9 @@ impl Default for TableSchema {
             schedules: vec![],
             http_cache_secs: 0,
             strict_filters: true,
+            row_scope: None,
+            report: None,
+            validations: vec![],
             declared_cols: std::sync::OnceLock::new(),
         }
     }
@@ -708,6 +797,15 @@ pub struct PrimaryKey {
 pub struct Column {
     #[serde(default)]
     pub name: String,
+    /// Name shown to people (`GET /meta`); derived from `name` when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The column holds a file: its key, with the content in the file store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<crate::files::FileRule>,
+    /// Free-form hints for the client (`widget`, `help`, `group`, ...), passed on by `GET /meta`.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub ui: serde_json::Value,
     #[serde(default)]
     pub auto_increment: bool,
     #[serde(default)]
@@ -726,8 +824,13 @@ pub struct Column {
     /// Empty (the default) is treated as "data". Ignored when `function_endpoint` is empty.
     #[serde(default)]
     pub function_endpoint_path: String,
+    /// Store the value encrypted (AES-256-GCM, `ENCRYPT_KEY`). Reads return the
+    /// ciphertext except to callers holding one of `decrypt_roles`.
     #[serde(default)]
     pub encrypt: bool,
+    /// Roles that read the plaintext of an encrypted column (`*` = any authenticated caller).
+    #[serde(default)]
+    pub decrypt_roles: Vec<String>,
     #[serde(default)]
     pub collate: String,
     /// Column default for DDL. Entity files may spell this `default` or `default_value`.
@@ -735,6 +838,12 @@ pub struct Column {
     /// absent from the body the column is omitted from the INSERT so the DB default applies.
     #[serde(default, alias = "default_value")]
     pub default: Option<String>,
+    /// Expression that gives the value of the column; see [`crate::nocode::computed`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub compute: String,
+    /// Condition under which the column must have a value.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub required_when: String,
     /// Declarative validation rules written directly on the column object:
     /// `enum` (alias `values`), `pattern`, `min`, `max`, `min_length`, `max_length`,
     /// `email`, `url`, `message`. See `nocode::field_rules::validate_field`.
@@ -830,7 +939,9 @@ pub struct OperationGet {
     /// Static WHERE fragments. Entity files may spell this `where_clause` or `where_clauses`.
     #[serde(default, alias = "where_clauses")]
     pub where_clause: Vec<String>,
-    
+    /// Columns for `?group_by=` and `?agg=`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<crate::nocode::report::AggregateDef>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -967,23 +1078,12 @@ mod tests {
         assert_eq!(DbType::Postgres.as_str(), "postgres");
         assert_eq!(DbType::Sqlite.as_str(), "sqlite");
         assert_eq!(DbType::Mssql.as_str(), "mssql");
-        assert_eq!(DbType::Mongodb.as_str(), "mongodb");
-    }
-
-    #[test]
-    fn test_db_type_is_sql_returns_false_for_mongodb() {
-        assert!(DbType::Mysql.is_sql());
-        assert!(DbType::Postgres.is_sql());
-        assert!(DbType::Sqlite.is_sql());
-        assert!(DbType::Mssql.is_sql());
-        assert!(!DbType::Mongodb.is_sql(), "MongoDB should not be SQL");
     }
 
     #[test]
     fn test_db_type_display() {
         assert_eq!(format!("{}", DbType::Mysql), "mysql");
         assert_eq!(format!("{}", DbType::Postgres), "postgres");
-        assert_eq!(format!("{}", DbType::Mongodb), "mongodb");
     }
 
     #[test]
@@ -993,7 +1093,6 @@ mod tests {
             (DbType::Postgres, "\"postgres\""),
             (DbType::Sqlite, "\"sqlite\""),
             (DbType::Mssql, "\"mssql\""),
-            (DbType::Mongodb, "\"mongodb\""),
         ] {
             let serialized = serde_json::to_string(&variant).unwrap();
             assert_eq!(serialized, expected);
@@ -1006,7 +1105,7 @@ mod tests {
     fn test_db_type_equality() {
         assert_eq!(DbType::Mysql, DbType::Mysql);
         assert_ne!(DbType::Mysql, DbType::Postgres);
-        assert_ne!(DbType::Sqlite, DbType::Mongodb);
+        assert_ne!(DbType::Sqlite, DbType::Mssql);
     }
 
     // --- TableSchema default ---

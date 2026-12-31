@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
 
 use crate::database::state::DbRepository;
 use crate::log::log_output;
@@ -90,7 +89,11 @@ pub async fn initialize_database(cpu: usize) -> anyhow::Result<DbInitialization>
         "postgres" => crate::model::DbType::Postgres,
         "sqlite" => crate::model::DbType::Sqlite,
         "mssql" => crate::model::DbType::Mssql,
-        "mongodb" => crate::model::DbType::Mongodb,
+        "mongodb" => {
+            return Err(anyhow::anyhow!(
+                "DB_TYPE=mongodb is no longer supported (removed in 0.7.0); use postgres, mysql, mssql or sqlite"
+            ));
+        }
         _ => {
             eprintln!("Unsupported DB_TYPE: {}", db_type_str);
             return Err(anyhow::anyhow!("Unsupported DB_TYPE: {}", db_type_str));
@@ -240,7 +243,7 @@ pub async fn initialize_database(cpu: usize) -> anyhow::Result<DbInitialization>
                         anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e)
                     })?;
 
-                Arc::new(PostgresRepo { pool })
+                Arc::new(PostgresRepo::new(pool))
             }
         }
         crate::model::DbType::Sqlite => {
@@ -382,34 +385,6 @@ pub async fn initialize_database(cpu: usize) -> anyhow::Result<DbInitialization>
                 }
             }
         }
-        #[cfg(feature = "mongodb")]
-        crate::model::DbType::Mongodb => {
-            struct DummyRepo;
-
-            #[async_trait::async_trait]
-            impl DbRepository for DummyRepo {
-                async fn query(&self, _sql: &str) -> anyhow::Result<Vec<Value>, anyhow::Error> {
-                    Ok(vec![])
-                }
-                 async fn query_with_params(
-                    &self,
-                    _sql: &str,
-                    _params: Vec<crate::database::state::DbParam>,
-                ) -> anyhow::Result<Vec<Value>, anyhow::Error> {
-                     Ok(vec![])
-                }
-
-                async fn begin_transaction(
-                    &self,
-                ) -> anyhow::Result<Box<dyn crate::database::state::DbTransaction>, anyhow::Error>
-                {
-                    Err(anyhow::anyhow!("Transactions not supported for DummyRepo"))
-                }
-            }
-
-            Arc::new(DummyRepo)
-        }
-
     };
 
     // Client-side timeout + duration metrics for every statement (see timeout.rs).

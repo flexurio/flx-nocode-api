@@ -1,6 +1,6 @@
 use actix_web::web;
 use crate::AppState;
-use crate::model::{TableSchema, DbType};
+use crate::model::TableSchema;
 use crate::storage::sql_store::SqlStore;
 use crate::storage::ast::{Query as Q, Filter as F, Val as V, Expr as E};
 use crate::helpers::split_column_operator;
@@ -22,10 +22,6 @@ pub async fn perform_trace_execution(
     route: &str,
     parameters: &Value,
 ) -> Result<String, String> {
-    if state.db_type == DbType::Mongodb {
-        return Err("TRACE insert-select upsert is not supported for MongoDB yet".to_string());
-    }
-
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
     let mut q = Q::from(table_schema.table.clone());
 

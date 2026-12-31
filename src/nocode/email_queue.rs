@@ -237,7 +237,7 @@ struct FailedEmailRecord {
 /// `SMTP_PASS`, `SMTP_TLS` = "starttls" (default) | "tls" | "none".
 fn build_smtp_transport() -> Result<SmtpTransport> {
     let host = std::env::var("SMTP_HOST")
-        .map_err(|_| anyhow!("SMTP_HOST not set; cannot start email consumer"))?;
+        .map_err(|_| anyhow!("SMTP_HOST is not set; e-mails cannot be sent"))?;
     let port: u16 = std::env::var("SMTP_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -345,6 +345,13 @@ async fn send_with_retry(transport: &SmtpTransport, job: &EmailJob, retry_max: u
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow!("email send failed")))
+}
+
+/// Send one message now (the outbox worker, which does its own retries). SMTP settings are read once.
+pub async fn deliver(job: &EmailJob) -> Result<()> {
+    static TRANSPORT: once_cell::sync::OnceCell<SmtpTransport> = once_cell::sync::OnceCell::new();
+    let transport = TRANSPORT.get_or_try_init(build_smtp_transport)?;
+    send_with_retry(transport, job, 0).await
 }
 
 /// Push a permanently-failed email job to the dead-letter queue.

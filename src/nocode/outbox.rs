@@ -1,9 +1,10 @@
-//! Transactional outbox for webhooks.
+//! Transactional outbox for webhooks and e-mails.
 //!
-//! A write that matches an entity's `webhooks[]` inserts one row into
+//! A write that matches an entity's `webhooks[]`, or an action of type `webhook` or `email`,
+//! inserts one row into
 //! `flx_outbox` **inside the same database transaction** as the business
 //! change, so the event exists if and only if the change was committed. A
-//! background worker then delivers pending rows over HTTP with exponential
+//! background worker then delivers pending rows over HTTP or SMTP with exponential
 //! backoff. The request that caused the change never waits for a third party.
 //!
 //! Claiming is done with a conditional `UPDATE … WHERE status = 'pending'`
@@ -12,12 +13,13 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{Map, Value, json};
 
 use crate::database::state::AppState;
 use crate::log::log_output;
 use crate::metrics::METRICS;
 use crate::model::{Column, PrimaryKey, TableSchema, Webhook};
+use crate::nocode::email_queue::EmailJob;
 use crate::storage::ast::{Filter as QF, Query as QQ, Val as QV};
 use crate::storage::traits::TxStore;
 
@@ -70,6 +72,66 @@ pub fn matching<'a>(schema: &'a TableSchema, event: &str) -> Vec<&'a Webhook> {
         .collect()
 }
 
+/// Reserved key in `headers`: the environment variable that holds the signing secret.
+const SECRET_KEY: &str = "$secret_env";
+
+/// What happened, as the receiver of a webhook sees it.
+#[derive(Clone, Copy)]
+pub struct Event<'a> {
+    pub route: &'a str,
+    pub table: &'a str,
+    pub event: &'a str,
+    pub id: &'a str,
+    pub actor_id: Option<&'a str>,
+    pub record: &'a Map<String, Value>,
+    pub old_record: Option<&'a Map<String, Value>>,
+}
+
+impl Event<'_> {
+    fn payload(&self) -> Value {
+        let shown = |m: &Map<String, Value>| {
+            let mut m = m.clone();
+            if self.table == "flx_users" {
+                m.remove("password");
+            }
+            Value::Object(m)
+        };
+        json!({
+            "event": self.event,
+            "entity": self.route,
+            "table": self.table,
+            "id": self.id,
+            "actor_id": self.actor_id,
+            "at": now_iso(),
+            "record": shown(self.record),
+            "old_record": self.old_record.map(shown),
+        })
+    }
+}
+
+/// Where a webhook goes.
+pub struct Target<'a> {
+    pub url: &'a str,
+    pub headers: &'a std::collections::BTreeMap<String, String>,
+    pub secret_env: Option<&'a str>,
+}
+
+async fn put(tx: &mut (dyn TxStore + '_), kind: &str, entity: &str, event: &str, target: &str, headers: Value, payload: String) -> anyhow::Result<()> {
+    let doc = json!({
+        "kind": kind,
+        "entity": entity,
+        "event": event.chars().take(30).collect::<String>(),
+        "target": target,
+        "headers": headers.to_string(),
+        "payload": payload,
+        "status": "pending",
+        "attempts": 0,
+        "next_attempt_at": now_iso(),
+    });
+    tx.insert(TABLE, doc).await?;
+    Ok(())
+}
+
 /// Insert one outbox row per matching webhook, inside `tx`.
 #[allow(clippy::too_many_arguments)]
 pub async fn enqueue_in_tx(
@@ -79,100 +141,78 @@ pub async fn enqueue_in_tx(
     event: &str,
     id: &str,
     actor_id: Option<&str>,
-    record: &serde_json::Map<String, Value>,
-    old_record: Option<&serde_json::Map<String, Value>>,
+    record: &Map<String, Value>,
+    old_record: Option<&Map<String, Value>>,
 ) -> anyhow::Result<usize> {
     let hooks = matching(schema, event);
-    if hooks.is_empty() {
-        return Ok(0);
+    let event = Event { route, table: &schema.table, event, id, actor_id, record, old_record };
+    for hook in &hooks {
+        let target = Target { url: &hook.url, headers: &hook.headers, secret_env: hook.secret_env.as_deref() };
+        enqueue_direct_in_tx(&mut *tx, &event, &target, None).await?;
     }
-    let payload = json!({
-        "event": event,
-        "entity": route,
-        "table": schema.table,
-        "id": id,
-        "actor_id": actor_id,
-        "at": now_iso(),
-        "record": Value::Object(record.clone()),
-        "old_record": old_record.map(|m| Value::Object(m.clone())),
-    })
-    .to_string();
-    let mut n = 0;
-    for hook in hooks {
-        let doc = json!({
-            "kind": "webhook",
-            "entity": route,
-            "event": event,
-            "target": hook.url,
-            "headers": serde_json::to_string(&hook.headers).unwrap_or_else(|_| "{}".into()),
-            "payload": payload,
-            "status": "pending",
-            "attempts": 0,
-            "next_attempt_at": now_iso(),
-        });
-        tx.insert(TABLE, doc).await?;
-        n += 1;
-    }
-    Ok(n)
+    Ok(hooks.len())
 }
 
-/// Insert a single outbox row for an explicit webhook URL inside `tx` (used by
-/// scheduled actions that declare `url` directly instead of matching entity
-/// `webhooks[]`).
-#[allow(clippy::too_many_arguments)]
-pub async fn enqueue_direct_in_tx(
-    tx: &mut (dyn TxStore + '_),
-    route: &str,
-    table: &str,
-    event: &str,
-    url: &str,
-    headers: &std::collections::BTreeMap<String, String>,
-    id: &str,
-    actor_id: Option<&str>,
-    record: &serde_json::Map<String, Value>,
-    old_record: Option<&serde_json::Map<String, Value>>,
-) -> anyhow::Result<usize> {
-    if url.trim().is_empty() {
-        return Ok(0);
+/// Insert a single outbox row for an explicit URL inside `tx` (actions that declare `url`).
+/// `body` replaces the standard payload.
+pub async fn enqueue_direct_in_tx(tx: &mut (dyn TxStore + '_), event: &Event<'_>, target: &Target<'_>, body: Option<Value>) -> anyhow::Result<()> {
+    let mut headers = json!(target.headers);
+    if let Some(name) = target.secret_env.map(str::trim).filter(|n| !n.is_empty()) {
+        headers[SECRET_KEY] = name.into();
     }
-    let payload = json!({
-        "event": event,
-        "entity": route,
-        "table": table,
-        "id": id,
-        "actor_id": actor_id,
-        "at": now_iso(),
-        "record": Value::Object(record.clone()),
-        "old_record": old_record.map(|m| Value::Object(m.clone())),
-    })
-    .to_string();
-    let doc = json!({
-        "kind": "webhook",
-        "entity": route,
-        "event": event,
-        "target": url.trim(),
-        "headers": serde_json::to_string(headers).unwrap_or_else(|_| "{}".into()),
-        "payload": payload,
-        "status": "pending",
-        "attempts": 0,
-        "next_attempt_at": now_iso(),
-    });
-    tx.insert(TABLE, doc).await?;
-    Ok(1)
+    let payload = body.unwrap_or_else(|| event.payload()).to_string();
+    put(tx, "webhook", event.route, event.event, target.url.trim(), headers, payload).await
+}
+
+/// Insert an e-mail into the outbox inside `tx`; the worker hands it to the SMTP server.
+pub async fn enqueue_email_in_tx(tx: &mut (dyn TxStore + '_), entity: &str, event: &str, job: &EmailJob) -> anyhow::Result<()> {
+    let target: String = job.to.join(", ").chars().take(500).collect();
+    put(tx, "email", entity, event, &target, json!({}), serde_json::to_string(job)?).await
 }
 
 fn backoff_secs(attempt: i64) -> i64 {
     (2i64.pow(attempt.clamp(0, 12) as u32) * 5).min(3600)
 }
 
-async fn deliver(client: &reqwest::Client, target: &str, headers: &str, payload: &str) -> Result<(), String> {
-    let mut req = client.post(target).header("Content-Type", "application/json").header("User-Agent", "flexurio-webhook");
-    if let Ok(Value::Object(h)) = serde_json::from_str::<Value>(headers) {
+/// `t=<unix time>,v1=<hex HMAC-SHA256 of "<t>.<body>">`. The time lets the receiver refuse a
+/// recorded request that is sent again.
+pub fn signature(secret: &str, at: i64, payload: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes keys of any length");
+    mac.update(format!("{}.{}", at, payload).as_bytes());
+    let hex: String = mac.finalize().into_bytes().iter().map(|b| format!("{:02x}", b)).collect();
+    format!("t={},v1={}", at, hex)
+}
+
+async fn deliver(client: &reqwest::Client, id: i64, row: &Value) -> Result<(), String> {
+    let text = |name: &str| row.get(name).and_then(Value::as_str).unwrap_or("");
+    let payload = text("payload");
+    if text("kind") == "email" {
+        let job: EmailJob = serde_json::from_str(payload).map_err(|e| format!("invalid e-mail: {}", e))?;
+        return crate::nocode::email_queue::deliver(&job).await.map_err(|e| e.to_string());
+    }
+    let mut req = client
+        .post(text("target"))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "flexurio-webhook")
+        .header("X-Flx-Event", text("event"))
+        .header("X-Flx-Delivery", id.to_string());
+    let mut secret_env = None;
+    if let Ok(Value::Object(h)) = serde_json::from_str::<Value>(text("headers")) {
         for (k, v) in h {
-            if let Some(vs) = v.as_str() {
-                req = req.header(k, vs);
+            match v {
+                Value::String(name) if k == SECRET_KEY => secret_env = Some(name),
+                Value::String(v) => req = req.header(k, v),
+                _ => {}
             }
         }
+    }
+    let secret = match &secret_env {
+        Some(name) => Some(std::env::var(name).ok().filter(|s| !s.is_empty()).ok_or_else(|| format!("environment variable {} is not set", name))?),
+        None => std::env::var("WEBHOOK_SECRET").ok().filter(|s| !s.is_empty()),
+    };
+    if let Some(secret) = secret {
+        req = req.header("X-Flx-Signature", signature(&secret, chrono::Utc::now().timestamp(), payload));
     }
     let res = req.body(payload.to_string()).send().await.map_err(|e| e.to_string())?;
     if res.status().is_success() {
@@ -182,27 +222,42 @@ async fn deliver(client: &reqwest::Client, target: &str, headers: &str, payload:
     }
 }
 
-/// Deliver one claimed row and record the result.
-async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, max_attempts: i64) {
+/// Rows to deliver now: pending ones, and `sending` ones whose lease ran out because the
+/// worker that claimed them died.
+fn due_filter(now: &str) -> QF {
+    QF::And(vec![
+        QF::Or(vec![
+            QF::Eq("status".into(), QV::Str("pending".into())),
+            QF::Eq("status".into(), QV::Str("sending".into())),
+        ]),
+        QF::Lte("next_attempt_at".into(), QV::Str(now.into())),
+    ])
+}
+
+/// Deliver one row, if this worker wins the claim, and record the result. The claim holds
+/// for `lease_secs`; after that another worker may take the row over.
+async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, max_attempts: i64, lease_secs: i64) {
     let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let attempts = row.get("attempts").and_then(|v| v.as_i64()).unwrap_or(0);
     let target = row.get("target").and_then(|v| v.as_str()).unwrap_or("");
-    let headers = row.get("headers").and_then(|v| v.as_str()).unwrap_or("{}");
-    let payload = row.get("payload").and_then(|v| v.as_str()).unwrap_or("{}");
 
     // Claim: only one worker/replica wins the conditional update.
     let claimed = match state.store.begin_tx().await {
         Ok(mut tx) => {
+            let lease_end = chrono::Utc::now() + chrono::Duration::seconds(lease_secs);
             let n = tx
                 .update(
                     TABLE,
-                    Some(QF::And(vec![QF::Eq("id".into(), QV::I64(id)), QF::Eq("status".into(), QV::Str("pending".into()))])),
-                    json!({ "status": "sending", "attempts": attempts + 1 }),
+                    Some(QF::And(vec![QF::Eq("id".into(), QV::I64(id)), QF::Eq("attempts".into(), QV::I64(attempts)), due_filter(&now_iso())])),
+                    json!({
+                        "status": "sending",
+                        "attempts": attempts + 1,
+                        "next_attempt_at": lease_end.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    }),
                 )
                 .await
                 .unwrap_or(0);
-            let _ = tx.commit().await;
-            n == 1
+            tx.commit().await.is_ok() && n == 1
         }
         Err(_) => false,
     };
@@ -210,7 +265,7 @@ async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, ma
         return;
     }
 
-    let result = deliver(client, target, headers, payload).await;
+    let result = deliver(client, id, row).await;
     let patch = match &result {
         Ok(()) => {
             METRICS.record_outbox_sent();
@@ -226,7 +281,11 @@ async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, ma
             json!({ "status": "pending", "last_error": e, "next_attempt_at": next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) })
         }
     };
-    let _ = state.store.update(TABLE, Some(QF::Eq("id".into(), QV::I64(id))), patch).await;
+    // `attempts` is unchanged only while the claim is still ours.
+    let mine = QF::And(vec![QF::Eq("id".into(), QV::I64(id)), QF::Eq("attempts".into(), QV::I64(attempts + 1))]);
+    if let Err(e) = state.store.update(TABLE, Some(mine), patch).await {
+        log_output("WARN", "OUTBOX", "RESULT", format!("id={}: {}", id, e), true);
+    }
 }
 
 /// Poll `flx_outbox` and deliver due rows. One task per process; replicas
@@ -236,7 +295,12 @@ pub fn start_worker(state: Arc<AppState>) {
     let batch: u32 = std::env::var("OUTBOX_BATCH").ok().and_then(|s| s.parse().ok()).unwrap_or(50).max(1);
     let max_attempts: i64 = std::env::var("OUTBOX_MAX_ATTEMPTS").ok().and_then(|s| s.parse().ok()).unwrap_or(8).max(1);
     let timeout_secs: u64 = std::env::var("OUTBOX_HTTP_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10).max(1);
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs)).build().unwrap_or_default();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default();
+    let lease_secs = timeout_secs as i64 + 60;
     log_output("OUTBOX", "START", "worker", format!("poll={}ms batch={} max_attempts={}", poll_ms, batch, max_attempts), true);
 
     tokio::spawn(async move {
@@ -249,17 +313,14 @@ pub fn start_worker(state: Arc<AppState>) {
             let _inflight = crate::shutdown::InflightGuard::new();
             tick += 1;
             let due = QQ::from(TABLE)
-                .select(["id", "attempts", "target", "headers", "payload"])
-                .r#where(QF::And(vec![
-                    QF::Eq("status".into(), QV::Str("pending".into())),
-                    QF::Lte("next_attempt_at".into(), QV::Str(now_iso())),
-                ]))
+                .select(["id", "kind", "event", "attempts", "target", "headers", "payload"])
+                .r#where(due_filter(&now_iso()))
                 .order_by("id", true)
                 .limit(batch);
             match state.store.query(&due).await {
                 Ok(rows) => {
                     for row in &rows {
-                        process_row(&state, &client, row, max_attempts).await;
+                        process_row(&state, &client, row, max_attempts, lease_secs).await;
                     }
                 }
                 Err(e) => {
@@ -280,6 +341,59 @@ pub fn start_worker(state: Arc<AppState>) {
     });
 }
 
+// ── Administration ────────────────────────────────────────────────────────────
+
+/// `GET /admin/outbox?status=&kind=&entity=&after=&limit=`, newest first. Headers are left out:
+/// they may hold credentials. Returns the rows and the `after` of the next page.
+pub async fn list(state: &AppState, params: &std::collections::HashMap<String, String>) -> anyhow::Result<(Vec<Value>, Option<i64>)> {
+    let number = |name: &str| params.get(name).and_then(|v| v.parse::<i64>().ok());
+    let limit = number("limit").unwrap_or(50).clamp(1, 500);
+    let mut filter = selection(params, &["status", "kind", "entity", "event"]);
+    if let Some(after) = number("after") {
+        filter.push(QF::Lt("id".into(), QV::I64(after)));
+    }
+    let mut q = QQ::from(TABLE)
+        .select(["id", "kind", "entity", "event", "target", "status", "attempts", "next_attempt_at", "last_error", "sent_at"])
+        .order_by("id", false)
+        .limit(limit as u32);
+    if !filter.is_empty() {
+        q = q.r#where(QF::And(filter));
+    }
+    let rows = state.store.query(&q).await?;
+    let next = (rows.len() as i64 == limit).then(|| rows.last().and_then(|r| r["id"].as_i64())).flatten();
+    Ok((rows, next))
+}
+
+pub async fn get(state: &AppState, id: i64) -> anyhow::Result<Option<Value>> {
+    let q = QQ::from(TABLE).select(["*"]).r#where(QF::Eq("id".into(), QV::I64(id))).limit(1);
+    let Some(mut row) = state.store.query(&q).await?.into_iter().next() else { return Ok(None) };
+    if let Some(m) = row.as_object_mut() {
+        m.remove("headers");
+        if let Some(payload) = m.get("payload").and_then(Value::as_str).and_then(|p| serde_json::from_str::<Value>(p).ok()) {
+            m.insert("payload".into(), payload);
+        }
+    }
+    Ok(Some(row))
+}
+
+/// Send again: one delivery, or every failed one that matches `kind`, `entity` and `event`.
+/// Returns how many were queued.
+pub async fn replay(state: &AppState, id: Option<i64>, params: &std::collections::HashMap<String, String>) -> anyhow::Result<u64> {
+    let status = |s: &str| QF::Eq("status".into(), QV::Str(s.into()));
+    let filter = match id {
+        Some(id) => vec![QF::Eq("id".into(), QV::I64(id)), QF::Or(vec![status("failed"), status("sent")])],
+        None => [vec![status("failed")], selection(params, &["kind", "entity", "event"])].concat(),
+    };
+    let again = json!({ "status": "pending", "attempts": 0, "next_attempt_at": now_iso(), "last_error": Value::Null, "sent_at": Value::Null });
+    state.store.update(TABLE, Some(QF::And(filter)), again).await
+}
+
+fn selection(params: &std::collections::HashMap<String, String>, keys: &[&str]) -> Vec<QF> {
+    keys.iter()
+        .filter_map(|k| params.get(*k).filter(|v| !v.is_empty()).map(|v| QF::Eq(k.to_string(), QV::Str(v.clone()))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,13 +407,19 @@ mod tests {
     }
 
     #[test]
+    fn signature_is_hmac_sha256() {
+        // echo -n '1700000000.{"a":1}' | openssl dgst -sha256 -hmac secret
+        assert_eq!(signature("secret", 1_700_000_000, "{\"a\":1}"), "t=1700000000,v1=49f24e537407743fa4a0242bb63b94b9a47ee99cbbe071ccd8a22550ae411686");
+    }
+
+    #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn matching_filters_by_event() {
         let mut t = TableSchema::default();
         t.webhooks = vec![
-            Webhook { event: "on_create".into(), url: "https://a".into(), headers: Default::default() },
-            Webhook { event: "*".into(), url: "https://b".into(), headers: Default::default() },
-            Webhook { event: "on_delete".into(), url: "".into(), headers: Default::default() },
+            Webhook { event: "on_create".into(), url: "https://a".into(), ..Default::default() },
+            Webhook { event: "*".into(), url: "https://b".into(), ..Default::default() },
+            Webhook { event: "on_delete".into(), url: "".into(), ..Default::default() },
         ];
         assert_eq!(matching(&t, "on_create").len(), 2);
         assert_eq!(matching(&t, "on_update").len(), 1);

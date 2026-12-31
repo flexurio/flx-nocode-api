@@ -1,0 +1,111 @@
+{
+  "table": "supplier",
+  "primary_key": {
+    "columns": [
+      "id"
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type_data": "bigint",
+      "nullable": false,
+      "auto_increment": true
+    },
+    {
+      "name": "code",
+      "type_data": "varchar(20)",
+      "nullable": false
+    },
+    {
+      "name": "name",
+      "type_data": "varchar(150)",
+      "nullable": false
+    },
+    {
+      "name": "email",
+      "type_data": "varchar(150)",
+      "nullable": true,
+      "email": true
+    },
+    {
+      "name": "created_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "created_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "updated_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "updated_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "deleted_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "deleted_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    }
+  ],
+  "indexes": [
+    {
+      "name": "uq_supplier_code",
+      "columns": [
+        "code"
+      ],
+      "unique": true
+    }
+  ],
+  "auto_generate": true,
+  "get": {
+    "enable_method": true,
+    "columns": [
+      "id",
+      "code",
+      "name",
+      "email",
+      "created_at"
+    ],
+    "parameters": [
+      "id.eq",
+      "code.eq",
+      "name.eq",
+      "email.eq"
+    ],
+    "order_by": [
+      "id"
+    ]
+  },
+  "post": {
+    "enable_method": true,
+    "columns": [
+      "code*",
+      "name*",
+      "email"
+    ]
+  },
+  "put": {
+    "enable_method": true,
+    "columns": [
+      "code",
+      "name",
+      "email"
+    ]
+  },
+  "del": {
+    "enable_method": true,
+    "type_delete": "soft"
+  }
+}

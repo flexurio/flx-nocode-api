@@ -1,0 +1,1241 @@
+{
+  "role": [
+    "admin",
+    "buyer",
+    "manager",
+    "warehouse"
+  ],
+  "rule": [
+    {
+      "match": "/supplier",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/supplier/{id}",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PUT",
+          "permission_id": "put",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PATCH",
+          "permission_id": "patch",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "DELETE",
+          "permission_id": "delete",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/export/supplier",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/import/supplier",
+      "allows": [
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/product",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/product/{id}",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PUT",
+          "permission_id": "put",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PATCH",
+          "permission_id": "patch",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "DELETE",
+          "permission_id": "delete",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/export/product",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/import/product",
+      "allows": [
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/purchase_order",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/purchase_order/{id}",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PUT",
+          "permission_id": "put",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PATCH",
+          "permission_id": "patch",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "DELETE",
+          "permission_id": "delete",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/export/purchase_order",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/import/purchase_order",
+      "allows": [
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/purchase_order_item",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/purchase_order_item/{id}",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PUT",
+          "permission_id": "put",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PATCH",
+          "permission_id": "patch",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "DELETE",
+          "permission_id": "delete",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/export/purchase_order_item",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/import/purchase_order_item",
+      "allows": [
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/goods_receipt",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/goods_receipt/{id}",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PUT",
+          "permission_id": "put",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "PATCH",
+          "permission_id": "patch",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "DELETE",
+          "permission_id": "delete",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/export/goods_receipt",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/import/goods_receipt",
+      "allows": [
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/goods_receipt_item",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/export/goods_receipt_item",
+      "allows": [
+        {
+          "method": "GET",
+          "permission_id": "get",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "buyer"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "manager"
+                ]
+              },
+              {
+                "eq": [
+                  "$user.role",
+                  "warehouse"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": "/import/goods_receipt_item",
+      "allows": [
+        {
+          "method": "POST",
+          "permission_id": "post",
+          "allowed_fields": [],
+          "if": {
+            "or": [
+              {
+                "eq": [
+                  "$user.role",
+                  "admin"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

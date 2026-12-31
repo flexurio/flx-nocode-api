@@ -7,7 +7,7 @@ use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, 
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{database::state::DbParam, helpers::get_client_ip, AppState};
 
@@ -42,6 +42,10 @@ pub struct Claims {
     /// `"refresh"` for refresh tokens; absent/other for access tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typ: Option<String>,
+    /// Further claims, read with `{user.<claim>}`: every column of `CUSTOM_JWT_QUERY`,
+    /// or the whole payload of an external (`converter_token`) token.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub ext: Map<String, Value>,
 }
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ClaimsConverter {
@@ -69,6 +73,17 @@ impl Claims {
             .filter(|e| !e.is_empty())
             .collect::<Vec<_>>()
             .join(",")
+    }
+
+    /// A claim of `ext` by name, or by dotted path (`org.id`). NULL and "" count as absent.
+    pub fn extra(&self, key: &str) -> Option<&Value> {
+        self.ext
+            .get(key)
+            .or_else(|| {
+                let (first, rest) = key.split_once('.')?;
+                crate::database::state::get_by_path_value(self.ext.get(first)?, rest)
+            })
+            .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
     }
 
     /// True when the caller holds `target` in `self.rl` (comma-separated list of
@@ -101,6 +116,7 @@ impl Default for Claims {
             cs: "".to_string(),
             jti: None,
             typ: None,
+            ext: Default::default(),
         }
     }
 }
@@ -125,9 +141,13 @@ pub fn validate_token(
     req: &actix_web::HttpRequest,
     state: &web::Data<AppState>,
 ) -> Result<Claims, Box<HttpResponse>> {
-    // Fast path: check IP whitelist and public routes first
-    if is_ip_whitelisted(req, &state.whitelist_ips) ||
-        state.is_public_route(req.path()) {
+    // Before everything else: a key says who calls, an address or a disabled login does not.
+    if let Some(answer) = crate::api_keys::authenticate(req) {
+        return answer.map_err(|e| Box::new(HttpResponse::Unauthorized().json(e)));
+    }
+
+    // Fast path: whitelisted machine-to-machine callers
+    if is_ip_whitelisted(req, &state.whitelist_ips) {
         return Ok(Claims::default());
     }
 
@@ -224,6 +244,16 @@ pub struct SignatureClaims {
     pub exp: usize,
     pub jti: String,
     pub typ: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SignatureScope>,
+}
+
+/// The record and target state a signature token is good for.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct SignatureScope {
+    pub entity: String,
+    pub record_id: String,
+    pub to: String,
 }
 
 pub fn new_jti() -> String {
@@ -338,6 +368,7 @@ pub fn create_refresh_token(id_user: &str, name: &str) -> (String, usize) {
         cs: String::new(),
         jti: Some(new_jti()),
         typ: Some("refresh".to_string()),
+        ext: Map::new(),
     };
     (encode(&Header::default(), &claims, &JWT_ENCODING_KEY).unwrap_or_default(), exp)
 }
@@ -357,7 +388,7 @@ pub fn verify_refresh_token(auth_header: &str) -> Result<Claims, &'static str> {
 
 /// Issue a short-lived GxP electronic-signature token (`typ = "signature"`,
 /// default TTL 120 s via `JWT_SIGNATURE_TTL_SECS`). Returns `(token, exp, ttl_secs)`.
-pub fn create_signature_token(claims: &Claims, meaning: &str) -> Result<(String, usize, i64), String> {
+pub fn create_signature_token(claims: &Claims, meaning: &str, scope: Option<SignatureScope>) -> Result<(String, usize, i64), String> {
     let ttl = *JWT_SIGNATURE_TTL_SECS;
     let now = Utc::now().timestamp();
     let exp = (now + ttl) as usize;
@@ -370,6 +401,7 @@ pub fn create_signature_token(claims: &Claims, meaning: &str) -> Result<(String,
         exp,
         jti: new_jti(),
         typ: SIGNATURE_TOKEN_TYPE.to_string(),
+        scope,
     };
     let token = encode(&Header::default(), &sig_claims, &JWT_ENCODING_KEY)
         .map_err(|e| format!("Failed to encode signature token: {}", e))?;
@@ -628,7 +660,7 @@ fn custom_jwt_query() -> Option<String> {
 /// Run the `cs` claim query for one user. `Ok("")` means no row or a NULL value.
 /// The query text is kept as written (lowercasing broke case-sensitive identifiers
 /// and string literals); the user id is always bound, never interpolated.
-async fn run_custom_jwt_query(state: &AppState, sql: &str, id_user: &str) -> Result<String, String> {
+async fn run_custom_jwt_query(state: &AppState, sql: &str, id_user: &str) -> Result<(String, Map<String, Value>), String> {
     let sql = sql.replace("{:?}", "?");
     let as_text = || vec![DbParam::Str(id_user.to_string())];
     let query = async {
@@ -652,7 +684,11 @@ async fn run_custom_jwt_query(state: &AppState, sql: &str, id_user: &str) -> Res
     };
     // Bounded so a slow query cannot hang logins.
     match tokio::time::timeout(std::time::Duration::from_millis(500), query).await {
-        Ok(Ok(rows)) => Ok(rows.first().map(custom_claim_value).unwrap_or_default()),
+        Ok(Ok(rows)) => Ok(rows
+            .into_iter()
+            .next()
+            .map(|row| (custom_claim_value(&row), row.as_object().cloned().unwrap_or_default()))
+            .unwrap_or_default()),
         Ok(Err(e)) => Err(e),
         Err(_) => Err("timeout after 500ms".to_string()),
     }
@@ -670,7 +706,7 @@ pub async fn check_custom_jwt_query(state: &AppState) {
     let rows = state.store.query(&q).await.unwrap_or_default();
     let Some(id) = rows.first().and_then(|row| claim_as_string(row, "id")) else { return };
     match run_custom_jwt_query(state, &sql, &id).await {
-        Ok(cs) if cs.is_empty() => eprintln!(
+        Ok((cs, _)) if cs.is_empty() => eprintln!(
             "WARNING: CUSTOM_JWT_QUERY returned no value for the admin user (id {}); its `cs` claim \
              will be empty. Ignore this if admin has no such value, otherwise check the query.",
             id
@@ -678,6 +714,18 @@ pub async fn check_custom_jwt_query(state: &AppState) {
         Ok(_) => {}
         Err(e) => eprintln!("WARNING: CUSTOM_JWT_QUERY failed, `cs` claims will be empty: {}", e),
     }
+}
+
+/// What `CUSTOM_JWT_QUERY` adds for a user: `cs` and the further claims.
+pub(crate) async fn custom_claims(state: &AppState, id_user: &str) -> (String, Map<String, Value>) {
+    let Some(sql) = custom_jwt_query() else { return Default::default() };
+    match run_custom_jwt_query(state, &sql, id_user).await {
+        // This value marks tokens of an external issuer, which `rules.json` does not restrict.
+        Ok((cs, _)) if cs == "converter_token" => eprintln!("CUSTOM_JWT_QUERY returned the reserved value 'converter_token'"),
+        Ok(row) => return row,
+        Err(e) => eprintln!("Error executing custom JWT query: {}", e),
+    }
+    Default::default()
 }
 
 // Handler untuk login dan generate token
@@ -692,23 +740,18 @@ pub async fn create_token(
         .expect("valid timestamp")
         .timestamp() as usize;
 
-    let mut addjwt = String::new();
-    if let Some(sql) = custom_jwt_query() {
-        match run_custom_jwt_query(&state, &sql, &id_user).await {
-            Ok(cs) => addjwt = cs,
-            Err(e) => eprintln!("Error executing custom JWT query: {}", e),
-        }
-    }
+    let custom = custom_claims(&state, &id_user).await;
 
     let claims = Claims {
         jti: Some(new_jti()),
         typ: None,
+        ext: custom.1,
         id: id_user,
         nm: name,
         exp: expiration,
         at: Utc::now().timestamp() as usize,
         rl: roles,
-        cs: addjwt,
+        cs: custom.0,
     };
 
     match encode(&Header::default(), &claims, &JWT_ENCODING_KEY) {
@@ -789,6 +832,7 @@ fn claims_from_converter(json: &Value, converter: &ClaimsConverter) -> Claims {
     Claims {
         jti: None,
         typ: None,
+        ext: json.as_object().cloned().unwrap_or_default(),
         id: claim_as_string(json, &converter.id).unwrap_or_default(),
         nm: claim_as_string(json, &converter.nm).unwrap_or_default(),
         exp: claim_as_usize(json, &converter.exp).unwrap_or(0),
@@ -799,8 +843,45 @@ fn claims_from_converter(json: &Value, converter: &ClaimsConverter) -> Claims {
 }
 
 fn is_ip_whitelisted(req: &actix_web::HttpRequest, whitelist: &[String]) -> bool {
+    if whitelist.is_empty() {
+        return false;
+    }
     let ip = get_client_ip(req);
-    whitelist.contains(&ip)
+    whitelist.iter().any(|rule| crate::helpers::ip_matches(&ip, rule))
+}
+
+/// Roles that may call `/admin/*`, seed tables and read every audit row
+/// (`ADMIN_ROLES`, comma-separated).
+static ADMIN_ROLES: Lazy<Vec<String>> = Lazy::new(|| {
+    env::var("ADMIN_ROLES")
+        .unwrap_or_else(|_| "admin,Super Admin,Administrator".to_string())
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+});
+
+/// Does the caller hold one of `ADMIN_ROLES`? Anonymous and IP-whitelisted
+/// callers (role `*`) are not administrators.
+pub fn is_admin(claims: &Claims) -> bool {
+    ADMIN_ROLES.iter().any(|role| claims.has_role(role))
+}
+
+#[cfg(test)]
+mod is_admin_tests {
+    use super::{is_admin, Claims};
+
+    #[test]
+    fn only_named_roles_count() {
+        let with = |id: &str, rl: &str| is_admin(&Claims { id: id.into(), rl: rl.into(), ..Claims::default() });
+        for rl in ["admin/1", "ADMIN", "user/2,administrator/1", "Super Admin/127"] {
+            assert!(with("9", rl), "{rl}");
+        }
+        // Neither the first user, nor a full bitmask, nor access to `flx_roles` makes an administrator.
+        for rl in ["", "127", "*/127", "flx_roles/127", "user/1,viewer/2"] {
+            assert!(!with("1", rl), "{rl}");
+        }
+    }
 }
 
 // Contoh penggunaan
@@ -814,9 +895,11 @@ pub fn get_user_info_from_token(
         return Ok(claims.clone());
     }
 
+    if let Some(answer) = crate::api_keys::authenticate(req) {
+        return answer.map_err(|_| false);
+    }
+
     if is_ip_whitelisted(req, &state.whitelist_ips) {
-        println!("IP is whitelisted, returning default claims.");
-        // Anda bisa sesuaikan isi Claims berikut sesuai kebutuhan
         return Ok(Claims::default());
     }
 
@@ -860,6 +943,9 @@ pub struct AllowDef {
     #[serde(default)]
     #[allow(dead_code)] // read by `allowed_fields_in`; flagged until services are wired
     pub allowed_fields: Vec<String>,
+    /// Rows this entry grants (same form as `row_scope.filter` of an entity); absent = all.
+    #[serde(default)]
+    pub row_scope: Option<Value>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -947,38 +1033,39 @@ fn route_matches(pattern: &str, path: &str) -> bool {
         .all(|(r, p)| (r.starts_with('{') && r.ends_with('}')) || r == p)
 }
 
-/// Shared rule-matching core used by both `check_access` and the
-/// `allowed_fields` enforcement helpers. Finds the rule whose `match` pattern
-/// fits `current_path`, then the `allows[]` entry for `current_method`
-/// (case-insensitive), then evaluates its `if` condition against `claims`.
-/// Returns the matched allow entry on success.
-fn match_allow<'a>(
+/// Shared rule-matching core used by both `check_access` and the `allowed_fields` helpers.
+/// Takes the first rule whose `match` pattern fits `current_path` (plus any later rule with the
+/// same pattern) and returns every `allows[]` entry for `current_method` whose `if` holds, so
+/// one method may be granted to several roles in separate entries.
+fn match_allows<'a>(
     rules: &'a [Rule],
     claims: &Claims,
     current_path: &str,
     current_method: &str,
-) -> Result<&'a AllowDef, String> {
-    let rule = rules
+) -> Result<Vec<&'a AllowDef>, String> {
+    let first = rules
         .iter()
         .find(|r| route_matches(&r.endpoint, current_path))
         .ok_or_else(|| format!("Rule not defined for endpoint: {}", current_path))?;
-
-    let allow = rule
-        .allows
+    let mut entries = rules
         .iter()
-        .find(|a| a.method.trim().eq_ignore_ascii_case(current_method.trim()))
-        .ok_or_else(|| format!("Method {} not allowed for this rule", current_method))?;
-
-    if let Some(cond) = &allow.condition
-        && !evaluate_condition(cond, claims)
-    {
+        .filter(|r| path_segments(&r.endpoint).eq(path_segments(&first.endpoint)))
+        .flat_map(|r| &r.allows)
+        .filter(|a| a.method.trim().eq_ignore_ascii_case(current_method.trim()))
+        .peekable();
+    if entries.peek().is_none() {
+        return Err(format!("Method {} not allowed for this rule", current_method));
+    }
+    let granted: Vec<&AllowDef> =
+        entries.filter(|a| a.condition.as_ref().is_none_or(|c| evaluate_condition(c, claims))).collect();
+    if granted.is_empty() {
         return Err("Access denied by rule condition".to_string());
     }
-    Ok(allow)
+    Ok(granted)
 }
 
 pub fn evaluate_access(rules: &[Rule], claims: &Claims, current_path: &str, current_method: &str) -> Result<(), String> {
-    match_allow(rules, claims, current_path, current_method).map(|_| ())
+    match_allows(rules, claims, current_path, current_method).map(|_| ())
 }
 
 pub fn check_access(claims: &Claims, req: &actix_web::HttpRequest) -> Result<(), String> {
@@ -1016,10 +1103,15 @@ pub fn allowed_fields_in(
     current_path: &str,
     current_method: &str,
 ) -> Option<Vec<String>> {
-    match match_allow(rules, claims, current_path, current_method) {
-        Ok(allow) if !allow.allowed_fields.is_empty() => Some(allow.allowed_fields.clone()),
-        _ => None,
+    let granted = match_allows(rules, claims, current_path, current_method).ok()?;
+    // One entry without a restriction grants every field.
+    if granted.iter().any(|a| a.allowed_fields.is_empty()) {
+        return None;
     }
+    let mut fields: Vec<String> = granted.iter().flat_map(|a| a.allowed_fields.iter().cloned()).collect();
+    fields.sort();
+    fields.dedup();
+    Some(fields)
 }
 
 /// Return the `allowed_fields` of the `rules.json` allow entry that matched this
@@ -1037,9 +1129,17 @@ pub fn allowed_fields_for(claims: &Claims, req: &actix_web::HttpRequest) -> Opti
     allowed_fields_in(&load_rules(), claims, req.path(), req.method().as_str())
 }
 
+/// [`allowed_fields_for`] for another endpoint than the one being called.
+pub fn allowed_fields_at(claims: &Claims, path: &str, method: &str) -> Option<Vec<String>> {
+    if claims.cs == "converter_token" {
+        return None;
+    }
+    allowed_fields_in(&load_rules(), claims, path, method)
+}
+
 /// Strict write-side check over an already-resolved restriction.
 /// `body` may be an object or an array of objects (bulk insert).
-fn enforce_fields_on(allowed: &[String], body: &Value) -> Result<(), String> {
+pub fn enforce_fields_on(allowed: &[String], body: &Value) -> Result<(), String> {
     let check_obj = |map: &serde_json::Map<String, Value>| -> Result<(), String> {
         for key in map.keys() {
             if is_always_allowed(key) || allowed.iter().any(|f| f == key) {
@@ -1101,6 +1201,73 @@ pub fn check_create_access(claims: &Claims, route: &str, body: &Value) -> Result
     }
 }
 
+/// Does `rules.json` say anything about `method` on `/<route>`?
+pub fn has_rule(route: &str, method: &str) -> bool {
+    let path = format!("/{}", route);
+    load_rules()
+        .iter()
+        .filter(|r| route_matches(&r.endpoint, &path))
+        .flat_map(|r| &r.allows)
+        .any(|a| a.method.trim().eq_ignore_ascii_case(method))
+}
+
+/// May `claims` read `GET /<route>`? `Ok(Some(fields))` when only some fields are allowed.
+pub fn check_read_access(claims: &Claims, route: &str) -> Result<Option<Vec<String>>, String> {
+    check_path_access(claims, &format!("/{}", route), "GET")
+}
+
+/// May `claims` call `method` on `path`? `Ok(Some(fields))` when only some fields are allowed.
+pub fn check_path_access(claims: &Claims, path: &str, method: &str) -> Result<Option<Vec<String>>, String> {
+    if claims.cs == "converter_token" {
+        return Ok(None);
+    }
+    let rules = load_rules();
+    evaluate_access(&rules, claims, path, method)?;
+    Ok(allowed_fields_in(&rules, claims, path, method))
+}
+
+/// Access and `allowed_fields` check for an update of `route` made by a trigger
+/// (`update_via_route` with `as_caller`).
+pub fn check_update_access(claims: &Claims, route: &str, id: &str, body: &Value) -> Result<(), String> {
+    if claims.cs == "converter_token" {
+        return Ok(());
+    }
+    let rules = load_rules();
+    let path = format!("/{}/{}", route, id);
+    evaluate_access(&rules, claims, &path, "PUT")?;
+    match allowed_fields_in(&rules, claims, &path, "PUT") {
+        Some(allowed) => enforce_fields_on(&allowed, body),
+        None => Ok(()),
+    }
+}
+
+/// Access check for a delete of `route` made by a trigger (`delete_via_route` with `as_caller`).
+pub fn check_delete_access(claims: &Claims, route: &str, id: &str) -> Result<(), String> {
+    if claims.cs == "converter_token" {
+        return Ok(());
+    }
+    evaluate_access(&load_rules(), claims, &format!("/{}/{}", route, id), "DELETE")
+}
+
+/// Row filters of the entries that grant `method` on `path`; a row needs to match one of them.
+/// `None` = no restriction (one entry without a filter grants every row).
+pub fn row_scopes_at(claims: &Claims, path: &str, method: &str) -> Option<Vec<Value>> {
+    if claims.cs == "converter_token" {
+        return None;
+    }
+    let rules = load_rules();
+    let granted = match_allows(&rules, claims, path, method).ok()?;
+    granted.iter().map(|a| a.row_scope.clone()).collect()
+}
+
+/// Fields two restrictions leave over; `None` is "no restriction".
+pub fn intersect_fields(a: Option<Vec<String>>, b: Option<Vec<String>>) -> Option<Vec<String>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.into_iter().filter(|f| b.contains(f)).collect()),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Read-side projection over an already-resolved restriction.
 pub fn retain_fields_on(allowed: &[String], data: &mut Value) {
     let keep = |key: &str| is_always_allowed(key) || allowed.iter().any(|f| f == key);
@@ -1117,13 +1284,6 @@ pub fn retain_fields_on(allowed: &[String], data: &mut Value) {
     }
 }
 
-/// Project a GET response down to the `allowed_fields` of the matched rule.
-///
-/// If a restriction applies (see [`allowed_fields_for`]), every object in
-/// `data` (a single object or an array of objects) keeps only the allowed
-/// fields plus `id`; everything else is removed in place. No-op when no
-/// restriction applies. Because the result is role-specific, a filtered
-/// response must not be written to or served from the shared response cache.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,12 +1317,14 @@ mod tests {
                         permission_id: "perm1".to_string(),
                         condition: None,
                         allowed_fields: vec![],
+                        row_scope: None,
                     },
                     AllowDef {
                         method: "POST".to_string(),
                          permission_id: "perm2".to_string(),
                         condition: Some(Conditions::Eq { eq: ("$user.role".to_string(), "admin".to_string()) }),
                         allowed_fields: vec![],
+                        row_scope: None,
                     }
                 ],
             },
@@ -1177,6 +1339,7 @@ mod tests {
                             Conditions::Eq { eq: ("$user.id".to_string(), "123".to_string()) }
                         ]}),
                         allowed_fields: vec![],
+                        row_scope: None,
                     }
                 ]
             }
@@ -1187,6 +1350,7 @@ mod tests {
         let mut claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             id: id.to_string(),
             ..Claims::default()
         };
@@ -1198,6 +1362,28 @@ mod tests {
             claims.rl = format!("{}/1", role);
         }
         claims
+    }
+
+    #[test]
+    fn every_matching_allow_entry_counts() {
+        let rules = parse_rules_value(&serde_json::json!([
+            { "match": "/t", "allows": [
+                { "method": "GET", "permission_id": "1", "if": { "eq": ["$user.role", "a"] }, "allowed_fields": ["x"] },
+                { "method": "GET", "permission_id": "2", "if": { "eq": ["$user.role", "b"] }, "allowed_fields": ["y"] }
+            ] },
+            { "match": "/t/", "allows": [
+                { "method": "GET", "permission_id": "3", "if": { "eq": ["$user.role", "c"] } }
+            ] }
+        ]));
+        let fields = |rl: &str| {
+            let claims = Claims { rl: rl.into(), ..Claims::default() };
+            evaluate_access(&rules, &claims, "/t", "GET").map(|_| allowed_fields_in(&rules, &claims, "/t", "GET"))
+        };
+        let v = |x: &[&str]| Some(x.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(fields("b/1").unwrap(), v(&["y"]));
+        assert_eq!(fields("a/1,b/1").unwrap(), v(&["x", "y"]));
+        assert_eq!(fields("a/1,c/1").unwrap(), None);
+        assert!(fields("d/1").is_err());
     }
 
     #[test]
@@ -1321,7 +1507,7 @@ mod tests {
         let claims = create_claims("admin", "1");
         assert_eq!(
             allowed_fields_in(&rules, &claims, "/banks/7", "PUT"),
-            Some(vec!["name".to_string(), "bank_type_id".to_string(), "foto".to_string()])
+            Some(vec!["bank_type_id".to_string(), "foto".to_string(), "name".to_string()])
         );
     }
 
@@ -1484,6 +1670,7 @@ mod tests {
         let claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             rl: "admin/1".to_string(),
             ..Claims::default()
         };
@@ -1496,6 +1683,7 @@ mod tests {
         let claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             rl: "admin/1,editor/2,viewer/3".to_string(),
             ..Claims::default()
         };
@@ -1508,6 +1696,7 @@ mod tests {
         let claims = Claims {
             jti: None,
             typ: None,
+            ext: Default::default(),
             rl: "".to_string(),
             ..Claims::default()
         };
@@ -1641,6 +1830,7 @@ mod tests {
             cs: "0012345".to_string(),
             jti: None,
             typ: None,
+            ext: Default::default(),
         };
         assert!(claims.has_role("plant_qa_manager"));
         assert!(claims.has_role("PLANT_QA_MANAGER"));
@@ -1665,9 +1855,10 @@ mod tests {
             cs: "0012345".to_string(),
             jti: Some(new_jti()),
             typ: None,
+            ext: Default::default(),
         };
 
-        let (tok, exp, ttl) = create_signature_token(&claims, "  APPROVED  ").unwrap();
+        let (tok, exp, ttl) = create_signature_token(&claims, "  APPROVED  ", None).unwrap();
         assert_eq!(ttl, *JWT_SIGNATURE_TTL_SECS);
         assert!(exp > Utc::now().timestamp() as usize);
 

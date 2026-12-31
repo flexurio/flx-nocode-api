@@ -15,11 +15,6 @@ pub async fn execute_procedure(
     bind_params: Vec<DbParam>,
     param_count: usize,
 ) -> Result<(Vec<Value>, usize), String> {
-    // MongoDB check
-    if state.db_type == crate::model::DbType::Mongodb {
-         return Err("PATCH procedure execution is not supported for MongoDB".to_string());
-    }
-
     // Use SqlStore to compile dialect-aware procedure call
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
     
@@ -47,7 +42,7 @@ pub async fn execute_procedure(
          }
          Err(e) => {
              let _ = tx.rollback().await;
-             Err(format!("Error NCO-PATCH: {}", e))
+             Err(format!("Error executing database procedure: {}", e))
          }
     }
 }

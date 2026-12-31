@@ -1,0 +1,116 @@
+{
+  "table": "goods_receipt_item",
+  "primary_key": {
+    "columns": [
+      "id"
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type_data": "bigint",
+      "nullable": false,
+      "auto_increment": true
+    },
+    {
+      "name": "goods_receipt_id",
+      "type_data": "varchar(30)",
+      "nullable": false
+    },
+    {
+      "name": "product_id",
+      "type_data": "bigint",
+      "nullable": false
+    },
+    {
+      "name": "qty",
+      "type_data": "decimal(15,3)",
+      "nullable": false,
+      "min": 0.001
+    },
+    {
+      "name": "created_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "created_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "updated_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "updated_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "deleted_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "deleted_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    }
+  ],
+  "foreign_keys": [
+    {
+      "column": "goods_receipt_id",
+      "reference_table": "goods_receipt",
+      "reference_column": "id",
+      "on_delete": "cascade"
+    },
+    {
+      "column": "product_id",
+      "reference_table": "product",
+      "reference_column": "id",
+      "on_delete": "restrict"
+    }
+  ],
+  "auto_generate": true,
+  "get": {
+    "enable_method": true,
+    "columns": [
+      "id",
+      "goods_receipt_id",
+      "product_id",
+      "qty",
+      "created_at"
+    ],
+    "parameters": [
+      "id.eq",
+      "goods_receipt_id.eq",
+      "product_id.eq",
+      "qty.eq"
+    ],
+    "order_by": [
+      "id"
+    ]
+  },
+  "post": {
+    "enable_method": true,
+    "columns": [
+      "goods_receipt_id*",
+      "product_id*",
+      "qty*"
+    ]
+  },
+  "put": {
+    "enable_method": false,
+    "columns": [
+      "goods_receipt_id",
+      "product_id",
+      "qty"
+    ]
+  },
+  "del": {
+    "enable_method": false,
+    "type_delete": "soft"
+  }
+}

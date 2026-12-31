@@ -8,6 +8,7 @@ release/*
 configmftl
 __MACOSX
 static
+/files
 build_apple.sh
 .idea
 __pycache__/locustfile.cpython-313.pyc
@@ -15,8 +16,8 @@ __pycache__/locustfile.cpython-313.pyc
 __pycache__
 __pycache__/*
 .env*
-config*
-seed*
+/config*
+/seed*
 .agent
 .claude
 data.db*

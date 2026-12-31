@@ -50,7 +50,7 @@ pub struct LoadedConfig {
     /// Stable fingerprint of each entity file, used by the reloader to detect
     /// which entities actually changed.
     pub fingerprints: HashMap<String, u64>,
-    /// `rules.json` as loaded (empty object when missing/invalid).
+    /// `rules.json` as loaded (empty object when missing).
     pub rules: serde_json::Value,
     /// Merged declarative cron schedules from `routes.json`, optional
     /// `schedules.json`, and every `entity/<route>.json`.
@@ -62,9 +62,10 @@ impl Default for LoadedConfig {
         LoadedConfig {
             config: crate::model::Config {
                 routes: vec![],
-                route_publics: std::collections::HashSet::new(),
+                route_publics: vec![],
                 converter_token: crate::auth::ClaimsConverter::default(),
                 schedules: vec![],
+                oidc: vec![],
             },
             schemas: HashMap::new(),
             ref_foreign_keys: vec![],
@@ -83,15 +84,16 @@ fn fingerprint(s: &str) -> u64 {
     h.finish()
 }
 
-/// Parse `routes.json` content (with the legacy `converter_token` back-fill).
-pub fn parse_routes_json(mut content: String) -> Result<crate::model::Config, String> {
-    if !content.contains("converter_token") {
-        content = content.replace(
-            "}",
-            r#", "converter_token": {"id":"id","nm":"nm","exp":"exp","at":"at","rl":"rl","cs":"cs"} }"#,
-        );
+/// Parse `routes.json` content; `converter_token` may be left out.
+pub fn parse_routes_json(content: String) -> Result<crate::model::Config, String> {
+    let wrong = |e: serde_json::Error| format!("routes.json is not valid JSON: {}", e);
+    let mut value: serde_json::Value = serde_json::from_str(&content).map_err(wrong)?;
+    if let Some(config) = value.as_object_mut() {
+        config
+            .entry("converter_token")
+            .or_insert_with(|| serde_json::json!({ "id": "id", "nm": "nm", "exp": "exp", "at": "at", "rl": "rl", "cs": "cs" }));
     }
-    serde_json::from_str(&content).map_err(|e| format!("routes.json is not valid JSON: {}", e))
+    serde_json::from_value(value).map_err(wrong)
 }
 
 /// Read `routes.json`, every `entity/<route>.json` and `rules.json` from `dir`.
@@ -119,8 +121,9 @@ pub fn load_config_from(dir: &str, db_type: &str) -> Result<LoadedConfig, String
             .map_err(|e| format!("ERROR 908ihu76 : Can't read file {} - {}", file_path, e))?;
         let raw: serde_json::Value = serde_json::from_str(&content)
             .map_err(|e| format!("entity/{}.json is not valid JSON: {}", route, e))?;
-        let schema: TableSchema = serde_json::from_value(raw.clone())
+        let mut schema: TableSchema = serde_json::from_value(raw.clone())
             .map_err(|e| format!("entity/{}.json is not a valid entity schema: {}", route, e))?;
+        crate::nocode::report::prepare(route, &mut schema);
 
         // ── Early TRACE upsert validation (Postgres / MSSQL) ─────────────
         let trace_active =
@@ -145,13 +148,13 @@ pub fn load_config_from(dir: &str, db_type: &str) -> Result<LoadedConfig, String
 
         // ── Validate and collect foreign-key references ───────────────────
         for fk in schema.foreign_keys.iter() {
-            if !FOREIGNKEY_ACTION.contains(&fk.on_delete.as_str()) {
+            if !fk.on_delete.is_empty() && !FOREIGNKEY_ACTION.contains(&fk.on_delete.as_str()) {
                 return Err(format!(
                     "ERROR FK_Check Delete : Foreign key on_delete action '{}' is not supported (entity {})",
                     fk.on_delete, route
                 ));
             }
-            if !FOREIGNKEY_ACTION.contains(&fk.on_update.as_str()) {
+            if !fk.on_update.is_empty() && !FOREIGNKEY_ACTION.contains(&fk.on_update.as_str()) {
                 return Err(format!(
                     "ERROR FK_Check Update : Foreign key on_update action '{}' is not supported (entity {})",
                     fk.on_update, route
@@ -182,7 +185,7 @@ pub fn load_config_from(dir: &str, db_type: &str) -> Result<LoadedConfig, String
 
     let rules_path = format!("{}/rules.json", dir);
     let rules = match fs::read_to_string(&rules_path) {
-        Ok(c) => serde_json::from_str(&c).unwrap_or_else(|_| serde_json::json!({})),
+        Ok(c) => serde_json::from_str(&c).map_err(|e| format!("rules.json is not valid JSON: {}", e))?,
         Err(_) => serde_json::json!({}),
     };
 
@@ -342,7 +345,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("entity")).unwrap();
         // routes.json present, entity missing -> Err, not panic
-        std::fs::write(dir.join("routes.json"), r#"{"routes":["ghost"]}"#).unwrap();
+        std::fs::write(dir.join("routes.json"), r#"{"routes":["ghost"], "schedules": [{"name": "s", "cron": "@daily", "actions": [{"type": "sql", "statement": "SELECT 1"}]}]}"#).unwrap();
         let err = load_config_from(dir.to_str().unwrap(), "sqlite").unwrap_err();
         assert!(err.contains("ghost"));
         // valid minimal entity -> Ok with fingerprint

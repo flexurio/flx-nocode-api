@@ -8,6 +8,8 @@
 //! - RBAC: `ADMIN_ROLES` (full access) vs `audit_trail.readers` (entity-scoped) vs unauthorized (`401`/`403`)
 //! - Immutability: `POST`/`PUT`/`PATCH`/`DELETE` on `/audit_trail` and `/audit_trail/{id}` return `405`
 
+mod common;
+
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -54,6 +56,7 @@ fn mint_token(id: &str, name: &str, role: &str, custom: &str) -> String {
         cs: custom.to_string(),
         jti: Some(format!("jti-{}-{}", id, now)),
         typ: None,
+        ext: Default::default(),
     };
     encode(
         &Header::default(),
@@ -211,7 +214,6 @@ async fn start_server() -> Server {
     std::fs::write(cfg.join("capa.json"), capa_entity_json()).unwrap();
     std::fs::write(cfg.join("secret_log.json"), secret_log_entity_json()).unwrap();
 
-    let db_path = dir.join("test.db");
     let log_path = dir.join("server.log");
     let log_file = std::fs::File::create(&log_path).unwrap();
     let log_err = log_file.try_clone().unwrap();
@@ -219,8 +221,7 @@ async fn start_server() -> Server {
     let bin = env!("CARGO_BIN_EXE_flx-nocode-api");
     let child = Command::new(bin)
         .current_dir(&dir)
-        .env("DB_TYPE", "sqlite")
-        .env("SQLITE_URL", format!("sqlite://{}", db_path.display()))
+        .envs(common::fresh_db(&dir).await)
         .env("LOC_CONFIG", dir.join("config"))
         .env("LOC_STATIC", dir.join("static"))
         .env("LOC_SEED", dir.join("seed"))

@@ -11,6 +11,8 @@
 //!      an immutable `SIGN` row to `flx_audit_trail`, and consumes the token
 //!      (single-use: replay on a second record -> 403).
 
+mod common;
+
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -58,6 +60,7 @@ fn mint_token(id: &str, name: &str, role: &str, custom: &str) -> String {
         cs: custom.to_string(),
         jti: Some(format!("jti-{}-{}", id, now)),
         typ: None,
+        ext: Default::default(),
     };
     encode(
         &Header::default(),
@@ -193,7 +196,6 @@ async fn start_server() -> Server {
     std::fs::write(dir.join("config").join("rules.json"), rules_json()).unwrap();
     std::fs::write(cfg.join("capas.json"), capa_entity_json()).unwrap();
 
-    let db_path = dir.join("test.db");
     let log_path = dir.join("server.log");
     let log_file = std::fs::File::create(&log_path).unwrap();
     let log_err = log_file.try_clone().unwrap();
@@ -201,8 +203,7 @@ async fn start_server() -> Server {
     let bin = env!("CARGO_BIN_EXE_flx-nocode-api");
     let child = Command::new(bin)
         .current_dir(&dir)
-        .env("DB_TYPE", "sqlite")
-        .env("SQLITE_URL", format!("sqlite://{}", db_path.display()))
+        .envs(common::fresh_db(&dir).await)
         .env("LOC_CONFIG", dir.join("config"))
         .env("LOC_STATIC", dir.join("static"))
         .env("LOC_SEED", dir.join("seed"))
@@ -212,6 +213,7 @@ async fn start_server() -> Server {
         .env("PORT", port.to_string())
         .env("HOST", "127.0.0.1")
         .env("REQUIRE_AUTH", "true")
+        .env("ALLOW_REGISTER", "true")
         .env("ADMIN_ROLES", "admin")
         .env("RATE_LIMIT_ALL_PER_SEC", "0")
         .env("RATE_LIMIT_LOGIN_PER_MIN", "3")
@@ -484,16 +486,29 @@ async fn electronic_signature_verify_password_and_state_machine_e2e() {
     assert_eq!(r.status(), 403, "consumed signature token must not be replayable");
 
     // 11. Dedicated per-user rate limit on /auth/verify-password (limit=5) does NOT affect /login
-    // We already made 2 calls for qa_token above; 3 more succeed/401, 6th hits 429.
-    for _ in 0..3 {
+    // We already made 2 calls for qa_token above; 3 more succeed, the 6th hits 429.
+    // Their tokens are bound to one record and target state: only the exact match signs.
+    for (record_id, to, expected) in
+        [(capa_ids[0], "IMPLEMENTATION", 403), (capa_ids[1], "CLOSED", 403), (capa_ids[1], "IMPLEMENTATION", 200)]
+    {
         let r = client
             .post(format!("{}/auth/verify-password", srv.base))
             .bearer_auth(&qa_token)
-            .json(&json!({ "password": "QaSecret#2026", "meaning": "APPROVED" }))
+            .json(&json!({ "password": "QaSecret#2026", "meaning": "APPROVED", "entity": "capas", "record_id": record_id, "to": to }))
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
+        let scoped: Value = r.json().await.unwrap();
+        let r = client
+            .patch(format!("{}/capas/{}", srv.base, capa_ids[1]))
+            .bearer_auth(&qa_token)
+            .header("X-Signature-Token", scoped["data"]["signature_token"].as_str().unwrap())
+            .json(&json!({ "status": "IMPLEMENTATION" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), expected, "token for {} -> {}", record_id, to);
     }
     let r_429 = client
         .post(format!("{}/auth/verify-password", srv.base))

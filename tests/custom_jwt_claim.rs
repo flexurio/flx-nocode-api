@@ -6,6 +6,8 @@
 //! real server. PostgreSQL matters here: `user_id` is a BIGINT and has no implicit
 //! cast from a text parameter.
 
+mod common;
+
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -119,17 +121,11 @@ async fn start_server(query: &str) -> Server {
     });
     std::fs::write(cfg.join("cjc_capas.json"), capas.to_string()).unwrap();
 
-    let (db_type, url_key, url) = match std::env::var("IT_DB_TYPE").ok().as_deref() {
-        Some("postgres") => ("postgres", "POSTGRES_URL", std::env::var("IT_DB_URL").expect("IT_DB_URL")),
-        Some("mysql") => ("mysql", "MYSQL_URL", std::env::var("IT_DB_URL").expect("IT_DB_URL")),
-        _ => ("sqlite", "SQLITE_URL", format!("sqlite://{}", dir.join("test.db").display())),
-    };
     let log_path = dir.join("server.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_flx-nocode-api"))
         .current_dir(&dir)
-        .env("DB_TYPE", db_type)
-        .env(url_key, url)
+        .envs(common::fresh_db(&dir).await)
         .env("LOC_CONFIG", dir.join("config"))
         .env("LOC_STATIC", dir.join("static"))
         .env("LOC_SEED", dir.join("seed"))
@@ -179,6 +175,7 @@ fn admin_token() -> String {
         cs: String::new(),
         jti: Some(format!("cjc-admin-{}", now)),
         typ: None,
+        ext: Default::default(),
     };
     encode(&Header::default(), &claims, &EncodingKey::from_secret(TEST_SECRET.as_bytes())).unwrap()
 }
@@ -249,13 +246,6 @@ async fn custom_jwt_query_fills_cs_claim() {
             .await
             .unwrap();
         let (status, text) = (r.status(), r.text().await.unwrap());
-        if expected == 200 && std::env::var("IT_DB_TYPE").as_deref() == Ok("postgres") {
-            // Every PUT/PATCH by id currently fails on PostgreSQL after the guards ran
-            // (`build_pk_filter` binds the id as text: "bigint = text"). Unrelated to the
-            // claim, so only check that the guard let the PIC through.
-            assert_ne!(status, 403, "pic_nip {}: {}", pic, text);
-            continue;
-        }
         assert_eq!(status, expected, "pic_nip {}: {}", pic, text);
     }
 

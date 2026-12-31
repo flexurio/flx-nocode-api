@@ -16,14 +16,17 @@ pub async fn process_trace_request(
 ) -> Result<WebResponse, String> {
 
     // 1. Auth Check
-    if state.require_auth && !state.is_public_route(&route) {
+    let mut caller = None;
+    if !state.is_anonymous(&route, "TRACE") {
         let claims = get_user_info_from_token(&req, state.clone())
             .map_err(|_| "Invalid token".to_string())?;
 
         if let Err(e) = check_access(&claims, &req) {
             return Err(format!("Unauthorized: {}", e));
         }
+        caller = Some(claims);
     }
+    crate::nocode::row_scope::refuse_unscoped(&table_schema, caller.as_ref(), req.path(), "TRACE")?;
 
     // 2. Schema Check
     if table_schema.table.is_empty() {

@@ -59,7 +59,10 @@ pub fn run_config_lint() -> anyhow::Result<()> {
     for route in raw_routes {
         report.merge(lint_raw_entity(route, &raw_entities[route]));
     }
+    report.merge(crate::nocode::validate::lint_rules(&crate::config::boot_config().rules, &crate::config::boot_config().schemas));
     report.merge(crate::nocode::validate::lint_schedules(&crate::config::boot_config().schedules, &crate::config::boot_config().schemas));
+    report.errors.extend(crate::oidc::lint(&crate::config::boot_config().config.oidc));
+    report.merge(crate::nocode::validate::lint_email_templates(&crate::config::CONFIG_LOCATION, &SCHEMAS.0, &crate::config::boot_config().schedules));
 
     for w in &report.warnings {
         let (route, msg) = split_route(w);
@@ -126,7 +129,7 @@ fn split_route(line: &str) -> (&str, &str) {
 pub async fn run_table_generation(app_state: &web::Data<AppState>) -> anyhow::Result<()> {
     let ds = SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
 
-    for route in CONFIG.routes.iter() {
+    for route in crate::nocode::generate::creation_order(&CONFIG.routes, &SCHEMAS.0) {
         let schema_arc = match SCHEMAS.0.get(route) {
             Some(s) => s.clone(),
             None => {
@@ -212,3 +215,35 @@ pub async fn run_table_generation(app_state: &web::Data<AppState>) -> anyhow::Re
 //         }
 //     });
 // }
+
+/// Refuse keys an attacker could guess: signing tokens with a published example
+/// value lets anyone log in as anyone.
+pub fn check_key(name: &str, value: &str) -> Result<(), String> {
+    const MIN_LEN: usize = 16;
+    const PLACEHOLDERS: [&str; 6] = ["change", "replace_with", "your-", "your_", "placeholder", "example"];
+    let lower = value.trim().to_ascii_lowercase();
+    let problem = if lower.is_empty() {
+        "is not set".to_string()
+    } else if lower.len() < MIN_LEN {
+        format!("is shorter than {} characters", MIN_LEN)
+    } else if PLACEHOLDERS.iter().any(|p| lower.contains(p)) {
+        "still holds an example value".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(format!("{} {}. Generate one with `openssl rand -hex 32` or run `flx-nocode-api init`.", name, problem))
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::check_key;
+
+    #[test]
+    fn weak_keys_are_refused() {
+        for v in ["", "  ", "short", "your-super-secret-key-change-this-in-production", "replace_with_a_long_random_secret"] {
+            let e = check_key("SECRET_KEY", v).unwrap_err();
+            assert!(e.starts_with("SECRET_KEY"), "{e}");
+        }
+        assert!(check_key("SECRET_KEY", "0123456789abcdef0123456789abcdef").is_ok());
+    }
+}

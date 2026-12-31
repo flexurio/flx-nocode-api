@@ -22,7 +22,7 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=builder /app/target/release/flx-nocode-api /app/flx-nocode-api
-RUN mkdir -p /app/static /app/config /app/seed && chown -R app:app /app
+RUN mkdir -p /app/static /app/files /app/config /app/seed && chown -R app:app /app
 USER app
 
 ENV PORT=8080

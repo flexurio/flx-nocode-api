@@ -98,38 +98,39 @@ impl SqlStore {
         sql
     }
 
-    fn compile_create_table_separate(&self, ct: &CreateTable) -> (String, Vec<String>) {
-        // Column lines
-        let mut col_lines: Vec<String> = Vec::with_capacity(ct.columns.len());
-        for c in &ct.columns {
-            let mut line = format!("{} ", c.name);
-            match &c.col_type {
-                ColumnType::Raw(t) => line.push_str(t),
-            }
-            if let Some(coll) = &c.collate
-                && !coll.trim().is_empty() {
-                    line.push_str(" COLLATE ");
-                    line.push_str(coll.trim());
-                }
-            if !c.nullable { line.push_str(" NOT NULL"); }
-            if let Some(def) = &c.default {
-                line.push_str(" DEFAULT ");
-                line.push_str(&self.compile_default_expr(def));
-            }
-            if c.auto_increment {
-                // best-effort: most dialects encode autoinc in type; for MySQL we may append AUTO_INCREMENT
-                if self.db_type == "mysql" {
-                    line.push_str(" AUTO_INCREMENT");
-                }
-            }
-            if c.primary_key_inline {
-                line.push_str(" PRIMARY KEY");
-                if self.db_type == "sqlite" && matches!(c.col_type, ColumnType::Raw(ref t) if t.eq_ignore_ascii_case("INTEGER")) {
-                    // If caller wants AUTOINCREMENT they should specify it in col_type raw
-                }
-            }
-            col_lines.push(line);
+    /// One column as in `CREATE TABLE` or `ALTER TABLE ... ADD`.
+    pub fn column_ddl(&self, c: &crate::storage::ddl::ColumnDef) -> String {
+        let mut line = format!("{} ", c.name);
+        match &c.col_type {
+            ColumnType::Raw(t) => line.push_str(t),
         }
+        if let Some(coll) = &c.collate
+            && !coll.trim().is_empty() {
+                line.push_str(" COLLATE ");
+                line.push_str(coll.trim());
+            }
+        if !c.nullable { line.push_str(" NOT NULL"); }
+        if let Some(def) = &c.default {
+            line.push_str(" DEFAULT ");
+            line.push_str(&self.compile_default_expr(def));
+        }
+        if c.auto_increment {
+            // best-effort: most dialects encode autoinc in type; for MySQL we may append AUTO_INCREMENT
+            if self.db_type == "mysql" {
+                line.push_str(" AUTO_INCREMENT");
+            }
+        }
+        if c.primary_key_inline {
+            line.push_str(" PRIMARY KEY");
+            if self.db_type == "sqlite" && matches!(c.col_type, ColumnType::Raw(ref t) if t.eq_ignore_ascii_case("INTEGER")) {
+                // If caller wants AUTOINCREMENT they should specify it in col_type raw
+            }
+        }
+        line
+    }
+
+    fn compile_create_table_separate(&self, ct: &CreateTable) -> (String, Vec<String>) {
+        let mut col_lines: Vec<String> = ct.columns.iter().map(|c| self.column_ddl(c)).collect();
 
         // Table constraints
         let mut indexes_to_emit: Vec<(Option<String>, Vec<String>, bool)> = vec![];
@@ -728,7 +729,8 @@ impl SqlStore {
     }
 
     /// Build a batch UNION ALL query to validate foreign keys.
-    /// checks: (col_name, ref_table, ref_column, value_to_check)
+    /// checks: (col_name, ref_table, ref_column, value_to_check). Soft-deleted parents do not
+    /// count, unless `accept_deleted`.
     pub fn preview_validate_fk_batch(
         &self,
         // (col_name, ref_table, ref_column, value, type_data) — type_data is the FK column's
@@ -736,6 +738,7 @@ impl SqlStore {
         // variant. Binding an int PK check as TEXT unconditionally made valid FK references
         // fail validation on backends that don't implicitly cast text to int (e.g. Postgres).
         checks: &[(String, String, String, String, String)],
+        accept_deleted: bool,
     ) -> anyhow::Result<(String, Vec<DbParam>)> {
         if checks.is_empty() { return Ok(("".to_string(), vec![])); }
 
@@ -747,9 +750,14 @@ impl SqlStore {
             // Use CASE WHEN EXISTS(...) THEN 1 ELSE 0 END to ensure compatibility (MSSQL doesn't support raw EXISTS in select list)
             // Functionally returns 1 for valid (exists), 0 for invalid.
             idx += 1;
+            let active = if !accept_deleted && crate::registry::is_soft_deletable(ref_table) {
+                " AND deleted_at IS NULL"
+            } else {
+                ""
+            };
             queries.push(format!(
-                "SELECT '{}' as _col, '{}' as _table, CASE WHEN EXISTS(SELECT 1 FROM {} WHERE {} = {}) THEN 1 ELSE 0 END as _valid",
-                col_name, ref_table, ref_table, ref_column, next_placeholder_for(&self.db_type, idx)
+                "SELECT '{}' as _col, '{}' as _table, CASE WHEN EXISTS(SELECT 1 FROM {} WHERE {} = {}{}) THEN 1 ELSE 0 END as _valid",
+                col_name, ref_table, ref_table, ref_column, next_placeholder_for(&self.db_type, idx), active
             ));
             params.push(crate::nocode::pk_utils::dbparam_from_str_and_type(value, type_data));
         }
@@ -758,12 +766,12 @@ impl SqlStore {
     }
 
     /// Build a batch UNION ALL query to validate unique constraints.
-    /// Supports optional PK exclusion for UPDATE operations.
+    /// `exclude_pk` (all key columns) leaves out the row being updated.
     pub fn preview_validate_unique_batch(
         &self,
         table: &str,
         checks: &[UniqueCheck],
-        exclude_pk: Option<(&str, DbParam)>,
+        exclude_pk: &[(String, DbParam)],
     ) -> anyhow::Result<(String, Vec<DbParam>)> {
         if checks.is_empty() { return Ok(("".to_string(), vec![])); }
 
@@ -778,10 +786,16 @@ impl SqlStore {
                  conds.push(format!("{} = {}", col, next_placeholder_for(&self.db_type, idx)));
                  params.push(val.clone());
              }
-             if let Some((pk_col, pk_val)) = &exclude_pk {
-                 idx += 1;
-                 conds.push(format!("{} <> {}", pk_col, next_placeholder_for(&self.db_type, idx)));
-                 params.push(pk_val.clone());
+             if !exclude_pk.is_empty() {
+                 let same_row: Vec<String> = exclude_pk
+                     .iter()
+                     .map(|(pk_col, pk_val)| {
+                         idx += 1;
+                         params.push(pk_val.clone());
+                         format!("{} = {}", pk_col, next_placeholder_for(&self.db_type, idx))
+                     })
+                     .collect();
+                 conds.push(format!("NOT ({})", same_row.join(" AND ")));
              }
              
              // Returns 1 if duplicate exists (invalid), 0 if unique (valid)
@@ -853,15 +867,17 @@ impl DataStore for SqlStore {
         filter: Option<Filter>,
         patch: Value,
     ) -> anyhow::Result<u64> {
-        let (sql, params) = self.build_update(collection, filter.as_ref(), &patch)?;
-        let _ = self.inner.query_with_params(&sql, params).await?;
-        Ok(1)
+        let mut tx = self.begin_tx().await?;
+        let n = tx.update(collection, filter, patch).await?;
+        tx.commit().await?;
+        Ok(n)
     }
 
     async fn delete(&self, collection: &str, filter: Option<Filter>) -> anyhow::Result<u64> {
-        let (sql, params) = self.build_delete(collection, filter.as_ref())?;
-        let _ = self.inner.query_with_params(&sql, params).await?;
-        Ok(1)
+        let mut tx = self.begin_tx().await?;
+        let n = tx.delete(collection, filter).await?;
+        tx.commit().await?;
+        Ok(n)
     }
 
     async fn begin_tx(&self) -> anyhow::Result<Box<dyn TxStore>> {
@@ -1045,6 +1061,11 @@ fn compile_query_with_dialect(db_type: &str, q: &Query) -> (String, Vec<DbParam>
     let mut sql = String::new();
     let mut params = Vec::<DbParam>::new();
     let mut idx = 0usize;
+    if let Some(w) = &q.with {
+        sql.push_str(&format!("WITH {} AS ({}) ", w.name, w.sql));
+        params.extend(w.params.iter().cloned());
+        idx = params.len();
+    }
 
     // Build SELECT list: honor explicit projection if provided; otherwise, derive from group_by/aggs or fallback to *
     let select_list = if !q.projection.is_empty() {

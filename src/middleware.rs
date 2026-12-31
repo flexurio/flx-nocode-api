@@ -59,6 +59,21 @@ where
 
 pub struct GlobalRateLimitMiddleware<S> { service: Rc<S> }
 
+fn too_many(req: ServiceRequest, is_mcp: bool) -> ServiceResponse<BoxBody> {
+    METRICS.record_rate_limit_hit();
+    let resp = if is_mcp {
+        // JSON-RPC shaped so MCP clients can surface the error.
+        HttpResponse::TooManyRequests().insert_header(("retry-after", "1")).json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32000, "message": "Too many requests; retry after 1 second" }
+        }))
+    } else {
+        HttpResponse::TooManyRequests().json(WebResponse { success: false, message: "Too many requests".into(), total_data: 0, data: Value::default() })
+    };
+    req.into_response(resp.map_into_boxed_body())
+}
+
 impl<S> Service<ServiceRequest> for GlobalRateLimitMiddleware<S>
 where
     S: Service<ServiceRequest, Response = ServiceResponse<BoxBody>, Error = Error> + 'static,
@@ -100,23 +115,20 @@ where
             };
             let key = build_key(op, path_seg, &ip);
             let limiter = if method == "GET" { &*RL_WINDOW_GET } else { &*RL_WINDOW_MUTATE };
-            if !limiter.check_and_increment(&key, limit_val as u32) {
-                METRICS.record_rate_limit_hit();  // Record rate limit metric
-                let resp = if is_mcp {
-                    // JSON-RPC shaped so MCP clients can surface the error.
-                    actix_web::HttpResponse::TooManyRequests()
-                        .insert_header(("retry-after", "1"))
-                        .json(serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": null,
-                            "error": { "code": -32000, "message": "Too many requests; retry after 1 second" }
-                        }))
-                        .map_into_boxed_body()
-                } else {
-                    actix_web::HttpResponse::TooManyRequests().json(WebResponse { success: false, message: "Too many requests".into(), total_data: 0, data: Value::default() }).map_into_boxed_body()
-                };
-                let (req_head, _pl) = req.into_parts();
-                return Box::pin(async move { Ok(ServiceResponse::new(req_head, resp)) });
+            let limit = limit_val as u32;
+            if *crate::rate_limit::SHARED {
+                let service = self.service.clone();
+                return Box::pin(async move {
+                    if !limiter.allow(&key, limit).await {
+                        return Ok(too_many(req, is_mcp));
+                    }
+                    METRICS.record_request();
+                    service.call(req).await
+                });
+            }
+            if !limiter.check_and_increment(&key, limit) {
+                let refused = too_many(req, is_mcp);
+                return Box::pin(async move { Ok(refused) });
             }
         }
         METRICS.record_request();  // Record all requests
@@ -148,6 +160,22 @@ pub struct AuthMiddlewareImpl<S> { service: Rc<S> }
 
 const AUTH_WHITELIST: [&str; 6] = ["/login", "/register", "/healthz", "/livez", "/readyz", "/token/refresh"];
 
+fn refuse(req: ServiceRequest, resp: HttpResponse) -> ServiceResponse<BoxBody> {
+    #[allow(unused_mut)]
+    let mut resp = resp.map_into_boxed_body();
+    // MCP spec: a 401 from the MCP endpoint carries a
+    // WWW-Authenticate challenge pointing at the resource metadata.
+    #[cfg(feature = "mcp")]
+    if resp.status() == actix_web::http::StatusCode::UNAUTHORIZED && crate::mcp::MCP_CONFIG.is_mcp_path(req.path()) {
+        let presented = req.headers().contains_key(actix_web::http::header::AUTHORIZATION);
+        let challenge = crate::mcp::auth::www_authenticate(&crate::mcp::MCP_CONFIG, presented);
+        if let Ok(v) = actix_web::http::header::HeaderValue::from_str(&challenge) {
+            resp.headers_mut().insert(actix_web::http::header::WWW_AUTHENTICATE, v);
+        }
+    }
+    req.into_response(resp)
+}
+
 impl<S> Service<ServiceRequest> for AuthMiddlewareImpl<S>
 where
     S: Service<ServiceRequest, Response = ServiceResponse<BoxBody>, Error = Error> + 'static,
@@ -172,24 +200,38 @@ where
             let fut = self.service.call(req);
             return Box::pin(fut);
         }
-        // Access AppState to evaluate public routes
-        let is_public = req
-            .app_data::<web::Data<AppState>>()
-            .map(|st| {
-                let route = req.path().trim_start_matches('/');
-                // `GET /<route>/{id}` is as public as `GET /<route>`; writes by id are not.
-                st.is_public_route(route)
-                    || (req.method() == actix_web::http::Method::GET
-                        && route.trim_end_matches('/').split_once('/').is_some_and(|(entity, id)| {
-                            !id.contains('/')
-                                && st.is_public_route(entity)
-                                && crate::registry::schema(entity).is_some()
-                        }))
-            })
-            .unwrap_or(false);
+        // Routes opened to anonymous callers (`route_publics`)
+        let is_public = {
+            let route = req.path().trim_matches('/');
+            let method = req.method().as_str();
+            crate::registry::is_public(route, method)
+                // `/<route>/{id}` follows `/<route>`.
+                || route.split_once('/').is_some_and(|(entity, id)| {
+                    // `/<route>/{id}/files/{column}` shows a part of the same record.
+                    (!id.contains('/') || method == "GET" && id.split('/').nth(1) == Some("files") && id.split('/').count() == 3)
+                        && crate::registry::is_public(entity, method)
+                        && crate::registry::schema(entity).is_some()
+                })
+        };
         if is_public {
             let fut = self.service.call(req);
             return Box::pin(fut);
+        }
+        // Tokens of an OpenID Connect provider: their keys may have to be fetched.
+        if let Some(state) = req.app_data::<web::Data<AppState>>().filter(|s| s.require_auth).cloned()
+            && let Some(presented) = crate::oidc::presented(req.request())
+        {
+            let service = self.service.clone();
+            return Box::pin(async move {
+                match crate::oidc::authenticate(&state, presented).await {
+                    Ok(claims) => {
+                        use actix_web::HttpMessage;
+                        req.extensions_mut().insert(claims);
+                        service.call(req).await
+                    }
+                    Err(e) => Ok(refuse(req, HttpResponse::Unauthorized().json(e))),
+                }
+            });
         }
         // Validate token
         if let Some(app_state) = req.app_data::<web::Data<AppState>>() {
@@ -202,22 +244,8 @@ where
                     Box::pin(fut)
                 }
                 Err(err_resp) => {
-                    #[allow(unused_mut)]
-                    let mut resp = err_resp.map_into_boxed_body();
-                    // MCP spec: a 401 from the MCP endpoint carries a
-                    // WWW-Authenticate challenge pointing at the resource metadata.
-                    #[cfg(feature = "mcp")]
-                    if resp.status() == actix_web::http::StatusCode::UNAUTHORIZED
-                        && crate::mcp::MCP_CONFIG.is_mcp_path(req.path())
-                    {
-                        let presented = req.headers().contains_key(actix_web::http::header::AUTHORIZATION);
-                        let challenge = crate::mcp::auth::www_authenticate(&crate::mcp::MCP_CONFIG, presented);
-                        if let Ok(v) = actix_web::http::header::HeaderValue::from_str(&challenge) {
-                            resp.headers_mut().insert(actix_web::http::header::WWW_AUTHENTICATE, v);
-                        }
-                    }
-                    let (parts, _pl) = req.into_parts();
-                    Box::pin(async move { Ok(ServiceResponse::new(parts, resp)) })
+                    let refused = refuse(req, *err_resp);
+                    Box::pin(async move { Ok(refused) })
                 }
             }
         } else {
@@ -243,7 +271,7 @@ fn route_label(path: &str) -> String {
         return "root".to_string();
     }
     if crate::registry::current().schemas.contains_key(seg)
-        || matches!(seg, "login" | "register" | "auth" | "roles" | "healthz" | "livez" | "readyz" | "metrics" | "static" | "email" | "import" | "export" | "validate" | "generate" | "seed" | "mcp" | "admin" | "audit_trail")
+        || matches!(seg, "login" | "register" | "auth" | "roles" | "healthz" | "livez" | "readyz" | "metrics" | "static" | "email" | "import" | "export" | "validate" | "generate" | "seed" | "mcp" | "admin" | "audit_trail" | "tasks" | "events" | "meta" | "openapi.json")
     {
         seg.to_string()
     } else {

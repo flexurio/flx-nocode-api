@@ -1,0 +1,13 @@
+{
+  "routes": [
+    "flx_users",
+    "flx_roles",
+    "supplier",
+    "product",
+    "purchase_order",
+    "purchase_order_item",
+    "goods_receipt",
+    "goods_receipt_item"
+  ],
+  "route_publics": []
+}

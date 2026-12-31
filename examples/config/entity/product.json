@@ -1,0 +1,109 @@
+{
+  "table": "product",
+  "primary_key": {
+    "columns": [
+      "id"
+    ]
+  },
+  "columns": [
+    {
+      "name": "id",
+      "type_data": "bigint",
+      "nullable": false,
+      "auto_increment": true
+    },
+    {
+      "name": "sku",
+      "type_data": "varchar(30)",
+      "nullable": false
+    },
+    {
+      "name": "name",
+      "type_data": "varchar(150)",
+      "nullable": false
+    },
+    {
+      "name": "qty_on_hand",
+      "type_data": "decimal(15,3)",
+      "nullable": false,
+      "default": "0"
+    },
+    {
+      "name": "created_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "created_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "updated_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "updated_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    },
+    {
+      "name": "deleted_at",
+      "type_data": "timestamp",
+      "nullable": true
+    },
+    {
+      "name": "deleted_by_id",
+      "type_data": "bigint",
+      "nullable": true
+    }
+  ],
+  "indexes": [
+    {
+      "name": "uq_product_sku",
+      "columns": [
+        "sku"
+      ],
+      "unique": true
+    }
+  ],
+  "auto_generate": true,
+  "get": {
+    "enable_method": true,
+    "columns": [
+      "id",
+      "sku",
+      "name",
+      "qty_on_hand",
+      "created_at"
+    ],
+    "parameters": [
+      "id.eq",
+      "sku.eq",
+      "name.eq",
+      "qty_on_hand.eq"
+    ],
+    "order_by": [
+      "id"
+    ]
+  },
+  "post": {
+    "enable_method": true,
+    "columns": [
+      "sku*",
+      "name*"
+    ]
+  },
+  "put": {
+    "enable_method": true,
+    "columns": [
+      "sku",
+      "name"
+    ]
+  },
+  "del": {
+    "enable_method": true,
+    "type_delete": "soft"
+  }
+}

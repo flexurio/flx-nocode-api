@@ -115,6 +115,9 @@ pub async fn seed_and_take(tx: &mut (dyn TxStore + '_), dialect: &str, scope: &s
     });
     match tx.insert(TABLE, doc).await {
         Ok(_) => Ok(seed_last + 1),
+        // Anything else (deadlock, timeout) may have ended the whole transaction:
+        // going on would run the rest of it outside one.
+        Err(e) if !is_duplicate_key_error(&e) => Err(e),
         Err(_) => {
             let _ = tx.raw_execute(rollback, vec![]).await;
             try_increment(tx, scope).await?.ok_or_else(|| anyhow!("sequence {} could not be initialised", scope))
@@ -123,7 +126,7 @@ pub async fn seed_and_take(tx: &mut (dyn TxStore + '_), dialect: &str, scope: &s
 }
 
 /// True when `e` is a unique / primary-key violation on any supported dialect.
-fn is_duplicate_key_error(e: &anyhow::Error) -> bool {
+pub fn is_duplicate_key_error(e: &anyhow::Error) -> bool {
     let msg = e.to_string().to_ascii_lowercase();
     ["unique", "duplicate", "primary key", "23505", "1062", "2627", "2601", "1555", "2067"]
         .iter()

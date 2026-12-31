@@ -97,13 +97,6 @@ async fn audit_trail_get(
     req: HttpRequest,
     parameters: web::Query<Value>,
 ) -> HttpResponse {
-    if state.db_type == crate::model::DbType::Mongodb {
-        return json_err(
-            actix_web::http::StatusCode::NOT_IMPLEMENTED,
-            "Audit trail table is only supported on SQL backends",
-        );
-    }
-
     let params_map = match parameters.into_inner() {
         Value::Object(map) => map,
         _ => return json_err(actix_web::http::StatusCode::BAD_REQUEST, "Invalid parameters format"),
@@ -149,7 +142,21 @@ async fn audit_trail_get(
                     format!("Forbidden: role is not permitted to read audit trail for entity '{}'", req_entity),
                 );
             }
-            allowed_entities = Some(readable);
+            let param = |name: &str| {
+                let v = params_map.get(&format!("{}.eq", name)).or_else(|| params_map.get(name))?;
+                v.as_str().map(str::trim).filter(|s| !s.is_empty())
+            };
+            let scoped = crate::nocode::row_scope::audit_entities(&state, &claims, readable, param("entity"), param("record_id"));
+            match scoped.await {
+                Ok(entities) if entities.is_empty() => {
+                    return json_err(
+                        actix_web::http::StatusCode::FORBIDDEN,
+                        "Forbidden: row_scope limits this caller to the audit trail of its own records; pass entity and record_id",
+                    );
+                }
+                Ok(entities) => allowed_entities = Some(entities),
+                Err(e) => return crate::error::ApiError::respond_message(&e),
+            }
         }
     }
 
@@ -297,6 +304,96 @@ async fn entity_delete(
     )
 }
 
+async fn entity_restore(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let (route, id) = path.into_inner();
+    let schema = match resolve(&state, &route) { Ok(s) => s, Err(r) => return *r };
+    if is_audit_trail_target(&route, &schema) {
+        return audit_trail_immutable_err();
+    }
+    if !schema.del.enable_method {
+        return method_disabled(&route, req.method());
+    }
+    match crate::nocode::services::data_delete_service::process_restore_request(&state, &route, &schema, &id, &req).await {
+        Ok(done) => HttpResponse::Ok().json(done),
+        Err(e) => e.respond(),
+    }
+}
+
+/// `POST /files/{route}/{column}`: a file for a record that is saved afterwards.
+async fn file_upload(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>, mut form: Multipart) -> HttpResponse {
+    use actix_web::http::StatusCode;
+    use futures_util::StreamExt;
+    let (route, name) = path.into_inner();
+    let schema = match resolve(&state, &route) { Ok(s) => s, Err(r) => return *r };
+    let Some(column) = schema.columns.iter().find(|c| c.name == name && c.file.is_some()) else {
+        return json_err(StatusCode::NOT_FOUND, format!("'{}' has no file column '{}'", route, name));
+    };
+    let caller = caller_of(&req);
+    if state.require_auth && !caller.as_ref().is_some_and(|c| crate::files::may_upload(c, &route, &name)) {
+        return json_err(StatusCode::FORBIDDEN, format!("Forbidden: you may not write '{}' of '{}'", name, route));
+    }
+    let max = column.file.as_ref().map_or(0, |f| f.max_bytes());
+    while let Some(part) = form.next().await {
+        let mut part = match part {
+            Ok(p) => p,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("Failed to parse request payload: {}", e)),
+        };
+        let Some(filename) = part.content_disposition().and_then(|cd| cd.get_filename()).map(str::to_string) else { continue };
+        let content = match crate::helpers::read_part(&mut part, max).await {
+            Ok(c) => c,
+            Err(e) => return json_err(e.as_response_error().status_code(), e.to_string()),
+        };
+        return match crate::files::store(&state, &route, column, &filename, content, caller.as_ref().map(|c| c.id.as_str())).await {
+            Ok(file) => envelope("Success", 1, file),
+            Err(e) => e.respond(),
+        };
+    }
+    json_err(StatusCode::BAD_REQUEST, "Send the file as a part of a multipart form")
+}
+
+/// `GET /{route}/{id}/files/{column}[?inline=true|?info=true]`
+async fn file_download(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String, String)>, query: QueryMap) -> HttpResponse {
+    use actix_web::http::header::{self, Charset, ContentDisposition, DispositionParam, DispositionType, ExtendedValue};
+    let (route, id, column) = path.into_inner();
+    let schema = match resolve(&state, &route) { Ok(s) => s, Err(r) => return *r };
+    let caller = if state.is_anonymous(&route, "GET") { None } else { caller_of(&req) };
+    if caller.is_none() && !state.is_anonymous(&route, "GET") {
+        return json_err(actix_web::http::StatusCode::UNAUTHORIZED, "Invalid token");
+    }
+    let file = match crate::files::of_record(&state, caller.as_ref(), &route, &schema, &id, &column).await {
+        Ok(f) => f,
+        Err(e) => return e.respond(),
+    };
+    let asked = |name: &str| query.get(name).is_some_and(|v| v == "true" || v == "1");
+    if asked("info") {
+        return envelope("Success", 1, file.describe());
+    }
+    let etag = format!("\"{}\"", file.sha256);
+    if req.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains(&etag)) {
+        return HttpResponse::NotModified().insert_header((header::ETAG, etag)).finish();
+    }
+    let content = match file.content().await {
+        Ok(c) => c,
+        Err(e) => return e.respond(),
+    };
+    let plain: String = file.name.chars().map(|c| if c.is_ascii() && !matches!(c, '"' | '\\') { c } else { '_' }).collect();
+    let disposition = ContentDisposition {
+        disposition: if asked("inline") && file.is_displayable() { DispositionType::Inline } else { DispositionType::Attachment },
+        parameters: vec![
+            DispositionParam::Filename(plain),
+            DispositionParam::FilenameExt(ExtendedValue { charset: Charset::Ext("UTF-8".into()), language_tag: None, value: file.name.clone().into_bytes() }),
+        ],
+    };
+    HttpResponse::Ok()
+        .content_type(file.mime.clone())
+        .insert_header((header::ETAG, etag))
+        .insert_header((header::CACHE_CONTROL, "private, no-cache"))
+        .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .insert_header(disposition)
+        .no_chunking(file.size)
+        .streaming(content)
+}
+
 /// PUT and PATCH on `/{route}/{id}` share the update handler (PATCH = partial / status update).
 async fn entity_put(
     state: web::Data<AppState>,
@@ -412,31 +509,9 @@ async fn entity_seed(state: web::Data<AppState>, req: HttpRequest, path: Path<St
 
 // ── Admin: hot reload ─────────────────────────────────────────────────────────
 
-/// Roles allowed to call `/admin/*`. Matched against the part before `/` of
-/// each JWT role entry (`flx_roles/127` → `flx_roles`). Env `ADMIN_ROLES`.
-fn admin_roles() -> Vec<String> {
-    std::env::var("ADMIN_ROLES")
-        .unwrap_or_else(|_| "admin,Super Admin,Administrator,flx_roles".to_string())
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 fn is_admin(state: &AppState, req: &HttpRequest) -> bool {
-    if !state.require_auth {
-        return true;
-    }
     use actix_web::HttpMessage;
-    let Some(claims) = req.extensions().get::<crate::auth::Claims>().cloned() else { return false };
-    if claims.id == "1" {
-        return true;
-    }
-    let allowed = admin_roles();
-    claims
-        .get_roles()
-        .iter()
-        .any(|r| allowed.iter().any(|a| r.split('/').next().unwrap_or("") == a))
+    !state.require_auth || req.extensions().get::<crate::auth::Claims>().is_some_and(crate::auth::is_admin)
 }
 
 async fn admin_reload(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
@@ -453,6 +528,37 @@ async fn admin_reload(state: web::Data<AppState>, req: HttpRequest) -> HttpRespo
         Err(e) => {
             log_output("ERROR", "CONFIG-RELOAD", "admin", e.clone(), true);
             json_err(actix_web::http::StatusCode::UNPROCESSABLE_ENTITY, format!("Reload rejected, previous configuration kept: {}", e))
+        }
+    }
+}
+
+/// `POST /admin/migrate?dry_run=false&allow_destructive=true`: compare the entity files in service
+/// with the database; without `dry_run=false` nothing is changed.
+async fn admin_migrate(state: web::Data<AppState>, req: HttpRequest, query: web::Query<std::collections::HashMap<String, String>>) -> HttpResponse {
+    use actix_web::HttpMessage;
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    let flag = |name: &str| query.get(name).map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let dry_run = flag("dry_run") != Some(false);
+    let actor = req.extensions().get::<crate::auth::Claims>().map(|c| c.id.clone()).unwrap_or_default();
+    let schemas = registry::current().schemas.clone();
+    let run = crate::nocode::migrate::run(&state.db, state.db_type.as_str(), &schemas, &actor, dry_run, flag("allow_destructive") == Some(true));
+    match run.await {
+        Ok(report) => {
+            let done = report.failed.is_none();
+            let message = match (&report.failed, dry_run) {
+                (Some((step, _)), _) => format!("Migration stopped at '{}' of '{}'", step.name, step.table),
+                (None, true) => format!("{} step(s) pending", report.pending.len()),
+                (None, false) => format!("{} step(s) applied, {} pending", report.applied.len(), report.pending.len()),
+            };
+            let total = report.applied.len() + if dry_run { report.pending.len() } else { 0 };
+            let body = WebResponse { success: done, message, total_data: total as i32, data: serde_json::to_value(report).unwrap_or(Value::Null) };
+            if done { HttpResponse::Ok().json(body) } else { HttpResponse::UnprocessableEntity().json(body) }
+        }
+        Err(e) => {
+            log_output("ERROR", "MIGRATE", "admin", e.clone(), true);
+            crate::error::ApiError::respond_message(&e)
         }
     }
 }
@@ -569,6 +675,312 @@ async fn admin_run_schedule(
     }
 }
 
+// ── Admin: outbox ─────────────────────────────────────────────────────────────
+
+type QueryMap = web::Query<std::collections::HashMap<String, String>>;
+
+fn outbox_failed(e: anyhow::Error) -> HttpResponse {
+    crate::error::ApiError::respond_message(&format!("Error reading outbox: {}", e))
+}
+
+async fn admin_outbox_list(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    match crate::nocode::outbox::list(&state, &query).await {
+        Ok((rows, next)) => with_cursor(envelope("Success", rows.len(), Value::Array(rows)), next),
+        Err(e) => outbox_failed(e),
+    }
+}
+
+async fn admin_outbox_get(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>) -> HttpResponse {
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    match crate::nocode::outbox::get(&state, path.into_inner()).await {
+        Ok(Some(row)) => envelope("Success", 1, row),
+        Ok(None) => json_err(actix_web::http::StatusCode::NOT_FOUND, "Delivery not found"),
+        Err(e) => outbox_failed(e),
+    }
+}
+
+/// `POST /admin/outbox/replay` and `POST /admin/outbox/{id}/replay`.
+async fn admin_outbox_replay(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    let id = match req.match_info().get("id").map(str::parse::<i64>) {
+        None => None,
+        Some(Ok(id)) => Some(id),
+        Some(Err(_)) => return json_err(actix_web::http::StatusCode::NOT_FOUND, "Delivery not found"),
+    };
+    match crate::nocode::outbox::replay(&state, id, &query).await {
+        Ok(0) if id.is_some() => json_err(actix_web::http::StatusCode::NOT_FOUND, "No finished delivery with this id"),
+        Ok(n) => envelope(&format!("{} delivery(ies) queued again", n), n as usize, Value::Null),
+        Err(e) => outbox_failed(e),
+    }
+}
+
+async fn events_get(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    crate::nocode::events::open(state, caller_of(&req), query.get("entity").map_or("", String::as_str))
+}
+
+/// Add `X-Next-Cursor`, the `after` of the next page.
+fn with_cursor(mut res: HttpResponse, next: Option<i64>) -> HttpResponse {
+    if let Some(next) = next {
+        res.headers_mut().insert(actix_web::http::header::HeaderName::from_static("x-next-cursor"), next.into());
+    }
+    res
+}
+
+// ── Admin: configuration ──────────────────────────────────────────────────────
+
+fn answer_config(result: Result<Value, crate::error::ApiError>) -> HttpResponse {
+    match result {
+        Ok(data) => envelope("Success", 1, data),
+        Err(e) => e.respond(),
+    }
+}
+
+fn admin_only(state: &AppState, req: &HttpRequest) -> Result<String, Box<HttpResponse>> {
+    if !is_admin(state, req) {
+        return Err(json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required").into());
+    }
+    Ok(caller_of(req).map(|c| c.id).unwrap_or_default())
+}
+
+async fn config_overview(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    answer_config(crate::nocode::config_admin::overview(&state).await)
+}
+
+async fn config_document(state: web::Data<AppState>, req: HttpRequest, path: Path<String>) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    answer_config(crate::nocode::config_admin::document(&path))
+}
+
+async fn config_history(state: web::Data<AppState>, req: HttpRequest, query: QueryMap) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    let number = |name: &str| query.get(name).and_then(|v| v.parse::<i64>().ok());
+    match crate::nocode::config_admin::history(&state, number("after"), number("limit").unwrap_or(50)).await {
+        Ok((rows, next)) => with_cursor(envelope("Success", rows.len(), Value::Array(rows)), next),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn config_change(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    answer_config(crate::nocode::config_admin::change(&state, path.into_inner()).await)
+}
+
+fn audit_config(req: &HttpRequest, actor: String, result: &Result<Value, crate::error::ApiError>) {
+    if let Ok(done) = result && let Some(change) = done["change"].as_i64() {
+        crate::audit::write_audit(&crate::audit::AuditEntry {
+            at: chrono::Local::now().to_rfc3339(),
+            actor_id: actor,
+            action: "CONFIG",
+            route: &done["documents"].to_string(),
+            id: Some(&change.to_string()),
+            ip: Some(crate::helpers::get_client_ip(req).as_str()),
+        });
+    }
+}
+
+async fn config_apply(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::nocode::config_admin::ChangeSet>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    let result = crate::nocode::config_admin::apply(&state, body.into_inner(), &actor).await;
+    audit_config(&req, actor, &result);
+    answer_config(result)
+}
+
+async fn config_rollback(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::nocode::config_admin::Rollback>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    let result = crate::nocode::config_admin::rollback(&state, body.into_inner(), &actor).await;
+    audit_config(&req, actor, &result);
+    answer_config(result)
+}
+
+// ── API keys ──────────────────────────────────────────────────────────────────
+
+async fn api_key_list(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    match crate::api_keys::list(&state).await {
+        Ok(keys) => envelope("Success", keys.len(), Value::Array(keys)),
+        Err(e) => e.respond(),
+    }
+}
+
+fn audit_key(req: &HttpRequest, actor: String, action: &str, id: &str) {
+    crate::audit::write_audit(&crate::audit::AuditEntry {
+        at: chrono::Local::now().to_rfc3339(),
+        actor_id: actor,
+        action,
+        route: crate::api_keys::TABLE,
+        id: Some(id),
+        ip: Some(crate::helpers::get_client_ip(req).as_str()),
+    });
+}
+
+async fn api_key_create(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::api_keys::NewKey>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    match crate::api_keys::create(&state, body.into_inner(), &actor).await {
+        Ok(key) => {
+            audit_key(&req, actor, "API_KEY_CREATE", &key["id"].to_string());
+            envelope("Success", 1, key)
+        }
+        Err(e) => e.respond(),
+    }
+}
+
+async fn api_key_revoke(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    let id = path.into_inner();
+    match crate::api_keys::revoke(&state, id).await {
+        Ok(()) => {
+            audit_key(&req, actor, "API_KEY_REVOKE", &id.to_string());
+            envelope("API key revoked", 1, Value::Null)
+        }
+        Err(e) => e.respond(),
+    }
+}
+
+// ── Metadata ──────────────────────────────────────────────────────────────────
+
+async fn meta_list(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    let routes = crate::nocode::meta::list(&state, caller_of(&req).as_ref());
+    envelope("Success", routes.len(), Value::Array(routes))
+}
+
+async fn meta_get(state: web::Data<AppState>, req: HttpRequest, path: Path<String>) -> HttpResponse {
+    match crate::nocode::meta::describe(&state, caller_of(&req).as_ref(), &path) {
+        Some(meta) => envelope("Success", 1, meta),
+        None => json_err(actix_web::http::StatusCode::NOT_FOUND, format!("'{}' is not an entity you can use", path)),
+    }
+}
+
+async fn openapi_get(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    HttpResponse::Ok().json(crate::nocode::meta::openapi(&state, caller_of(&req).as_ref()))
+}
+
+// ── Approvals ─────────────────────────────────────────────────────────────────
+
+fn envelope(message: &str, total: usize, data: Value) -> HttpResponse {
+    HttpResponse::Ok().json(WebResponse { success: true, message: message.into(), total_data: total as i32, data })
+}
+
+/// The authenticated caller; `None` for an anonymous request (public route, `REQUIRE_AUTH=false`).
+fn caller_of(req: &HttpRequest) -> Option<crate::auth::Claims> {
+    use actix_web::HttpMessage;
+    req.extensions().get::<crate::auth::Claims>().cloned()
+}
+
+/// Tasks belong to people: without an identity there is nothing to list or answer.
+fn person_of(req: &HttpRequest) -> Result<crate::auth::Claims, Box<HttpResponse>> {
+    caller_of(req)
+        .filter(|c| !c.id.is_empty())
+        .ok_or_else(|| json_err(actix_web::http::StatusCode::UNAUTHORIZED, "Tasks need an authenticated caller").into())
+}
+
+async fn tasks_get(state: web::Data<AppState>, req: HttpRequest, query: web::Query<std::collections::HashMap<String, String>>) -> HttpResponse {
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    let number = |name: &str| query.get(name).and_then(|v| v.parse::<i64>().ok());
+    let limit = number("limit").unwrap_or(20).clamp(1, 100) as usize;
+    let entity = query.get("entity").map(String::as_str).filter(|s| !s.is_empty());
+    match crate::nocode::approval::inbox(&state, &claims, entity, number("after").unwrap_or(0), limit).await {
+        Ok((tasks, next)) => {
+            let total = tasks.len();
+            with_cursor(envelope("Success", total, Value::Array(tasks)), next)
+        }
+        Err(e) => e.respond(),
+    }
+}
+
+async fn task_answer(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>, body: web::Json<crate::nocode::approval::Answer>) -> HttpResponse {
+    use crate::nocode::audit_trail;
+    use crate::nocode::repositories::data_update_repo::SignatureHeader;
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    let id = path.into_inner();
+    let (reason, request_id) = (audit_trail::extract_change_reason(&req), audit_trail::extract_request_id(&req));
+    let signature = audit_trail::extract_signature_token(&req).map(|t| crate::auth::verify_signature_token(&t));
+    let ctx = crate::nocode::approval::AnswerContext {
+        claims: &claims,
+        auth_token: req.headers().get("Authorization").and_then(|h| h.to_str().ok()),
+        reason: reason.as_deref(),
+        request_id: request_id.as_deref(),
+        signature: match &signature {
+            None => SignatureHeader::Missing,
+            Some(Ok(sig)) => SignatureHeader::Valid(sig),
+            Some(Err(e)) => SignatureHeader::Invalid(e),
+        },
+    };
+    match crate::nocode::approval::answer(&state, id, &body, &ctx).await {
+        Ok(data) => {
+            crate::audit::write_audit(&crate::audit::AuditEntry {
+                at: chrono::Local::now().to_rfc3339(),
+                actor_id: claims.id.clone(),
+                action: "ANSWER",
+                route: "tasks",
+                id: Some(&id.to_string()),
+                ip: Some(crate::helpers::get_client_ip(&req).as_str()),
+            });
+            envelope("Answer recorded", 1, data)
+        }
+        Err(e) => e.respond(),
+    }
+}
+
+async fn delegations_get(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    match crate::nocode::approval::delegates(&state, &claims).await {
+        Ok(list) => envelope("Success", list.len(), Value::Array(list)),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn delegations_post(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::nocode::approval::NewDelegate>) -> HttpResponse {
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    match crate::nocode::approval::add_delegate(&state, &claims, &body).await {
+        Ok(row) => envelope("Delegation saved", 1, row),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn delegations_delete(state: web::Data<AppState>, req: HttpRequest, path: Path<i64>) -> HttpResponse {
+    let claims = match person_of(&req) { Ok(c) => c, Err(r) => return *r };
+    match crate::nocode::approval::revoke_delegate(&state, &claims, path.into_inner()).await {
+        Ok(()) => envelope("Delegation ended", 1, Value::Null),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn record_transitions(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let (route, id) = path.into_inner();
+    if let Err(r) = resolve(&state, &route) {
+        return *r;
+    }
+    match crate::nocode::approval::transitions(&state, caller_of(&req).as_ref(), &route, &id).await {
+        Ok(data) => envelope("Success", data["transitions"].as_array().map_or(0, Vec::len), data),
+        Err(e) => e.respond(),
+    }
+}
+
+async fn record_approvals(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let (route, id) = path.into_inner();
+    if let Err(r) = resolve(&state, &route) {
+        return *r;
+    }
+    let claims = caller_of(&req);
+    if req.method() == actix_web::http::Method::POST
+        && let Err(e) = crate::nocode::approval::start(&state, claims.as_ref(), &route, &id).await
+    {
+        return e.respond();
+    }
+    match crate::nocode::approval::history(&state, claims.as_ref(), &route, &id).await {
+        Ok(rounds) => envelope("Success", rounds.len(), Value::Array(rounds)),
+        Err(e) => e.respond(),
+    }
+}
+
 // ── Public registration function ──────────────────────────────────────────────
 
 /// Register all routes — static (core) and dynamic (nocode) — on `cfg`.
@@ -666,7 +1078,19 @@ pub fn configure_routes(
 
     // ── Admin: live configuration & schedules ────────────────────────────────
     cfg.service(web::resource("/admin/reload").route(web::post().to(admin_reload)));
+    cfg.service(web::resource("/admin/migrate").route(web::post().to(admin_migrate)));
     cfg.service(web::resource("/admin/registry").route(web::get().to(admin_registry)));
+    cfg.service(web::resource("/admin/config").route(web::get().to(config_overview)).route(web::post().to(config_apply)));
+    cfg.service(web::resource("/admin/config/history").route(web::get().to(config_history)));
+    cfg.service(web::resource("/admin/config/history/{id}").route(web::get().to(config_change)));
+    cfg.service(web::resource("/admin/config/rollback").route(web::post().to(config_rollback)));
+    cfg.service(web::resource("/admin/config/doc/{document:.+}").route(web::get().to(config_document)));
+    cfg.service(web::resource("/admin/api-keys").route(web::get().to(api_key_list)).route(web::post().to(api_key_create)));
+    cfg.service(web::resource("/admin/api-keys/{id}").route(web::delete().to(api_key_revoke)));
+    cfg.service(web::resource("/admin/outbox").route(web::get().to(admin_outbox_list)));
+    cfg.service(web::resource("/admin/outbox/replay").route(web::post().to(admin_outbox_replay)));
+    cfg.service(web::resource("/admin/outbox/{id}").route(web::get().to(admin_outbox_get)));
+    cfg.service(web::resource("/admin/outbox/{id}/replay").route(web::post().to(admin_outbox_replay)));
     cfg.service(web::resource("/admin/schedules").route(web::get().to(admin_list_schedules)));
     cfg.service(web::resource("/admin/schedules/{name}/run").route(web::post().to(admin_run_schedule)));
     log_ep(do_log, "CORE ENDPOINT", "POST", host, &port_str, "admin/reload | admin/schedules/{name}/run");
@@ -690,6 +1114,41 @@ pub fn configure_routes(
     );
     log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "audit_trail");
 
+    // ── Approval inbox. An entity named `tasks` keeps its own endpoint. ───────
+    for name in ["tasks", "approvals"] {
+        cfg.service(
+            web::scope(&format!("/{}", name))
+                .guard(actix_web::guard::fn_guard(move |_| registry::schema(name).is_none()))
+                .service(web::resource("").route(web::get().to(tasks_get)))
+                .service(web::resource("/delegations").route(web::get().to(delegations_get)).route(web::post().to(delegations_post)))
+                .service(web::resource("/delegations/{id}").route(web::delete().to(delegations_delete)))
+                .service(web::resource("/{id}").route(web::post().to(task_answer))),
+        );
+    }
+    log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "tasks | tasks/delegations");
+
+    // ── Change stream. An entity named `events` keeps its own endpoint. ───────
+    for name in ["events", "changes"] {
+        cfg.service(
+            web::resource(format!("/{}", name))
+                .guard(actix_web::guard::fn_guard(move |_| registry::schema(name).is_none()))
+                .route(web::get().to(events_get)),
+        );
+    }
+    log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "events");
+
+    // ── Descriptions of the entities. An entity named `meta` keeps its own endpoint. ──
+    cfg.service(web::resource("/openapi.json").route(web::get().to(openapi_get)));
+    for name in ["meta", "describe"] {
+        cfg.service(
+            web::scope(&format!("/{}", name))
+                .guard(actix_web::guard::fn_guard(move |_| registry::schema(name).is_none()))
+                .service(web::resource("").route(web::get().to(meta_list)))
+                .service(web::resource("/{route}").route(web::get().to(meta_get))),
+        );
+    }
+    log_ep(do_log, "CORE ENDPOINT", "GET", host, &port_str, "meta | meta/{route} | openapi.json");
+
     // ── Dynamic nocode routes (resolved per request from the registry) ────────
     // Specific prefixes first, then the two catch-alls.
     cfg.service(web::resource("/import/{route}").route(web::post().to(entity_import)));
@@ -702,6 +1161,15 @@ pub fn configure_routes(
     cfg.service(web::resource("/generate/table/{route}").route(web::post().to(entity_generate_table)));
     cfg.service(web::resource("/generate/seed/{route}").route(web::post().to(entity_seed)));
     cfg.service(web::resource("/seed/{route}").route(web::post().to(entity_seed)));
+    cfg.service(web::resource("/{route}/{id}/restore").route(web::post().to(entity_restore)));
+    cfg.service(web::resource("/{route}/{id}/files/{column}").route(web::get().to(file_download)));
+    cfg.service(web::resource("/files/{route}/{column}").route(web::post().to(file_upload)));
+    cfg.service(web::resource("/{route}/{id}/transitions").route(web::get().to(record_transitions)));
+    cfg.service(
+        web::resource("/{route}/{id}/approvals")
+            .route(web::get().to(record_approvals))
+            .route(web::post().to(record_approvals)),
+    );
     cfg.service(
         web::resource("/{route}")
             .route(web::get().to(entity_get))

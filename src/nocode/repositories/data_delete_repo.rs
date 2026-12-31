@@ -1,12 +1,12 @@
-use actix_web::web;
 use crate::AppState;
 use crate::model::{TableSchema, ReferenceForeignKey};
 use crate::storage::sql_store::{SqlStore, InsertValue};
 use crate::log::log_output;
 use crate::nocode::foreign_key::process_foreign_keys_delete_update_txstore;
-use crate::nocode::repositories::data_update_repo::{BAD_REQUEST_PREFIX, NOT_FOUND_PREFIX};
-use crate::nocode::pk_utils::{build_pk_filter, dbparam_from_str_and_type, json_value_from_str_and_type};
-use chrono::Local;
+use crate::nocode::repositories::data_update_repo::{BAD_REQUEST_PREFIX, CONFLICT_PREFIX, NOT_FOUND_PREFIX, json_to_i64};
+use crate::database::state::DbParam;
+use crate::nocode::pk_utils::{dbparam_from_str_and_type, pk_filter};
+use crate::storage::ast::Filter as QF;
 use serde_json::Value;
 
 /// Reject the delete of a record locked by any `locked_when` rule, or outside
@@ -14,7 +14,6 @@ use serde_json::Value;
 fn check_delete_allowed(
     table_schema: &TableSchema,
     record: &serde_json::Map<String, Value>,
-    id_raw: &str,
 ) -> Result<(), String> {
     if let Some((field, actual)) = table_schema.locked_when.iter().find_map(|r| r.matched_condition(record)) {
         return Err(format!(
@@ -25,9 +24,6 @@ fn check_delete_allowed(
         ));
     }
     let allowed = &table_schema.del.allowed_when;
-    if !allowed.is_empty() && record.is_empty() {
-        return Err(format!("{}{} not found", NOT_FOUND_PREFIX, id_raw));
-    }
     for (field, expected) in allowed {
         let actual = record.get(field);
         if !crate::model::condition_matches(expected, actual) {
@@ -48,21 +44,78 @@ fn check_delete_allowed(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn perform_delete_sql(
-    state: &web::Data<AppState>,
+/// `If-Match` / `?version=` of the request against the locked row, as on PUT.
+fn check_expected_version(
     table_schema: &TableSchema,
-    route: &str,
+    record: &serde_json::Map<String, Value>,
     id_raw: &str,
-    pk_values: &[String],
-    ref_fks: &[ReferenceForeignKey],
-    actor_id: &str,
-    is_soft: bool,
-    claims: Option<&crate::auth::Claims>,
-    audit_ctx: crate::nocode::audit_trail::AuditContext<'_>,
-    auth_token: Option<&str>,
+    expected: Option<&str>,
 ) -> Result<(), String> {
-    
+    let Some(column) = table_schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case("version")) else {
+        return Ok(());
+    };
+    // A row that never had a version counts as 0.
+    let cur = record.get(&column.name).and_then(json_to_i64).unwrap_or(0);
+    match expected.and_then(|v| v.trim().parse::<i64>().ok()) {
+        Some(exp) if exp != cur => Err(format!(
+            "{}record {} is at version {}, request expected {}",
+            CONFLICT_PREFIX, id_raw, cur, exp
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The addressed row unless it is soft-deleted already.
+fn active_row_filter(table_schema: &TableSchema, id_raw: &str, is_soft: bool) -> Result<QF, String> {
+    let filter = pk_filter(table_schema, id_raw)?;
+    if is_soft || table_schema.columns.iter().any(|c| c.name == "deleted_at") {
+        return Ok(QF::And(vec![filter, QF::IsNull("deleted_at".to_string())]));
+    }
+    Ok(filter)
+}
+
+/// Everything `delete_in_tx` needs besides the schema.
+#[derive(Clone, Copy)]
+pub struct DeleteRequest<'a> {
+    pub route: &'a str,
+    pub id_raw: &'a str,
+    pub ref_fks: &'a [ReferenceForeignKey],
+    /// Empty without authentication.
+    pub actor_id: &'a str,
+    pub claims: Option<&'a crate::auth::Claims>,
+    pub audit_ctx: &'a crate::nocode::audit_trail::AuditContext<'a>,
+    pub auth_token: Option<&'a str>,
+    pub expected_version: Option<&'a str>,
+    pub scope: Option<&'a crate::nocode::row_scope::Scope>,
+    /// How many `*_via_route` actions led here.
+    pub depth: usize,
+}
+
+/// Delete one record in a transaction of its own. Returns the other routes that changed.
+pub async fn perform_delete(state: &AppState, table_schema: &TableSchema, req: DeleteRequest<'_>) -> Result<Vec<String>, String> {
+    let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
+    match delete_in_tx(state, &mut *tx, table_schema, req).await {
+        Ok(touched) => {
+            tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
+            Ok(touched)
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// `DELETE /<route>/{id}` inside a transaction the caller owns, and rolls back on `Err`.
+pub async fn delete_in_tx(
+    state: &AppState,
+    tx: &mut (dyn crate::storage::traits::TxStore + '_),
+    table_schema: &TableSchema,
+    req: DeleteRequest<'_>,
+) -> Result<Vec<String>, String> {
+    let DeleteRequest { route, id_raw, ref_fks, actor_id, claims, audit_ctx, auth_token, expected_version, scope, depth } = req;
+    crate::nocode::pk_utils::check_key_types(table_schema, id_raw)?;
+    let is_soft = table_schema.del.type_delete == "soft";
     let (exec_sql, exec_params) = if is_soft {
         // Decide types for deleted_by_id
         let deleted_by_type = table_schema
@@ -81,11 +134,13 @@ pub async fn perform_delete_sql(
         // Typed deleted_by_id
         fields.push((
             "deleted_by_id".into(),
-            InsertValue::Param(dbparam_from_str_and_type(actor_id, &deleted_by_type)),
+            InsertValue::Param(match actor_id {
+                "" => DbParam::Null, // no authentication: nobody to name
+                id => dbparam_from_str_and_type(id, &deleted_by_type),
+            }),
         ));
 
-        let filter = build_pk_filter(&table_schema.primary_key.columns, pk_values)
-            .map_err(|e| format!("Error building PK filter: {}", e))?;
+        let filter = active_row_filter(table_schema, id_raw, is_soft)?;
             
         let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
         match ds.preview_update_with(&table_schema.table, Some(&filter), &fields) {
@@ -100,8 +155,7 @@ pub async fn perform_delete_sql(
         }
     } else {
         // Hard delete
-        let filter = build_pk_filter(&table_schema.primary_key.columns, pk_values)
-            .map_err(|e| format!("Error building PK filter: {}", e))?;
+        let filter = active_row_filter(table_schema, id_raw, is_soft)?;
             
         let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
         match ds.preview_delete(&table_schema.table, Some(&filter)) {
@@ -120,218 +174,141 @@ pub async fn perform_delete_sql(
     // Build a body for SQL formula interpolation in pre/post process
     let body: Value = {
         let mut m = serde_json::Map::new();
-        for (col, val) in table_schema.primary_key.columns.iter().zip(pk_values.iter()) {
-            m.insert(col.clone(), Value::String(val.clone()));
+        let key = &table_schema.primary_key.columns;
+        let parts: Vec<&str> = if key.len() > 1 { id_raw.split('~').collect() } else { vec![id_raw] };
+        for (col, val) in key.iter().zip(parts) {
+            m.insert(col.clone(), Value::String(val.to_string()));
         }
-        if !m.contains_key("id") {
-            m.insert("id".to_string(), Value::String(id_raw.to_string()));
-        }
+        m.entry("id").or_insert_with(|| Value::String(id_raw.to_string()));
         Value::Object(m)
     };
 
-    // Transaction
-    let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
-
-    // Fetch pre-delete record state for the delete guards and on_delete triggers.
-    // Guarded entities lock the row, so a concurrent status change cannot slip in
-    // between the check and the delete.
-    let guarded = !table_schema.locked_when.is_empty() || !table_schema.del.allowed_when.is_empty();
-    let mut old_record: serde_json::Map<String, Value> = serde_json::Map::new();
+    // Read and lock the row: the guards and triggers see its last state, and a repeated
+    // or concurrent DELETE finds it gone instead of running the triggers again.
     let (pk_where, pk_params) = crate::nocode::pk_utils::pk_where_clause(table_schema, id_raw);
-    let built_select_current = if guarded {
-        crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str())
-    } else {
-        crate::database::state::rehydrate_placeholders(
-            &format!("SELECT * FROM {} WHERE {}", table_schema.table, pk_where),
-            state.db_type.as_str(),
-        )
+    let select = crate::nocode::pk_utils::select_for_update_sql(&table_schema.table, &pk_where, state.db_type.as_str());
+    let rows = tx.raw_sql(&select, pk_params).await.map_err(|e| format!("Error reading current record: {}", e))?;
+    let old_record = match rows.into_iter().next() {
+        Some(Value::Object(row)) if row.get("deleted_at").is_none_or(Value::is_null) && scope.is_none_or(|s| s.allows(&row)) => row,
+        _ => return Err(format!("{}{} not found or already deleted", NOT_FOUND_PREFIX, id_raw)),
     };
-    match tx.raw_sql(&built_select_current, pk_params).await {
-        Ok(rows) => {
-            if let Some(Value::Object(map)) = rows.into_iter().next() {
-                old_record = map;
-            }
-        }
-        // Without the row the guards below would pass vacuously.
-        Err(e) if guarded => {
-            let _ = tx.rollback().await;
-            return Err(format!("Error reading current record: {}", e));
-        }
-        Err(_) => {}
-    }
 
-    // 1. Document immutability (`locked_when`) and `del.allowed_when`
-    if let Err(e) = check_delete_allowed(table_schema, &old_record, id_raw) {
-        let _ = tx.rollback().await;
-        return Err(e);
-    }
+    // Version, document immutability (`locked_when`) and `del.allowed_when`; the lines of a
+    // locked document stay as well.
+    check_expected_version(table_schema, &old_record, id_raw, expected_version)?;
+    check_delete_allowed(table_schema, &old_record)?;
+    crate::nocode::parent_lock::check_owners(&mut *tx, state.db_type.as_str(), table_schema, &[&old_record]).await?;
 
-    // PRE-PROCESS
-    if table_schema.del.pre_process.contains("SQL:") && let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.del.pre_process.clone(), &body, route, claims).await {
-        let _ = tx.rollback().await;
-        return Err(format!("Error in pre-process: {}", err));
+    if table_schema.del.pre_process.contains("SQL:") {
+        crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.del.pre_process.clone(), &body, route, claims)
+            .await
+            .map_err(|e| format!("Error in pre-process: {}", e))?;
     }
 
     // CPOB audit trail: before-images of audited child rows touched by FK cascades
     // (taken before the parent DELETE so DB-level ON DELETE CASCADE is covered too).
-    let cascade_snapshots = match crate::nocode::audit_trail::snapshot_fk_cascade(&mut *tx, route, ref_fks, id_raw).await {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
+    let cascade_snapshots = crate::nocode::audit_trail::snapshot_fk_cascade(&mut *tx, route, ref_fks, id_raw).await?;
+
+    // The lines go before a document that is really deleted (foreign keys of the database), and
+    // after one that is only marked: they take over its `deleted_at`.
+    let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
+    let removal = super::lines::Removal {
+        state,
+        ds: &ds,
+        actor_id,
+        audit_ctx,
+        origin: Some(super::lines::Origin { route, schema: table_schema, id_raw, soft: is_soft, ref_fks }),
     };
-
-    match tx.raw_sql(&exec_sql, exec_params).await {
-        Ok(_) => {
-            let (is_fk_ok, err_message) = process_foreign_keys_delete_update_txstore(
-                "DELETE",
-                state.clone(),
-                route.to_string(),
-                &mut tx,
-                ref_fks,
-                actor_id.to_string(),
-                id_raw.to_string(),
-                "".to_string(), // for UPDATE
-            ).await;
-
-            if is_fk_ok
-                && !cascade_snapshots.is_empty()
-                && let Err(e) = crate::nocode::audit_trail::record_fk_cascade_in_tx(&mut *tx, &cascade_snapshots, &audit_ctx).await
-            {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
-
-            if is_fk_ok {
-                // POST-PROCESS
-                if table_schema.del.post_process.contains("SQL:") && let Err(err) = crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.del.post_process.clone(), &body, route, claims).await {
-                    let _ = tx.rollback().await;
-                    return Err(format!("Error in post-process: {}", err));
-                }
-
-                // Execute Action Triggers for on_delete
-                let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
-                if !table_schema.action_triggers.is_empty() {
-                    let empty_new = serde_json::Map::new();
-                    let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, 0);
-                    let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
-                        parent_table: &table_schema.table,
-                        parent_pk: id_raw,
-                        old_record: &old_record,
-                        new_record: &empty_new,
-                        request_body: &body,
-                        actor_id: Some(actor_id),
-                        claims,
-                        env: Some(&env),
-                    };
-
-                    match crate::nocode::trigger_engine::execute_triggers_audited(
-                        state.db_type.clone(),
-                        &mut *tx,
-                        table_schema,
-                        &trigger_ctx,
-                        "on_delete",
-                        &crate::nocode::trigger_engine::TriggerAudit::from_ctx(&audit_ctx),
-                    ).await {
-                        Ok(executed) => {
-                            for trig_name in executed {
-                                crate::audit::write_audit(&crate::audit::AuditEntry {
-                                    at: chrono::Local::now().to_rfc3339(),
-                                    actor_id: actor_id.to_string(),
-                                    action: "TRIGGER_DELETE",
-                                    route: &format!("{}:{}", route, trig_name),
-                                    id: Some(id_raw),
-                                    ip: None,
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            let _ = tx.rollback().await;
-                            return Err(crate::nocode::trigger_engine::wrap_error("Action trigger on_delete failed", &err));
-                        }
-                    }
-                    effects = env.into_effects();
-                }
-
-                if !table_schema.webhooks.is_empty() {
-                    let empty = serde_json::Map::new();
-                    if let Err(e) = crate::nocode::outbox::enqueue_in_tx(
-                        &mut *tx, table_schema, route, "on_delete", id_raw, Some(actor_id), &empty, Some(&old_record),
-                    ).await {
-                        let _ = tx.rollback().await;
-                        return Err(format!("Error queueing webhook: {}", e));
-                    }
-                }
-
-                // CPOB structured audit trail (DELETE) committed atomically with the delete.
-                if crate::nocode::audit_trail::is_enabled(table_schema)
-                    && let Err(e) = crate::nocode::audit_trail::record_delete_in_tx(
-                        &mut *tx,
-                        table_schema,
-                        route,
-                        id_raw,
-                        &old_record,
-                        &audit_ctx,
-                    )
-                    .await
-                {
-                    let _ = tx.rollback().await;
-                    return Err(format!("Error recording audit trail: {}", e));
-                }
-
-                tx.commit().await.map_err(|e| format!("Error committing transaction: {}", e))?;
-                crate::database::state::invalidate_routes(state, &effects.touched_routes).await;
-                Ok(())
-            } else {
-                let _ = tx.rollback().await;
-                Err(format!("Transaction rolled back due to foreign key failures: {}", err_message))
-            }
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            Err(format!("Error NCO-DELETE: {}", err))
-        }
+    let document = [Value::Object(old_record.clone())];
+    let mut lines = Vec::new();
+    if !is_soft {
+        lines = super::lines::remove(&removal, &mut *tx, table_schema, &document).await?;
     }
-}
-
-pub async fn perform_delete_mongo(
-    state: &web::Data<AppState>,
-    table_schema: &TableSchema,
-    _route: &str, // route used for logging/logic if needed
-    _id_raw: &str,
-    pk_values: &[String],
-    actor_id: &str,
-    is_soft: bool,
-) -> Result<(), String> {
-    
-    let filter = build_pk_filter(&table_schema.primary_key.columns, pk_values)
-        .map_err(|e| format!("Error building PK filter: {}", e))
-        .map(Some)?;
-
+    tx.raw_sql(&exec_sql, exec_params).await.map_err(|e| format!("Error NCO-DELETE: {}", e))?;
     if is_soft {
-        let mut patch = serde_json::Map::new();
-        patch.insert("deleted_at".into(), serde_json::json!(Local::now().to_rfc3339()));
-        
-        let deleted_by_type = table_schema
-            .columns
-            .iter()
-            .find(|c| c.name == "deleted_by_id")
-            .map(|c| c.type_data.clone())
-            .unwrap_or("int".to_string());
-            
-        patch.insert(
-            "deleted_by_id".into(),
-            json_value_from_str_and_type(actor_id, &deleted_by_type),
-        );
-        
-        state.store.update(&table_schema.table, filter, Value::Object(patch)).await
-            .map(|_| ())
-            .map_err(|e| format!("Error NCO-DELETE (mongo): {}", e))
-    } else {
-        state.store.delete(&table_schema.table, filter).await
-            .map(|_| ())
-            .map_err(|e| format!("Error NCO-DELETE (mongo): {}", e))
+        lines = super::lines::remove(&removal, &mut *tx, table_schema, &document).await?;
     }
-}
+    let (is_fk_ok, err_message) = process_foreign_keys_delete_update_txstore(
+        "DELETE",
+        state,
+        route.to_string(),
+        &mut *tx,
+        ref_fks,
+        actor_id.to_string(),
+        id_raw.to_string(),
+        "".to_string(), // for UPDATE
+    )
+    .await;
+    if !is_fk_ok {
+        return Err(format!("Transaction rolled back due to foreign key failures: {}", err_message));
+    }
+    if !cascade_snapshots.is_empty() {
+        crate::nocode::audit_trail::record_fk_cascade_in_tx(&mut *tx, &cascade_snapshots, audit_ctx).await?;
+    }
 
+    let env = crate::nocode::computed::Env { state, claims, audit: audit_ctx };
+    let mut rolled_up = crate::nocode::computed::roll_up(&env, &mut *tx, table_schema, &[&old_record]).await?;
+    rolled_up.extend(super::lines::roll_up(&env, &mut *tx, &lines).await?);
+
+    if table_schema.del.post_process.contains("SQL:") {
+        crate::database::state::execute_sql_formula_with_txstore(&mut *tx, table_schema.del.post_process.clone(), &body, route, claims)
+            .await
+            .map_err(|e| format!("Error in post-process: {}", e))?;
+    }
+
+    // Action triggers for on_delete
+    let mut effects = crate::nocode::trigger_engine::TriggerEffects::default();
+    if !table_schema.action_triggers.is_empty() {
+        let empty_new = serde_json::Map::new();
+        let env = crate::nocode::trigger_engine::RouteEnv::new(state, table_schema, auth_token, depth);
+        let trigger_ctx = crate::nocode::trigger_engine::TriggerContext {
+            parent_table: &table_schema.table,
+            parent_pk: id_raw,
+            old_record: &old_record,
+            new_record: &empty_new,
+            request_body: &body,
+            actor_id: Some(actor_id),
+            claims,
+            env: Some(&env),
+        };
+        let executed = crate::nocode::trigger_engine::execute_triggers_audited(
+            state.db_type.clone(),
+            &mut *tx,
+            table_schema,
+            &trigger_ctx,
+            "on_delete",
+            &crate::nocode::trigger_engine::TriggerAudit::from_ctx(audit_ctx),
+        )
+        .await
+        .map_err(|e| crate::nocode::trigger_engine::wrap_error("Action trigger on_delete failed", &e))?;
+        for trig_name in executed {
+            crate::audit::write_audit(&crate::audit::AuditEntry {
+                at: chrono::Local::now().to_rfc3339(),
+                actor_id: actor_id.to_string(),
+                action: "TRIGGER_DELETE",
+                route: &format!("{}:{}", route, trig_name),
+                id: Some(id_raw),
+                ip: None,
+            });
+        }
+        effects = env.into_effects();
+    }
+    effects.touched_routes.extend(rolled_up);
+
+    crate::nocode::approval::cancel(&mut *tx, table_schema, route, id_raw).await?;
+
+    if !table_schema.webhooks.is_empty() {
+        let empty = serde_json::Map::new();
+        crate::nocode::outbox::enqueue_in_tx(&mut *tx, table_schema, route, "on_delete", id_raw, Some(actor_id), &empty, Some(&old_record))
+            .await
+            .map_err(|e| format!("Error queueing webhook: {}", e))?;
+    }
+
+    // CPOB structured audit trail (DELETE) committed atomically with the delete.
+    if crate::nocode::audit_trail::is_enabled(table_schema) {
+        crate::nocode::audit_trail::record_delete_in_tx(&mut *tx, table_schema, route, id_raw, &old_record, audit_ctx)
+            .await
+            .map_err(|e| format!("Error recording audit trail: {}", e))?;
+    }
+    Ok(effects.touched_routes)
+}

@@ -9,10 +9,10 @@ use serde_json::Value;
 pub(crate) fn decimal_to_json(d: rust_decimal::Decimal) -> Value {
     use rust_decimal::prelude::ToPrimitive;
     let n = d.normalize();
-    if n.scale() == 0 {
-        if let Some(i) = n.to_i64() {
-            return Value::Number(i.into());
-        }
+    if n.scale() == 0
+        && let Some(i) = n.to_i64()
+    {
+        return Value::Number(i.into());
     }
     // Parse the decimal text rather than `to_f64()`: correctly rounded, so the
     // shortest JSON repr is the stored value itself.
@@ -22,6 +22,30 @@ pub(crate) fn decimal_to_json(d: rust_decimal::Decimal) -> Value {
         .and_then(serde_json::Number::from_f64)
         .map(Value::Number)
         .unwrap_or_else(|| Value::String(d.to_string()))
+}
+
+/// Can an f64 hold `raw` without changing its value? DECIMAL text beyond 15 digits may not fit
+/// and is then sent to the database as text, which every supported server converts exactly.
+pub(crate) fn fits_f64(raw: &str) -> bool {
+    let Ok(exact) = raw.trim().parse::<rust_decimal::Decimal>() else { return true };
+    raw.trim().parse::<f64>().is_ok_and(|f| f.to_string().parse::<rust_decimal::Decimal>().is_ok_and(|d| d == exact))
+}
+
+/// Text of a numeric column as a bound parameter: `Null` when empty, `None` when it is not a
+/// number (or not a whole one for `int`).
+pub(crate) fn number_param(raw: &str, int: bool) -> Option<super::state::DbParam> {
+    use super::state::DbParam;
+    use rust_decimal::prelude::ToPrimitive;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(DbParam::Null);
+    }
+    if int {
+        let whole = || raw.parse::<rust_decimal::Decimal>().ok().filter(|d| d.fract().is_zero())?.to_i64();
+        return raw.parse::<i64>().ok().or_else(whole).map(DbParam::I64);
+    }
+    let f = raw.parse::<f64>().ok().filter(|f| f.is_finite())?;
+    Some(if fits_f64(raw) { DbParam::F64(f) } else { DbParam::Str(raw.to_string()) })
 }
 
 /// REAL (f32) -> JSON number without widening noise (`0.1f32` -> `0.1`, not
@@ -50,6 +74,19 @@ mod tests {
         assert_eq!(decimal_to_json(Decimal::from_str("1.0000").unwrap()), json!(1));
         assert_eq!(decimal_to_json(Decimal::from_str("0").unwrap()), json!(0));
         assert_eq!(decimal_to_json(Decimal::from_str("-3.5").unwrap()), json!(-3.5));
+    }
+
+    #[test]
+    fn long_decimals_stay_text() {
+        for s in ["12.5", "0.1", "99999999.99", "1e3", "abc", "1234567890123.45"] {
+            assert!(super::fits_f64(s), "{s}");
+        }
+        assert!(!super::fits_f64("12345678901234567.89"));
+        use crate::database::state::DbParam;
+        assert!(matches!(super::number_param("12345678901234567.89", false), Some(DbParam::Str(_))));
+        assert!(matches!(super::number_param("3.0", true), Some(DbParam::I64(3))));
+        assert!(matches!(super::number_param(" ", true), Some(DbParam::Null)));
+        assert!(super::number_param("2.5", true).is_none() && super::number_param("abc", false).is_none());
     }
 
     /// Every DECIMAL(10,2) boundary and awkward binary fraction serializes back

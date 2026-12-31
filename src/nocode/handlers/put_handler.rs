@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use crate::AppState;
-use crate::helpers::extract_request_payload;
+use crate::helpers::{FormOf, extract_request_payload};
 use crate::model::{ReferenceForeignKey, TableSchema};
 use crate::nocode::services::data_update_service;
 
@@ -18,7 +18,12 @@ pub async fn update(
     path: web::Path<String>,
     req: HttpRequest,
 ) -> impl Responder {
-    let body = match extract_request_payload(&req, payload).await {
+    let caller = {
+        use actix_web::HttpMessage;
+        req.extensions().get::<crate::auth::Claims>().map(|c| c.id.clone())
+    };
+    let form = FormOf { state: &state, route: &route, schema: &table_schema, actor: caller.as_deref() };
+    let body = match extract_request_payload(&req, payload, form).await {
         Ok(b) => b,
         Err(e) => {
             return HttpResponse::BadRequest().json(crate::nocode::services::web_err(format!(
