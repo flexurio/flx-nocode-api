@@ -71,11 +71,6 @@ pub async fn get_manager() -> Result<Arc<Client>> {
         return Ok(client.clone());
     }
 
-    // Ensure .env is loaded (no-op if already loaded)
-    unsafe {
-        let _ = dotenv::EnvLoader::new().load_and_modify();
-    }
-
     let url = build_redis_connection_url()?;
     let info = url
         .as_str()
@@ -84,20 +79,17 @@ pub async fn get_manager() -> Result<Arc<Client>> {
     let client = Client::open(info).map_err(|e| anyhow!("Create Redis client failed: {}", e))?;
     
     // Test connection
-    let mut test_conn = client
-        .get_multiplexed_async_connection()
+    let mut test_conn = tokio::time::timeout(*CONNECT_TIMEOUT, client.get_multiplexed_async_connection())
         .await
+        .map_err(|_| anyhow!("Redis connect timed out after {:?}", *CONNECT_TIMEOUT))?
         .map_err(|e| anyhow!("Connect Redis failed: {}", e))?;
     let _: String = redis::cmd("PING")
         .query_async(&mut test_conn)
         .await
         .map_err(|e| anyhow!("Redis PING failed: {}", e))?;
 
-    let arc_client = Arc::new(client);
-    REDIS_CLIENT
-        .set(arc_client.clone())
-        .map_err(|_| anyhow!("Redis client already initialized"))?;
-    Ok(arc_client)
+    // Whoever was first.
+    Ok(REDIS_CLIENT.get_or_init(|| Arc::new(client)).clone())
 }
 
 /// Returns a clone of the shared, auto-reconnecting connection, establishing it
@@ -113,6 +105,36 @@ pub async fn get_connection() -> Result<ConnectionManager> {
         })
         .await?;
     Ok(conn.clone())
+}
+
+/// Until when (unix ms) the cache leaves Redis alone after it did not answer.
+static AWAY_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Run a cache operation. While Redis is away, only one request every two seconds waits for it.
+async fn cache_op<T>(what: &str, op: impl Future<Output = Result<T>>) -> Result<T> {
+    use std::sync::atomic::Ordering;
+    let now = chrono::Utc::now().timestamp_millis();
+    if AWAY_UNTIL.load(Ordering::Relaxed) > now {
+        return Err(anyhow!("Redis is away"));
+    }
+    let result = match tokio::time::timeout(*CACHE_OP_TIMEOUT, op).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow!("Redis {} timed out after {:?}", what, *CACHE_OP_TIMEOUT)),
+    };
+    if result.is_err() {
+        AWAY_UNTIL.store(now + 2000, Ordering::Relaxed);
+    }
+    result
+}
+
+/// Does Redis answer?
+pub async fn answers() -> bool {
+    let ping = async {
+        let mut conn = get_connection().await?;
+        redis::cmd("PING").query_async::<String>(&mut conn).await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    matches!(tokio::time::timeout(Duration::from_millis(500), ping).await, Ok(Ok(())))
 }
 
 /// Set a string value by key with optional TTL seconds (None -> persist).
@@ -134,9 +156,7 @@ pub async fn redis_set(key: &str, value: &str, ttl_secs: Option<usize>) -> Resul
         }
         Ok(())
     };
-    tokio::time::timeout(*CACHE_OP_TIMEOUT, fut)
-        .await
-        .map_err(|_| anyhow!("Redis SET timed out after {:?}", *CACHE_OP_TIMEOUT))?
+    cache_op("SET", fut).await
 }
 
 /// Get a string value by key. Returns Ok(None) if missing.
@@ -151,9 +171,7 @@ pub async fn redis_get(key: &str) -> Result<Option<String>> {
             .map_err(|e| anyhow!("Redis GET failed: {}", e))?;
         Ok(val)
     };
-    tokio::time::timeout(*CACHE_OP_TIMEOUT, fut)
-        .await
-        .map_err(|_| anyhow!("Redis GET timed out after {:?}", *CACHE_OP_TIMEOUT))?
+    cache_op("GET", fut).await
 }
 
 /// Convenience: set JSON value by key (stored as string)
@@ -260,7 +278,7 @@ pub async fn route_version(route: &str, use_redis: bool) -> u64 {
             let v: Option<u64> = conn.get(&key).await?;
             Ok::<u64, anyhow::Error>(v.unwrap_or(0))
         };
-        if let Ok(Ok(remote)) = tokio::time::timeout(*CACHE_OP_TIMEOUT, fut).await {
+        if let Ok(remote) = cache_op("GET", fut).await {
             let local_v = local.map(|(v, _)| v).unwrap_or(0);
             if remote < local_v {
                 // Redis lost a bump we performed locally (outage during a write):

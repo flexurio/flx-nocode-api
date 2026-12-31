@@ -849,6 +849,90 @@ async fn api_key_revoke(state: web::Data<AppState>, req: HttpRequest, path: Path
     }
 }
 
+// ── Queues ────────────────────────────────────────────────────────────────────
+
+fn queue_failed(e: anyhow::Error) -> HttpResponse {
+    log_output("ERROR", "QUEUE", "admin", e.to_string(), true);
+    json_err(actix_web::http::StatusCode::SERVICE_UNAVAILABLE, "Redis does not answer")
+}
+
+fn queue_named(name: &str) -> Result<crate::nocode::stream_queue::StreamQueue, Box<HttpResponse>> {
+    crate::nocode::dead_jobs::queue(name)
+        .ok_or_else(|| json_err(actix_web::http::StatusCode::NOT_FOUND, format!("There is no queue '{}' (write, email)", name)).into())
+}
+
+fn audit_queue(req: &HttpRequest, actor: String, action: &str, queue: &str, id: Option<&str>) {
+    crate::audit::write_audit(&crate::audit::AuditEntry {
+        at: chrono::Local::now().to_rfc3339(),
+        actor_id: actor,
+        action,
+        route: queue,
+        id,
+        ip: Some(crate::helpers::get_client_ip(req).as_str()),
+    });
+}
+
+async fn queues_get(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    match crate::nocode::dead_jobs::overview().await {
+        Ok(queues) => envelope("Success", queues.len(), Value::Array(queues)),
+        Err(e) => queue_failed(e),
+    }
+}
+
+/// `GET /admin/queues/{queue}/dead?after=&limit=`
+async fn dead_list(state: web::Data<AppState>, req: HttpRequest, path: Path<String>, query: QueryMap) -> HttpResponse {
+    if let Err(r) = admin_only(&state, &req) { return *r; }
+    let q = match queue_named(&path) { Ok(q) => q, Err(r) => return *r };
+    let limit = query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50usize).clamp(1, 500);
+    match crate::nocode::dead_jobs::list(&q, query.get("after").map(String::as_str), limit).await {
+        Ok((jobs, next)) => {
+            let mut res = envelope("Success", jobs.len(), Value::Array(jobs));
+            if let Some(next) = next.and_then(|n| n.parse().ok()) {
+                res.headers_mut().insert(actix_web::http::header::HeaderName::from_static("x-next-cursor"), next);
+            }
+            res
+        }
+        Err(e) => queue_failed(e),
+    }
+}
+
+async fn replay_dead(req: HttpRequest, actor: String, name: &str, id: Option<&str>) -> HttpResponse {
+    let q = match queue_named(name) { Ok(q) => q, Err(r) => return *r };
+    match crate::nocode::dead_jobs::replay(&q, id).await {
+        Ok((0, 0)) if id.is_some() => json_err(actix_web::http::StatusCode::NOT_FOUND, "There is no such dead job"),
+        Ok((sent, unusable)) => {
+            audit_queue(&req, actor, "QUEUE_REPLAY", name, id);
+            let left = if unusable > 0 { format!("; {} cannot be, because they are not valid jobs", unusable) } else { String::new() };
+            envelope(&format!("{} job(s) queued again{}", sent, left), sent, Value::Null)
+        }
+        Err(e) => queue_failed(e),
+    }
+}
+
+async fn dead_replay_all(state: web::Data<AppState>, req: HttpRequest, path: Path<String>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    replay_dead(req, actor, &path, None).await
+}
+
+async fn dead_replay(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    replay_dead(req, actor, &path.0, Some(&path.1)).await
+}
+
+async fn dead_drop(state: web::Data<AppState>, req: HttpRequest, path: Path<(String, String)>) -> HttpResponse {
+    let actor = match admin_only(&state, &req) { Ok(a) => a, Err(r) => return *r };
+    let q = match queue_named(&path.0) { Ok(q) => q, Err(r) => return *r };
+    match crate::nocode::dead_jobs::drop_one(&q, &path.1).await {
+        Ok(true) => {
+            audit_queue(&req, actor, "QUEUE_DROP", &path.0, Some(&path.1));
+            envelope("Dead job removed", 1, Value::Null)
+        }
+        Ok(false) => json_err(actix_web::http::StatusCode::NOT_FOUND, "There is no such dead job"),
+        Err(e) => queue_failed(e),
+    }
+}
+
 // ── Metadata ──────────────────────────────────────────────────────────────────
 
 async fn meta_list(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
@@ -1060,9 +1144,19 @@ pub fn configure_routes(
                     .await
                     .map(|r| r.is_ok())
                     .unwrap_or(false);
+                let redis = match state.is_cachedb {
+                    false => "off",
+                    true if crate::database::redis::answers().await => "up",
+                    true => "down",
+                };
+                // Requests are answered without Redis and without a worker, so those do not take
+                // this replica out of service. Watch `status`, or `flx_worker_up`.
+                let silent = crate::workers::silent();
                 let body = serde_json::json!({
-                    "status": if db_ok { "ok" } else { "degraded" },
+                    "status": if db_ok && redis != "down" && silent.is_empty() { "ok" } else { "degraded" },
                     "db": if db_ok { "up" } else { "down" },
+                    "redis": redis,
+                    "silent_workers": silent,
                     "db_type": state.db_type,
                     "config_generation": registry::current().generation,
                 });
@@ -1104,6 +1198,11 @@ pub fn configure_routes(
     cfg.service(web::resource("/admin/config/doc/{document:.+}").route(web::get().to(config_document)));
     cfg.service(web::resource("/admin/api-keys").route(web::get().to(api_key_list)).route(web::post().to(api_key_create)));
     cfg.service(web::resource("/admin/api-keys/{id}").route(web::delete().to(api_key_revoke)));
+    cfg.service(web::resource("/admin/queues").route(web::get().to(queues_get)));
+    cfg.service(web::resource("/admin/queues/{queue}/dead").route(web::get().to(dead_list)));
+    cfg.service(web::resource("/admin/queues/{queue}/dead/replay").route(web::post().to(dead_replay_all)));
+    cfg.service(web::resource("/admin/queues/{queue}/dead/{id}").route(web::delete().to(dead_drop)));
+    cfg.service(web::resource("/admin/queues/{queue}/dead/{id}/replay").route(web::post().to(dead_replay)));
     cfg.service(web::resource("/admin/outbox").route(web::get().to(admin_outbox_list)));
     cfg.service(web::resource("/admin/outbox/replay").route(web::post().to(admin_outbox_replay)));
     cfg.service(web::resource("/admin/outbox/{id}").route(web::get().to(admin_outbox_get)));

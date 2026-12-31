@@ -136,19 +136,23 @@ pub async fn claim(tx: &mut (dyn TxStore + '_), dialect: &str, key: &str, hash: 
 
 /// Delete expired markers every ten minutes.
 pub fn start_cleanup(state: std::sync::Arc<crate::AppState>) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-            if crate::shutdown::is_shutting_down() {
-                break;
-            }
-            let sql = crate::database::state::rehydrate_placeholders(
-                &format!("DELETE FROM {} WHERE expires_at < ?", TABLE),
-                state.db_type.as_str(),
-            );
-            let now = vec![DbParam::I64(chrono::Utc::now().timestamp())];
-            if let Err(e) = state.db.query_with_params(&sql, now).await {
-                crate::log::log_output("WARN", "IDEMPOTENCY", "cleanup", e.to_string(), true);
+    crate::workers::spawn("idempotency", std::time::Duration::from_secs(1800), move || {
+        let state = state.clone();
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                crate::workers::beat("idempotency");
+                if crate::shutdown::is_shutting_down() {
+                    break;
+                }
+                let sql = crate::database::state::rehydrate_placeholders(
+                    &format!("DELETE FROM {} WHERE expires_at < ?", TABLE),
+                    state.db_type.as_str(),
+                );
+                let now = vec![DbParam::I64(chrono::Utc::now().timestamp())];
+                if let Err(e) = state.db.query_with_params(&sql, now).await {
+                    crate::log::log_output("WARN", "IDEMPOTENCY", "cleanup", e.to_string(), true);
+                }
             }
         }
     });

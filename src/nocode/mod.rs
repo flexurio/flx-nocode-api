@@ -16,6 +16,8 @@ pub mod handlers;
 pub mod services;
 pub mod repositories;
 pub mod stream_queue;
+pub mod stream_worker;
+pub mod dead_jobs;
 pub mod idempotency;
 pub mod outbox;
 pub mod parent_lock;

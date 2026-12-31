@@ -481,12 +481,16 @@ pub async fn of_record(state: &AppState, claims: Option<&Claims>, route: &str, s
 // ── Unused uploads ────────────────────────────────────────────────────────────
 
 pub fn start_sweep(state: actix_web::web::Data<AppState>) {
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = sweep(&state, chrono::Utc::now() - chrono::Duration::hours(UNUSED_HOURS)).await {
-                crate::log::log_output("ERROR", "FILES", "sweep", e.to_string(), true);
+    crate::workers::spawn("files", std::time::Duration::from_secs(3 * 3600), move || {
+        let state = state.clone();
+        async move {
+            loop {
+                crate::workers::beat("files");
+                if let Err(e) = sweep(&state, chrono::Utc::now() - chrono::Duration::hours(UNUSED_HOURS)).await {
+                    crate::log::log_output("ERROR", "FILES", "sweep", e.to_string(), true);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
 }

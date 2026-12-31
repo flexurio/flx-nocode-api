@@ -151,16 +151,20 @@ pub async fn start(state: actix_web::web::Data<AppState>) {
         crate::log::log_output("ERROR", "API-KEYS", "sync", e.to_string(), true);
     }
     let every = std::env::var("API_KEY_SYNC_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(30u64).max(1);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(every)).await;
-            if let Err(e) = sync(&state).await {
-                crate::log::log_output("ERROR", "API-KEYS", "sync", e.to_string(), true);
-            }
-            let used: Vec<String> = USED.iter().map(|e| e.key().clone()).collect();
-            for prefix in used {
-                if let Some((prefix, at)) = USED.remove(&prefix) {
-                    let _ = state.store.update(TABLE, Some(Filter::Eq("prefix".into(), Val::Str(prefix))), json!({ "last_used_at": at })).await;
+    crate::workers::spawn("api-keys", std::time::Duration::from_secs(every * 3 + 60), move || {
+        let state = state.clone();
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+                crate::workers::beat("api-keys");
+                if let Err(e) = sync(&state).await {
+                    crate::log::log_output("ERROR", "API-KEYS", "sync", e.to_string(), true);
+                }
+                let used: Vec<String> = USED.iter().map(|e| e.key().clone()).collect();
+                for prefix in used {
+                    if let Some((prefix, at)) = USED.remove(&prefix) {
+                        let _ = state.store.update(TABLE, Some(Filter::Eq("prefix".into(), Val::Str(prefix))), json!({ "last_used_at": at })).await;
+                    }
                 }
             }
         }

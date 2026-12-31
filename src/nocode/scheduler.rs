@@ -1530,33 +1530,37 @@ pub fn start_worker(state: Arc<AppState>) {
         true,
     );
 
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(tick_secs)).await;
-            if crate::shutdown::is_shutting_down() {
-                break;
-            }
-            let now = Utc::now();
-            let reg = registry::snapshot();
-            for sched in reg.schedules.iter().filter(|s| s.enabled) {
-                let (Ok(tz), Ok(cron)) = (parse_timezone(&sched.timezone), CronExpr::parse(&sched.cron)) else {
-                    continue;
-                };
-                let Some(due) = cron.latest_due(now, &tz, catch_up_window(sched)) else { continue };
-                let slot = slot_id(due);
-                if LOCAL_LAST_SLOT.get(&sched.name).is_some_and(|v| *v >= slot) {
-                    continue;
+    crate::workers::spawn("scheduler", Duration::from_secs(tick_secs * 4 + 60), move || {
+        let state = state.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(tick_secs)).await;
+                crate::workers::beat("scheduler");
+                if crate::shutdown::is_shutting_down() {
+                    break;
                 }
-                if LOCAL_RUNNING.insert(sched.name.clone(), ()).is_some() {
-                    continue;
+                let now = Utc::now();
+                let reg = registry::snapshot();
+                for sched in reg.schedules.iter().filter(|s| s.enabled) {
+                    let (Ok(tz), Ok(cron)) = (parse_timezone(&sched.timezone), CronExpr::parse(&sched.cron)) else {
+                        continue;
+                    };
+                    let Some(due) = cron.latest_due(now, &tz, catch_up_window(sched)) else { continue };
+                    let slot = slot_id(due);
+                    if LOCAL_LAST_SLOT.get(&sched.name).is_some_and(|v| *v >= slot) {
+                        continue;
+                    }
+                    if LOCAL_RUNNING.insert(sched.name.clone(), ()).is_some() {
+                        continue;
+                    }
+                    let state = state.clone();
+                    let sched = sched.clone();
+                    tokio::spawn(async move {
+                        let _inflight = crate::shutdown::InflightGuard::new();
+                        let _running = RunningGuard(sched.name.clone());
+                        fire_cron(&state, &sched, slot).await;
+                    });
                 }
-                let state = state.clone();
-                let sched = sched.clone();
-                tokio::spawn(async move {
-                    let _inflight = crate::shutdown::InflightGuard::new();
-                    let _running = RunningGuard(sched.name.clone());
-                    fire_cron(&state, &sched, slot).await;
-                });
             }
         }
     });

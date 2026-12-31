@@ -236,7 +236,9 @@ fn due_filter(now: &str) -> QF {
 
 /// Deliver one row, if this worker wins the claim, and record the result. The claim holds
 /// for `lease_secs`; after that another worker may take the row over.
-async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, max_attempts: i64, lease_secs: i64) {
+///
+/// `false` when the receiver did not take it.
+async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, max_attempts: i64, lease_secs: i64) -> bool {
     let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let attempts = row.get("attempts").and_then(|v| v.as_i64()).unwrap_or(0);
     let target = row.get("target").and_then(|v| v.as_str()).unwrap_or("");
@@ -262,7 +264,7 @@ async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, ma
         Err(_) => false,
     };
     if !claimed {
-        return;
+        return true;
     }
 
     let result = deliver(client, id, row).await;
@@ -286,6 +288,51 @@ async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, ma
     if let Err(e) = state.store.update(TABLE, Some(mine), patch).await {
         log_output("WARN", "OUTBOX", "RESULT", format!("id={}: {}", id, e), true);
     }
+    result.is_ok()
+}
+
+/// Deliver `rows`: several receivers at a time, and what one receiver gets in order. One that does
+/// not answer is left alone until the next round, so that it does not hold up the others.
+async fn process_rows(state: &AppState, client: &reqwest::Client, rows: Vec<Value>, limits: &Limits) {
+    use futures_util::StreamExt;
+    let mut by_target: Vec<(String, Vec<Value>)> = Vec::new();
+    for row in rows {
+        // E-mails all go to the same server.
+        let target = if row["kind"] == "email" { "email" } else { row["target"].as_str().unwrap_or("") };
+        match by_target.iter_mut().find(|(t, _)| t == target) {
+            Some((_, list)) => list.push(row),
+            None => by_target.push((target.to_string(), vec![row])),
+        }
+    }
+    futures_util::stream::iter(by_target)
+        .for_each_concurrent(limits.receivers, |(_, rows)| async move {
+            let mut refused = 0;
+            for row in &rows {
+                if crate::shutdown::is_shutting_down() || refused == 3 {
+                    return;
+                }
+                let taken = process_row(state, client, row, limits.max_attempts, limits.lease_secs).await;
+                refused = if taken { 0 } else { refused + 1 };
+                crate::workers::beat("outbox");
+            }
+        })
+        .await;
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    receivers: usize,
+    max_attempts: i64,
+    lease_secs: i64,
+}
+
+/// Remove deliveries that arrived long ago. Failed ones stay.
+async fn prune(state: &AppState, days: i64) {
+    let before = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let old = QF::And(vec![QF::Eq("status".into(), QV::Str("sent".into())), QF::Lt("sent_at".into(), QV::Str(before))]);
+    if let Err(e) = state.store.delete(TABLE, Some(old)).await {
+        log_output("WARN", "OUTBOX", "prune", e.to_string(), true);
+    }
 }
 
 /// Poll `flx_outbox` and deliver due rows. One task per process; replicas
@@ -293,48 +340,55 @@ async fn process_row(state: &AppState, client: &reqwest::Client, row: &Value, ma
 pub fn start_worker(state: Arc<AppState>) {
     let poll_ms: u64 = std::env::var("OUTBOX_POLL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(1000).max(100);
     let batch: u32 = std::env::var("OUTBOX_BATCH").ok().and_then(|s| s.parse().ok()).unwrap_or(50).max(1);
-    let max_attempts: i64 = std::env::var("OUTBOX_MAX_ATTEMPTS").ok().and_then(|s| s.parse().ok()).unwrap_or(8).max(1);
+    let max_attempts: i64 = std::env::var("OUTBOX_MAX_ATTEMPTS").ok().and_then(|s| s.parse().ok()).unwrap_or(20).max(1);
     let timeout_secs: u64 = std::env::var("OUTBOX_HTTP_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10).max(1);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_default();
-    let lease_secs = timeout_secs as i64 + 60;
+    let number = |name: &str, default: i64| std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
+    let limits = Limits { receivers: number("OUTBOX_CONCURRENCY", 8).max(1) as usize, max_attempts, lease_secs: timeout_secs as i64 + 60 };
+    let keep_days = number("OUTBOX_KEEP_DAYS", 30);
     log_output("OUTBOX", "START", "worker", format!("poll={}ms batch={} max_attempts={}", poll_ms, batch, max_attempts), true);
 
-    tokio::spawn(async move {
-        let mut tick: u64 = 0;
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
-            if crate::shutdown::is_shutting_down() {
-                break;
-            }
-            let _inflight = crate::shutdown::InflightGuard::new();
-            tick += 1;
-            let due = QQ::from(TABLE)
-                .select(["id", "kind", "event", "attempts", "target", "headers", "payload"])
-                .r#where(due_filter(&now_iso()))
-                .order_by("id", true)
-                .limit(batch);
-            match state.store.query(&due).await {
-                Ok(rows) => {
-                    for row in &rows {
-                        process_row(&state, &client, row, max_attempts, lease_secs).await;
+    crate::workers::spawn("outbox", std::time::Duration::from_secs(300), move || {
+        let (state, client) = (state.clone(), client.clone());
+        async move {
+            let mut tick: u64 = 0;
+            let mut pruned: Option<std::time::Instant> = None;
+            loop {
+                crate::workers::beat("outbox");
+                if keep_days > 0 && pruned.is_none_or(|t| t.elapsed().as_secs() >= 3600) {
+                    pruned = Some(std::time::Instant::now());
+                    prune(&state, keep_days).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
+                if crate::shutdown::is_shutting_down() {
+                    break;
+                }
+                let _inflight = crate::shutdown::InflightGuard::new();
+                tick += 1;
+                let due = QQ::from(TABLE)
+                    .select(["id", "kind", "event", "attempts", "target", "headers", "payload"])
+                    .r#where(due_filter(&now_iso()))
+                    .order_by("id", true)
+                    .limit(batch);
+                match state.store.query(&due).await {
+                    Ok(rows) => process_rows(&state, &client, rows, &limits).await,
+                    Err(e) => {
+                        if tick % 60 == 1 {
+                            log_output("WARN", "OUTBOX", "poll", format!("{}", e), true);
+                        }
                     }
                 }
-                Err(e) => {
-                    if tick % 60 == 1 {
-                        log_output("WARN", "OUTBOX", "poll", format!("{}", e), true);
+                // Pending gauge every ~10 ticks.
+                if tick.is_multiple_of(10) {
+                    let q = QQ::from(TABLE).r#where(QF::Eq("status".into(), QV::Str("pending".into()))).agg_count_all("cnt");
+                    if let Ok(rows) = state.store.query(&q).await {
+                        let n = rows.first().and_then(|r| r.get("cnt")).and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0);
+                        METRICS.outbox_pending.store(n.max(0) as u64, std::sync::atomic::Ordering::Relaxed);
                     }
-                }
-            }
-            // Pending gauge every ~10 ticks.
-            if tick.is_multiple_of(10) {
-                let q = QQ::from(TABLE).r#where(QF::Eq("status".into(), QV::Str("pending".into()))).agg_count_all("cnt");
-                if let Ok(rows) = state.store.query(&q).await {
-                    let n = rows.first().and_then(|r| r.get("cnt")).and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0);
-                    METRICS.outbox_pending.store(n.max(0) as u64, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }

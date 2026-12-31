@@ -428,43 +428,47 @@ pub async fn spawn_denylist_sync(state: web::Data<AppState>) {
     }
     DENYLIST_REDIS.store(use_redis, Ordering::Relaxed);
     let every = env::var("JWT_DENYLIST_SYNC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(5u64).max(1);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(every)).await;
-            let now = Utc::now().timestamp();
-            DENYLIST.retain(|_, exp| *exp > now);
-            if let Err(e) = read_logouts(&state).await {
-                crate::log::log_output("ERROR", "AUTH", "logouts", e.to_string(), true);
-            }
-            if !use_redis {
-                continue;
-            }
-            let Ok(mut conn) = crate::database::redis::get_connection().await else { continue };
-            let mut cursor: u64 = 0;
+    crate::workers::spawn("logouts", std::time::Duration::from_secs(every * 3 + 60), move || {
+        let state = state.clone();
+        async move {
             loop {
-                let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
-                    .arg(cursor)
-                    .arg("MATCH")
-                    .arg("flx:jwt:deny:*")
-                    .arg("COUNT")
-                    .arg(200)
-                    .query_async(&mut conn)
-                    .await;
-                let Ok((next, keys)) = res else { break };
-                if !keys.is_empty() {
-                    let vals: redis::RedisResult<Vec<Option<i64>>> =
-                        redis::cmd("MGET").arg(&keys).query_async(&mut conn).await;
-                    if let Ok(vals) = vals {
-                        for (k, v) in keys.iter().zip(vals) {
-                            if let (Some(jti), Some(exp)) = (k.strip_prefix("flx:jwt:deny:"), v) {
-                                DENYLIST.insert(jti.to_string(), exp);
+                tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+                crate::workers::beat("logouts");
+                let now = Utc::now().timestamp();
+                DENYLIST.retain(|_, exp| *exp > now);
+                if let Err(e) = read_logouts(&state).await {
+                    crate::log::log_output("ERROR", "AUTH", "logouts", e.to_string(), true);
+                }
+                if !use_redis {
+                    continue;
+                }
+                let Ok(mut conn) = crate::database::redis::get_connection().await else { continue };
+                let mut cursor: u64 = 0;
+                loop {
+                    let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
+                        .arg(cursor)
+                        .arg("MATCH")
+                        .arg("flx:jwt:deny:*")
+                        .arg("COUNT")
+                        .arg(200)
+                        .query_async(&mut conn)
+                        .await;
+                    let Ok((next, keys)) = res else { break };
+                    if !keys.is_empty() {
+                        let vals: redis::RedisResult<Vec<Option<i64>>> =
+                            redis::cmd("MGET").arg(&keys).query_async(&mut conn).await;
+                        if let Ok(vals) = vals {
+                            for (k, v) in keys.iter().zip(vals) {
+                                if let (Some(jti), Some(exp)) = (k.strip_prefix("flx:jwt:deny:"), v) {
+                                    DENYLIST.insert(jti.to_string(), exp);
+                                }
                             }
                         }
                     }
-                }
-                cursor = next;
-                if cursor == 0 {
-                    break;
+                    cursor = next;
+                    if cursor == 0 {
+                        break;
+                    }
                 }
             }
         }

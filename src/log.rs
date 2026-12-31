@@ -72,8 +72,9 @@ fn truncate_log_body(body: String) -> String {
     if body.len() <= MAX_LOG_BODY_LEN {
         return body;
     }
-    let mut truncated = body[..MAX_LOG_BODY_LEN].to_string();
-    let remainder = body.len().saturating_sub(MAX_LOG_BODY_LEN);
+    let end = body.floor_char_boundary(MAX_LOG_BODY_LEN);
+    let mut truncated = body[..end].to_string();
+    let remainder = body.len() - end;
     truncated.push_str(&format!(" ... (truncated {} chars)", remainder));
     truncated
 }

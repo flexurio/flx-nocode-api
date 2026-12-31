@@ -369,7 +369,24 @@ The reload re-reads the directory, runs the configuration lint, creates tables/i
 
 ### Queues on Redis Streams
 
-`WRITE_QUEUE_ENABLED` and `EMAIL_CONSUMER_ENABLED` now use Redis Streams with consumer groups: every job is delivered to one consumer, acknowledged with `XACK` only after it is applied (or dead-lettered), and jobs of a crashed worker are re-delivered by `XAUTOCLAIM` after `WRITE_CLAIM_IDLE_MS`. Lag is exported as `flx_write_queue_len`, `flx_write_queue_pending`, `flx_email_queue_*`. Jobs still sitting in the pre-Streams lists are migrated at boot.
+`WRITE_QUEUE_ENABLED` and `EMAIL_CONSUMER_ENABLED` use Redis Streams with consumer groups: every job goes to one worker, and leaves the stream only after it is applied or set aside. The jobs of a worker that died go to another one after `WRITE_CLAIM_IDLE_MS`; a worker that is still busy says so, however long the job takes. Redis may come up after the server.
+
+* **Refused** (validation, rights, a duplicate, a missing record): set aside at once, because it would be refused again.
+* **Passing failure** (lock timeout, deadlock, `5xx`): repeated up to `WRITE_EXEC_RETRY_MAX` times (default 5) with growing pauses. While the database is away the job waits, without using up its attempts. E-mails: `EMAIL_EXEC_RETRY_MAX` (default 8, about three minutes).
+* **Set aside** means: kept as a dead job with the reason. The newest 100 000 are kept. Alert on `flx_write_queue_dead` and `flx_email_queue_dead`.
+
+| Endpoint (admin) | Purpose |
+|---|---|
+| `GET /admin/queues` | Jobs waiting, in progress and dead, per queue (`write`, `email`). |
+| `GET /admin/queues/{queue}/dead?after=&limit=` | Dead jobs, newest first, with `error`. `X-Next-Cursor` is the `after` of the next page. |
+| `POST /admin/queues/{queue}/dead/{id}/replay` | Send one again, after its reason is gone. Without `/{id}`: all of them. |
+| `DELETE /admin/queues/{queue}/dead/{id}` | Drop one. |
+
+A replayed job runs as the caller who sent it, with the rights in `rules.json` of today. Creates carry an `Idempotency-Key`, so one that had been applied after all is not applied twice.
+
+### Background workers
+
+A worker that crashes is started again. `GET /readyz` lists the ones that show no sign of life in `silent_workers` and says `"status": "degraded"`, also when Redis is down. It answers `503` only without a database, because requests are served without the rest. `/metrics` has `flx_worker_up{worker=…}` and `flx_worker_restarts{worker=…}`: alert when the first is 0 or the second grows.
 
 ### Webhooks and e-mails via transactional outbox
 
@@ -379,7 +396,7 @@ The reload re-reads the directory, runs the configuration lint, creates tables/i
 ]
 ```
 
-`event` is `on_create`, `on_update`, `on_delete`, `on_restore` or `*`. The event row is written to `flx_outbox` **in the same transaction** as the record, so it exists exactly when the write committed; a background worker POSTs `{event, entity, table, id, actor_id, at, record, old_record}` with exponential backoff (`OUTBOX_MAX_ATTEMPTS`, then `status = failed`). The user's request never waits for the receiver. Metrics: `flx_outbox_pending`, `flx_outbox_sent`, `flx_outbox_failed`.
+`event` is `on_create`, `on_update`, `on_delete`, `on_restore` or `*`. The event row is written to `flx_outbox` **in the same transaction** as the record, so it exists exactly when the write committed; a background worker POSTs `{event, entity, table, id, actor_id, at, record, old_record}` with exponential backoff (`OUTBOX_MAX_ATTEMPTS`, default 20, about twelve hours; then `status = failed`). Up to `OUTBOX_CONCURRENCY` receivers (default 8) are served at a time, so one that hangs does not hold up the others. Delivered rows are removed after `OUTBOX_KEEP_DAYS` (default 30, `0` = never); failed ones stay. The user's request never waits for the receiver. Metrics: `flx_outbox_pending`, `flx_outbox_sent`, `flx_outbox_failed`.
 
 Actions of type `webhook` and `email` in `action_triggers` ([§10.3](#103-schema-configuration-reference-action_triggers)) and `schedules` ([§11b.7](#11b7-actions)) use the same outbox.
 
@@ -3246,6 +3263,9 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | MCP write tools are off | Set `MCP_WRITE_TOOLS_ENABLED=true`. |
 | CSV exports write `'` before text that looks like a formula | The import removes it again. |
 | An import takes at most 50 000 rows | `IMPORT_MAX_ROWS`. |
+| Queued jobs that are refused are set aside at once | They were tried three times. See `GET /admin/queues/write/dead`. |
+| Finished jobs leave the Redis stream | `flx_write_queue_len` is the real backlog now, and so is what `WRITE_QUEUE_MAX_LEN` limits. |
+| Delivered outbox rows are removed after 30 days | `OUTBOX_KEEP_DAYS=0` keeps them. |
 
 ### Upgrading to 0.7.0
 
@@ -3355,7 +3375,7 @@ Send `Idempotency-Key: <unique text>` (up to 200 characters) with `POST /<route>
 ### 25.6 Write queue & cache semantics
 
 * `202 Accepted` is returned only after the job is durably added to a Redis Stream (`XADD`). `WRITE_QUEUE_FAST_ACK` is deprecated and ignored.
-* Workers read through a consumer group (`XREADGROUP`) and `XACK` after execution; entries left pending by a crashed process are claimed by another worker after `WRITE_CLAIM_IDLE_MS`. Unparseable payloads go to `flx:wq:dlq`.
+* Workers read through a consumer group (`XREADGROUP`) and `XACK` after execution; entries left pending by a crashed process are claimed by another worker after `WRITE_CLAIM_IDLE_MS`. What cannot be applied is set aside: see [Queues on Redis Streams](#queues-on-redis-streams).
 * Read-cache operations against Redis are bounded by `REDIS_CACHE_TIMEOUT_MS` (default 100 ms) and the connection reconnects automatically.
 * L1 cache capacity is a byte budget (`L1_CACHE_MAX_BYTES`, default 256 MB) and is invalidated per route on writes, together with the routes that embed the table in `details[]`.
 * Exports: `EXPORT_LIMIT_DEFAULT`, `EXPORT_LIMIT_MAX`, `EXPORT_CONCURRENCY` (excess requests get `503` + `Retry-After`).

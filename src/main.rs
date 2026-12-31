@@ -180,25 +180,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // ── Redis / write-queue setup ─────────────────────────────────────────────
-    let mut is_cachedb = env::var("REDIS_HOST")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-    if is_cachedb {
-        match tokio::time::timeout(
-            Duration::from_millis(1000),
-            flx_nocode_api::database::redis::get_manager(),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {} // reachable — keep enabled
-            _ => {
-                is_cachedb = false;
-                eprintln!(
-                    "Redis not reachable at startup. Disabling read-cache. \
-                     Remove ?redis=true or fix REDIS_HOST to re-enable."
-                );
-            }
-        }
+    // Redis may come up later: everything that uses it tries again and works without it until then.
+    let is_cachedb = env::var("REDIS_HOST").is_ok_and(|v| !v.trim().is_empty());
+    if is_cachedb && !flx_nocode_api::database::redis::answers().await {
+        log_output("WARN", "BOOT", "redis", "REDIS_HOST does not answer; the cache, the queues and shared limits start when it does".to_string(), true);
     }
     let mut write_queue_enabled = false;
     if let Ok(val) = env::var("WRITE_QUEUE_ENABLED") {
@@ -264,43 +249,6 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = startup::run_config_lint() {
         eprintln!("{}", format!("CONFIG-LINT: {}", e).on_red());
         std::process::exit(3);
-    }
-
-    // ── Write-queue consumer ──────────────────────────────────────────────────
-    if app_state.write_queue_enabled {
-        match flx_nocode_api::database::redis::get_manager().await {
-            Err(e) => eprintln!("WRITE QUEUE enabled but Redis not available: {}", e),
-            Ok(_) => {
-                start_consumer(app_state.clone()).await;
-                log_output(
-                    "QUEUE",
-                    "BOOT",
-                    "consumer",
-                    "Write consumer started".to_string(),
-                    true,
-                );
-            }
-        }
-    }
-
-    // ── Email-queue consumer ──────────────────────────────────────────────────
-    if std::env::var("EMAIL_CONSUMER_ENABLED")
-        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false)
-    {
-        match flx_nocode_api::database::redis::get_manager().await {
-            Err(e) => eprintln!("EMAIL CONSUMER enabled but Redis not available: {}", e),
-            Ok(_) => {
-                start_email_consumer().await;
-                log_output(
-                    "EMAIL",
-                    "BOOT",
-                    "email-consumer",
-                    "Email consumer started".to_string(),
-                    true,
-                );
-            }
-        }
     }
 
     // ── Table generation (blocks until done; fatal on error) ─────────────────
@@ -387,6 +335,14 @@ async fn main() -> anyhow::Result<()> {
         } else if deliver {
             flx_nocode_api::nocode::outbox::start_worker(app_state.clone().into_inner());
         }
+    }
+
+    // ── Queue consumers (every table exists by now) ──────────────────────────
+    if app_state.write_queue_enabled {
+        start_consumer(app_state.clone());
+    }
+    if env::var("EMAIL_CONSUMER_ENABLED").is_ok_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on")) {
+        start_email_consumer();
     }
 
     // ── Change events of the other replicas (GET /events) ────────────────────

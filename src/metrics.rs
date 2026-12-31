@@ -148,6 +148,9 @@ pub struct AppMetrics {
     /// Email queue: stream length and pending.
     pub email_queue_len: AtomicU64,
     pub email_queue_pending: AtomicU64,
+    /// Jobs that were given up and wait for somebody to look at them.
+    pub write_queue_dead: AtomicU64,
+    pub email_queue_dead: AtomicU64,
     /// Transactional outbox: pending rows, deliveries, permanent failures.
     pub outbox_pending: AtomicU64,
     pub outbox_sent: AtomicU64,
@@ -175,6 +178,8 @@ impl AppMetrics {
             rate_limit_hits: AtomicU64::new(0),
             db_timeouts: AtomicU64::new(0),
             write_queue_len: AtomicU64::new(0),
+            write_queue_dead: AtomicU64::new(0),
+            email_queue_dead: AtomicU64::new(0),
             write_queue_pending: AtomicU64::new(0),
             write_queue_processed: AtomicU64::new(0),
             write_queue_failed: AtomicU64::new(0),
@@ -320,12 +325,15 @@ impl AppMetrics {
         gauge("flx_db_pool_idle", "Idle database connections", idle as f64);
         gauge("flx_db_pool_max", "Configured maximum database connections", max as f64);
         gauge("flx_db_pool_active", "Database connections currently executing", size.saturating_sub(idle) as f64);
-        gauge("flx_write_queue_len", "Entries in the write stream (XLEN)", self.write_queue_len.load(Ordering::Relaxed) as f64);
+        gauge("flx_write_queue_len", "Write jobs that are waiting or being applied", self.write_queue_len.load(Ordering::Relaxed) as f64);
         gauge("flx_write_queue_pending", "Write entries delivered but not yet acknowledged (XPENDING)", self.write_queue_pending.load(Ordering::Relaxed) as f64);
-        gauge("flx_email_queue_len", "Entries in the email stream (XLEN)", self.email_queue_len.load(Ordering::Relaxed) as f64);
+        gauge("flx_email_queue_len", "E-mails that are waiting or being sent", self.email_queue_len.load(Ordering::Relaxed) as f64);
         gauge("flx_email_queue_pending", "Email entries delivered but not yet acknowledged", self.email_queue_pending.load(Ordering::Relaxed) as f64);
+        gauge("flx_write_queue_dead", "Write jobs that were given up (GET /admin/queues/write/dead)", self.write_queue_dead.load(Ordering::Relaxed) as f64);
+        gauge("flx_email_queue_dead", "E-mails that were given up (GET /admin/queues/email/dead)", self.email_queue_dead.load(Ordering::Relaxed) as f64);
         gauge("flx_outbox_pending", "Webhook events waiting for delivery", self.outbox_pending.load(Ordering::Relaxed) as f64);
 
+        crate::workers::render(&mut out);
         self.http_duration.render(&mut out);
         self.db_duration.render(&mut out);
         out

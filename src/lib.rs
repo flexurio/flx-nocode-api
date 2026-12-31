@@ -30,6 +30,7 @@ pub mod routes;
 pub mod shutdown;
 pub mod startup;
 pub mod storage;
+pub mod workers;
 
 // Crate-root re-exports used throughout the modules as `crate::AppState` etc.
 pub use config::ISDEBUG;

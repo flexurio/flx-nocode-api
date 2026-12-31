@@ -83,39 +83,48 @@ fn send(state: &AppState, entity: &str, action: &str, id: Option<&str>) {
 
 /// Receive the changes made on other replicas.
 pub fn start_relay(state: web::Data<AppState>) {
-    tokio::spawn(async move {
-        loop {
-            let state = &state;
-            let listen = async move {
-                let client = crate::database::redis::get_manager().await?;
-                let mut pubsub = client.get_async_pubsub().await?;
-                pubsub.subscribe(CHANNEL).await?;
-                let mut messages = pubsub.on_message();
-                while let Some(message) = messages.next().await {
-                    let Ok(text) = message.get_payload::<String>() else { continue };
-                    if let Ok(envelope) = serde_json::from_str::<Envelope>(&text)
-                        && envelope.from != *ME
-                    {
-                        if envelope.change.action == CONFIG
-                            && let Err(e) = crate::registry::reload(state).await
+    crate::workers::spawn("events", Duration::from_secs(120), move || {
+        let state = state.clone();
+        async move {
+            loop {
+                let state = &state;
+                let listen = async move {
+                    let client = crate::database::redis::get_manager().await?;
+                    let mut pubsub = client.get_async_pubsub().await?;
+                    pubsub.subscribe(CHANNEL).await?;
+                    let mut messages = pubsub.on_message();
+                    loop {
+                        crate::workers::beat("events");
+                        let message = match tokio::time::timeout(Duration::from_secs(30), messages.next()).await {
+                            Ok(Some(message)) => message,
+                            Ok(None) => break,
+                            Err(_) => continue,
+                        };
+                        let Ok(text) = message.get_payload::<String>() else { continue };
+                        if let Ok(envelope) = serde_json::from_str::<Envelope>(&text)
+                            && envelope.from != *ME
                         {
-                            crate::log::log_output("ERROR", "CONFIG-RELOAD", "relay", e, true);
-                        }
-                        if envelope.change.action == KEYS {
-                            if let Err(e) = crate::api_keys::sync(state).await {
-                                crate::log::log_output("ERROR", "API-KEYS", "relay", e.to_string(), true);
+                            if envelope.change.action == CONFIG
+                                && let Err(e) = crate::registry::reload(state).await
+                            {
+                                crate::log::log_output("ERROR", "CONFIG-RELOAD", "relay", e, true);
                             }
-                            continue;
+                            if envelope.change.action == KEYS {
+                                if let Err(e) = crate::api_keys::sync(state).await {
+                                    crate::log::log_output("ERROR", "API-KEYS", "relay", e.to_string(), true);
+                                }
+                                continue;
+                            }
+                            let _ = BUS.send(Arc::new(envelope.change));
                         }
-                        let _ = BUS.send(Arc::new(envelope.change));
                     }
+                    Ok::<(), anyhow::Error>(())
+                };
+                if let Err(e) = listen.await {
+                    crate::log::log_output("WARN", "EVENTS", "relay", format!("{}", e), true);
                 }
-                Ok::<(), anyhow::Error>(())
-            };
-            if let Err(e) = listen.await {
-                crate::log::log_output("WARN", "EVENTS", "relay", format!("{}", e), true);
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
