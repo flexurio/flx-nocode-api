@@ -854,7 +854,7 @@ fn call(name: &str, mut args: Vec<V>, scope: &dyn Scope) -> Result<V, String> {
         // Everything below is null when its input is.
         _ if args[0] == V::Null => V::Null,
         "round" => {
-            let digits = args.get(1).map(&whole).transpose()?.unwrap_or(0).clamp(-20, 20);
+            let digits = args.get(1).map(whole).transpose()?.unwrap_or(0).clamp(-20, 20);
             let n = number(&args[0])?;
             let away = RoundingStrategy::MidpointAwayFromZero;
             V::Num(if digits >= 0 {
@@ -877,7 +877,7 @@ fn call(name: &str, mut args: Vec<V>, scope: &dyn Scope) -> Result<V, String> {
         "substr" => {
             // 1-based, as in SQL.
             let skip = (whole(&args[1])? - 1).max(0) as usize;
-            let take = args.get(2).map(&whole).transpose()?.map_or(usize::MAX, |n| n.max(0) as usize);
+            let take = args.get(2).map(whole).transpose()?.map_or(usize::MAX, |n| n.max(0) as usize);
             V::Str(text(0).chars().skip(skip).take(take).collect())
         }
         "replace" => V::Str(text(0).replace(&text(1), &text(2))),

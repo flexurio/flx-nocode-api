@@ -429,7 +429,7 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Guard: duplicate table names ──────────────────────────────────────────
     let mut table_names: HashSet<String> = HashSet::new();
-    for (_route, schema) in SCHEMAS.0.iter() {
+    for schema in SCHEMAS.0.values() {
         if !table_names.insert(schema.table.clone()) {
             let msg = format!(
                 "ERROR 9081231287 : Table name '{}' is duplicated in config entity.",

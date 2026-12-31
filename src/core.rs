@@ -397,27 +397,6 @@ pub(crate) fn role_entry(endpoint: Option<&serde_json::Value>, role: Option<&ser
     }
 }
 
-#[cfg(test)]
-mod role_entry_tests {
-    use super::role_entry;
-    use serde_json::json;
-
-    #[test]
-    fn name_and_bitmask() {
-        assert_eq!(role_entry(Some(&json!("plant_qa_manager")), Some(&json!(1))).as_deref(), Some("plant_qa_manager/1"));
-        assert_eq!(role_entry(Some(&json!("flx_roles")), Some(&json!("127"))).as_deref(), Some("flx_roles/127"));
-    }
-
-    #[test]
-    fn legacy_and_sanitised() {
-        assert_eq!(role_entry(None, Some(&json!(127))).as_deref(), Some("127"));
-        assert_eq!(role_entry(Some(&json!("")), Some(&json!(1))).as_deref(), Some("1"));
-        assert_eq!(role_entry(Some(&json!("a,b/c")), Some(&json!(1))).as_deref(), Some("abc/1"));
-        assert_eq!(role_entry(Some(&json!("qa")), None).as_deref(), Some("qa"));
-        assert_eq!(role_entry(None, None), None);
-    }
-}
-
 /// `POST /token/refresh` — `Authorization: Bearer <refresh token>`.
 /// Issues a new access token (roles re-read from the database, so role changes
 /// apply) and rotates the refresh token (the presented one is revoked).
@@ -1166,4 +1145,25 @@ pub async fn generate_role_admin(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod role_entry_tests {
+    use super::role_entry;
+    use serde_json::json;
+
+    #[test]
+    fn name_and_bitmask() {
+        assert_eq!(role_entry(Some(&json!("plant_qa_manager")), Some(&json!(1))).as_deref(), Some("plant_qa_manager/1"));
+        assert_eq!(role_entry(Some(&json!("flx_roles")), Some(&json!("127"))).as_deref(), Some("flx_roles/127"));
+    }
+
+    #[test]
+    fn legacy_and_sanitised() {
+        assert_eq!(role_entry(None, Some(&json!(127))).as_deref(), Some("127"));
+        assert_eq!(role_entry(Some(&json!("")), Some(&json!(1))).as_deref(), Some("1"));
+        assert_eq!(role_entry(Some(&json!("a,b/c")), Some(&json!(1))).as_deref(), Some("abc/1"));
+        assert_eq!(role_entry(Some(&json!("qa")), None).as_deref(), Some("qa"));
+        assert_eq!(role_entry(None, None), None);
+    }
 }

@@ -149,35 +149,6 @@ fn cast_placeholders(sql: &str, casts: &[Option<String>]) -> String {
     out
 }
 
-#[cfg(test)]
-mod bind_tests {
-    use super::*;
-
-    #[test]
-    fn values_are_fitted_to_the_expected_type() {
-        assert!(matches!(fit(DbParam::Str("1".into()), "INT8"), (Some(t), DbParam::Str(_)) if t == "INT8"));
-        assert!(matches!(fit(DbParam::Str("a".into()), "VARCHAR"), (None, DbParam::Str(_))));
-        assert!(matches!(fit(DbParam::Null, "TIMESTAMP"), (Some(t), DbParam::Null) if t == "TIMESTAMP"));
-        assert!(matches!(fit(DbParam::I64(7), "VARCHAR"), (None, DbParam::Str(s)) if s == "7"));
-        assert!(matches!(fit(DbParam::I64(1), "BOOL"), (None, DbParam::Bool(true))));
-        // `current_date - ?` is inferred as a date; the number must stay a number.
-        assert!(matches!(fit(DbParam::I64(7), "DATE"), (None, DbParam::I64(7))));
-        assert!(matches!(fit(DbParam::F64(0.1), "NUMERIC"), (Some(_), DbParam::Str(s)) if s == "0.1"));
-        assert!(matches!(fit(DbParam::Bool(true), "INT2"), (None, DbParam::I64(1))));
-    }
-
-    #[test]
-    fn only_placeholders_are_cast() {
-        let mut casts = vec![None; 11];
-        casts[0] = Some("INT8".to_string());
-        casts[10] = Some("DATE".to_string());
-        assert_eq!(
-            cast_placeholders("a = $1 AND b = '$1 é' AND c = $2 AND \"$1\" = $11", &casts),
-            "a = $1::text::INT8 AND b = '$1 é' AND c = $2 AND \"$1\" = $11::text::DATE"
-        );
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum PgColType {
     Int8,
@@ -485,5 +456,34 @@ impl DbTransaction for PostgresTransaction {
             .rollback()
             .await
             .map_err(|e| anyhow::anyhow!("Transaction rollback failed: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn values_are_fitted_to_the_expected_type() {
+        assert!(matches!(fit(DbParam::Str("1".into()), "INT8"), (Some(t), DbParam::Str(_)) if t == "INT8"));
+        assert!(matches!(fit(DbParam::Str("a".into()), "VARCHAR"), (None, DbParam::Str(_))));
+        assert!(matches!(fit(DbParam::Null, "TIMESTAMP"), (Some(t), DbParam::Null) if t == "TIMESTAMP"));
+        assert!(matches!(fit(DbParam::I64(7), "VARCHAR"), (None, DbParam::Str(s)) if s == "7"));
+        assert!(matches!(fit(DbParam::I64(1), "BOOL"), (None, DbParam::Bool(true))));
+        // `current_date - ?` is inferred as a date; the number must stay a number.
+        assert!(matches!(fit(DbParam::I64(7), "DATE"), (None, DbParam::I64(7))));
+        assert!(matches!(fit(DbParam::F64(0.1), "NUMERIC"), (Some(_), DbParam::Str(s)) if s == "0.1"));
+        assert!(matches!(fit(DbParam::Bool(true), "INT2"), (None, DbParam::I64(1))));
+    }
+
+    #[test]
+    fn only_placeholders_are_cast() {
+        let mut casts = vec![None; 11];
+        casts[0] = Some("INT8".to_string());
+        casts[10] = Some("DATE".to_string());
+        assert_eq!(
+            cast_placeholders("a = $1 AND b = '$1 é' AND c = $2 AND \"$1\" = $11", &casts),
+            "a = $1::text::INT8 AND b = '$1 é' AND c = $2 AND \"$1\" = $11::text::DATE"
+        );
     }
 }

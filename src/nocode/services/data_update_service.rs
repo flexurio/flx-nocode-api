@@ -730,10 +730,9 @@ pub async fn process_update_request(
 
     // Auth Check — single mutable `claims` so the id propagates out of the if-block.
     let mut claims = Claims::default();
-    let actor_id_opt: Option<String>;
     let auth_required = !state.is_anonymous(route, req.method().as_str());
 
-    if auth_required {
+    let actor_id_opt: Option<String> = if auth_required {
         claims = match get_user_info_from_token(req, state.clone()) {
             Ok(c) => c,
             Err(_) => return unauthorized("Invalid token"),
@@ -745,11 +744,11 @@ pub async fn process_update_request(
         if let Err(e) = crate::auth::enforce_allowed_fields(&claims, req, &mut body) {
             return HttpResponse::Forbidden().json(web_err(format!("Forbidden: {}", e)));
         }
-        actor_id_opt = Some(claims.id.clone());
+        Some(claims.id.clone())
     } else {
         claims.id = "0".to_string();
-        actor_id_opt = Some("0".to_string());
-    }
+        Some("0".to_string())
+    };
 
     if let Err(e) = crate::files::check_body(state, route, table_schema, &body).await {
         return error_response(e);
