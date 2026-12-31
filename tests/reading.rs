@@ -135,3 +135,46 @@ async fn files_are_complete_or_refused() {
     let (code, cut, csv) = export("limit=100").await;
     assert_eq!((code, cut.as_deref(), csv.lines().count()), (200, Some("true"), 9));
 }
+
+/// MySQL marks most columns as binary, which must not hide what they hold.
+#[actix_web::test]
+async fn mysql_columns_of_every_type_are_read() {
+    if common::db_type() != "mysql" {
+        return;
+    }
+    let cases = [
+        ("tinyint", "-5", json!(-5)),
+        ("smallint", "300", json!(300)),
+        ("smallint unsigned", "60000", json!(60000)),
+        ("mediumint", "70000", json!(70000)),
+        ("int unsigned", "4000000000", json!(4_000_000_000_u64)),
+        ("bigint", "-9000000000", json!(-9_000_000_000_i64)),
+        ("double", "1.5", json!(1.5)),
+        ("decimal(12,2)", "1.50", json!(1.5)),
+        ("date", "'2026-01-31'", json!("2026-01-31")),
+        ("datetime", "'2026-01-31 08:00:00'", json!("2026-01-31 08:00:00")),
+        ("time", "'08:30:00'", json!("08:30:00")),
+        ("year", "2026", json!(2026)),
+        ("char(3)", "'IDR'", json!("IDR")),
+        ("char(3) character set utf8mb4 collate utf8mb4_bin", "'IDR'", json!("IDR")),
+        ("binary(3)", "'IDR'", json!("SURS")),
+        ("text", "'long'", json!("long")),
+        ("json", "'{\"a\": 1}'", json!({ "a": 1 })),
+    ];
+    let names: Vec<String> = (0..cases.len()).map(|i| format!("c{i}")).collect();
+    let columns: Vec<(&str, &str)> = names.iter().zip(&cases).map(|(n, c)| (n.as_str(), c.0)).collect();
+    let srv = TestServer::start(Spec { entities: vec![("rd_types", entity("rd_types", &columns, json!({})))], ..Default::default() }).await;
+    let values: Vec<&str> = cases.iter().map(|c| c.1).collect();
+    // The first row is empty: the types come from the columns, not from the values.
+    for values in [vec!["NULL"; cases.len()], values] {
+        common::exec_sql(&srv.db, &format!("INSERT INTO rd_types ({}) VALUES ({})", names.join(","), values.join(","))).await;
+    }
+    let rows = srv.ok("GET", "/rd_types", &token("1", "admin", "A"), None).await;
+    let wrong: Vec<String> = names
+        .iter()
+        .zip(&cases)
+        .filter(|(n, c)| rows[1][n.as_str()] != c.2 || !rows[0][n.as_str()].is_null())
+        .map(|(n, c)| format!("{}: {} and {}", c.0, rows[0][n.as_str()], rows[1][n.as_str()]))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
