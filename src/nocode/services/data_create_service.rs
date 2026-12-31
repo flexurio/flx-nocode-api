@@ -586,6 +586,7 @@ pub(super) fn prepare_insert(
         fk_checks,
         generated,
         details: prepared_details,
+        api_checked: false,
     })
 }
 

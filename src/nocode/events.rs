@@ -104,10 +104,8 @@ pub fn start_relay(state: web::Data<AppState>) {
                         if let Ok(envelope) = serde_json::from_str::<Envelope>(&text)
                             && envelope.from != *ME
                         {
-                            if envelope.change.action == CONFIG
-                                && let Err(e) = crate::registry::reload(state).await
-                            {
-                                crate::log::log_output("ERROR", "CONFIG-RELOAD", "relay", e, true);
+                            if envelope.change.action == CONFIG {
+                                crate::registry::follow(state).await;
                             }
                             if envelope.change.action == KEYS {
                                 if let Err(e) = crate::api_keys::sync(state).await {

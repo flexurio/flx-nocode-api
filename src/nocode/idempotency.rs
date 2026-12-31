@@ -42,7 +42,7 @@ pub fn table_schema() -> TableSchema {
     }
 }
 
-fn sha256_hex(parts: &[&str]) -> String {
+pub(crate) fn sha256_hex(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for p in parts {
@@ -92,6 +92,12 @@ impl IdemKey {
         let filter = QF::Eq("idem_key".into(), QV::Str(self.key.clone()));
         tx.update(TABLE, Some(filter), json!({ "response": Value::Object(data.clone()).to_string() })).await?;
         Ok(())
+    }
+
+    /// Has a request completed with this key?
+    pub async fn is_used(&self, state: &crate::AppState) -> Result<bool, String> {
+        let q = QQ::from(TABLE).select(["request_hash"]).r#where(QF::Eq("idem_key".into(), QV::Str(self.key.clone()))).limit(1);
+        state.store.query(&q).await.map(|rows| !rows.is_empty()).map_err(|e| format!("Error executing database query: {}", e))
     }
 
     /// Response of the request that completed with this key.

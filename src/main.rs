@@ -237,10 +237,6 @@ async fn main() -> anyhow::Result<()> {
         l1_cache,
     });
 
-    // ── Generate default users ────────────────────────────────────────────────
-    if require_auth {
-        let _ = generate_users(app_state.clone(), &SCHEMAS.0).await;
-    }
     // Force lazy statics to initialise now (avoids first-request latency).
     let _ = &*CONFIG;
     let _ = &*SCHEMAS;
@@ -250,73 +246,33 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("{}", format!("CONFIG-LINT: {}", e).on_red());
         std::process::exit(3);
     }
-
-    // ── Table generation (blocks until done; fatal on error) ─────────────────
-    startup::run_table_generation(&app_state).await?;
-
-    // ── Atomic sequences table (custom ids / {seq:}) ─────────────────────────
-    flx_nocode_api::nocode::sequences::migrate_legacy_column(app_state.store.as_ref(), app_state.db_type.as_str()).await;
-    let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
-    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::sequences::table_schema());
-    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_sequences".into(), &app_state, sql_t, sql_i).await;
-    if !ok {
-        eprintln!("ERROR: could not create flx_sequences ({}); inserts with custom ids (000ID) will fail", msg);
-    }
-
-    // ── Idempotency keys and used signature tokens ───────────────────────────
-    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::idempotency::table_schema());
-    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_idempotency".into(), &app_state, sql_t, sql_i).await;
-    if ok {
-        flx_nocode_api::nocode::idempotency::start_cleanup(app_state.clone().into_inner());
-    } else {
-        eprintln!("ERROR: could not create flx_idempotency ({}); signed transitions and Idempotency-Key requests will fail", msg);
-    }
-
-    // ── Approval tasks, answers and delegations ──────────────────────────────
-    for schema in flx_nocode_api::nocode::approval::table_schemas() {
-        let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &schema);
-        let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table(schema.table.clone(), &app_state, sql_t, sql_i).await;
-        if !ok {
-            eprintln!("ERROR: could not create {} ({}); transitions with an approval will fail", schema.table, msg);
-        }
-    }
-
-    // ── CPOB Audit Trail table (flx_audit_trail) ────────────────────────────
-    let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
-    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::audit_trail::table_schema());
-    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_audit_trail".into(), &app_state, sql_t, sql_i).await;
-    if !ok {
-        eprintln!("ERROR: could not create flx_audit_trail ({}); entity audit_trail writes will fail", msg);
-    }
-
-    // ── Changes made through /admin/config ───────────────────────────────────
-    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::config_admin::table_schema());
-    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_config_history".into(), &app_state, sql_t, sql_i).await;
-    if !ok {
-        eprintln!("ERROR: could not create flx_config_history ({}); /admin/config cannot save", msg);
-    }
-
-    // ── API keys ─────────────────────────────────────────────────────────────
-    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::api_keys::table_schema());
-    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table(flx_nocode_api::api_keys::TABLE.into(), &app_state, sql_t, sql_i).await;
-    if ok {
-        flx_nocode_api::api_keys::start(app_state.clone()).await;
-    } else {
-        eprintln!("ERROR: could not create flx_api_keys ({}); API keys will not work", msg);
-    }
-
-    // ── Files of records ─────────────────────────────────────────────────────
-    if let Err(e) = flx_nocode_api::files::check_settings() {
+    if let Err(e) = flx_nocode_api::files::check_settings().and_then(|()| flx_nocode_api::clock::check()) {
         eprintln!("ERROR: {}", e);
         std::process::exit(1);
     }
-    let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::files::table_schema());
-    let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table(flx_nocode_api::files::TABLE.into(), &app_state, sql_t, sql_i).await;
-    if ok {
-        flx_nocode_api::files::start_sweep(app_state.clone());
-    } else {
-        eprintln!("ERROR: could not create flx_files ({}); columns with 'file' will not work", msg);
+
+    // ── Tables: one replica at a time, and none missing ──────────────────────
+    flx_nocode_api::nocode::sequences::migrate_legacy_column(app_state.store.as_ref(), app_state.db_type.as_str()).await;
+    startup::ensure_table(&app_state, &flx_nocode_api::nocode::sequences::table_schema()).await?;
+    let lease = flx_nocode_api::nocode::sequences::Lease::wait(&app_state.store, "boot", 20, Duration::from_secs(300)).await?;
+    let tables = async {
+        if require_auth {
+            let _ = generate_users(app_state.clone(), &SCHEMAS.0).await;
+        }
+        startup::run_table_generation(&app_state).await?;
+        startup::ensure_system_tables(&app_state).await?;
+        flx_nocode_api::nocode::migrate::check_drift(&app_state.db, app_state.db_type.as_str(), &SCHEMAS.0).await.map_err(anyhow::Error::msg)
     }
+    .await;
+    // Also after a failure, or the next start waits for the lease to run out.
+    if let Some(lease) = lease {
+        lease.release().await;
+    }
+    tables?;
+
+    flx_nocode_api::nocode::idempotency::start_cleanup(app_state.clone().into_inner());
+    flx_nocode_api::api_keys::start(app_state.clone()).await;
+    flx_nocode_api::files::start_sweep(app_state.clone());
 
     // ── CUSTOM_JWT_QUERY sanity check (after table generation) ───────────────
     if require_auth {
@@ -325,16 +281,8 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Transactional outbox (webhooks, e-mails) ─────────────────────────────
     // `OUTBOX_ENABLED=false` only stops this process from delivering: writes still queue rows.
-    {
-        let deliver = env::var("OUTBOX_ENABLED").map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")).unwrap_or(true);
-        let ds = flx_nocode_api::storage::sql_store::SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
-        let (sql_t, sql_i) = flx_nocode_api::nocode::generate::generate_table(&ds, &flx_nocode_api::nocode::outbox::table_schema());
-        let (ok, msg) = flx_nocode_api::nocode::generate::execute_generate_table("flx_outbox".into(), &app_state, sql_t, sql_i).await;
-        if !ok {
-            eprintln!("ERROR: could not create flx_outbox ({}); webhooks and e-mails will fail", msg);
-        } else if deliver {
-            flx_nocode_api::nocode::outbox::start_worker(app_state.clone().into_inner());
-        }
+    if env::var("OUTBOX_ENABLED").map(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")).unwrap_or(true) {
+        flx_nocode_api::nocode::outbox::start_worker(app_state.clone().into_inner());
     }
 
     // ── Queue consumers (every table exists by now) ──────────────────────────
@@ -356,6 +304,7 @@ async fn main() -> anyhow::Result<()> {
     // ── Live registry (hot reload via POST /admin/reload or SIGHUP) ──────────
     let _ = &*flx_nocode_api::registry::current();
     flx_nocode_api::registry::spawn_sighup_listener(app_state.clone());
+    flx_nocode_api::registry::start_following(app_state.clone());
 
     // ── Declarative cron scheduler (schedules[]) ─────────────────────────────
     if env::var("SCHEDULER_ENABLED")
@@ -384,7 +333,7 @@ async fn main() -> anyhow::Result<()> {
         println!("--------------------------------------");
         println!("{}", "ROUTES NOT VALID ! ".on_red());
         println!("--------------------------------------");
-        return Ok(());
+        return Err(anyhow::anyhow!("routes.json lists no routes"));
     }
 
     // ── Guard: duplicate table names ──────────────────────────────────────────
@@ -478,7 +427,7 @@ async fn main() -> anyhow::Result<()> {
         false,
     );
 
-    let server_result = HttpServer::new(move || {
+    let server = HttpServer::new(move || {
         // CORS policy from env
         let cors = match env::var("CORS_ALLOW_ORIGINS") {
             Ok(val) if !val.trim().is_empty() => {
@@ -581,16 +530,18 @@ async fn main() -> anyhow::Result<()> {
     .client_disconnect_timeout(std::time::Duration::from_secs(5))
     // Give in-flight HTTP requests up to 30 s to finish after SIGTERM/SIGINT.
     .shutdown_timeout(30)
+    .disable_signals()
     .bind((host, port))
     .map_err(|e| {
         eprintln!("Failed to bind to {}:{} - {}", host, port, e);
         e
     })?
-    .run()
-    .await;
+    .run();
+    flx_nocode_api::shutdown::on_signal(server.handle());
+    let server_result = server.await;
 
     // ── Graceful shutdown of background work ─────────────────────────────────
-    // HTTP has stopped (actix handled the signal). Stop pulling queue entries,
+    // HTTP has stopped. Stop pulling queue entries,
     // let the ones being processed finish, then flush the audit log.
     flx_nocode_api::shutdown::begin();
     let drained = flx_nocode_api::shutdown::drain(Duration::from_secs(30)).await;

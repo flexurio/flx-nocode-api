@@ -683,6 +683,7 @@ pub async fn update_route_in_tx(
         &mut *tx,
         table_schema,
         data_update_repo::UpdateRequest {
+            api_checked: false,
             route,
             id_raw: update.id,
             patch_fields: prepared.patch_fields,
@@ -888,6 +889,7 @@ pub async fn process_update_request(
 
     // Call Repository
     let update = data_update_repo::UpdateRequest {
+        api_checked: false,
         route,
         id_raw: &id_raw,
         patch_fields: prepared.patch_fields,

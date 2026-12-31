@@ -524,12 +524,15 @@ async fn admin_reload(state: web::Data<AppState>, req: HttpRequest) -> HttpRespo
         return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
     }
     match registry::reload(&state).await {
-        Ok(report) => HttpResponse::Ok().json(WebResponse {
-            success: true,
-            message: format!("Configuration reloaded (generation {})", report.generation),
-            total_data: report.routes as i32,
-            data: serde_json::to_value(report).unwrap_or(Value::Null),
-        }),
+        Ok(report) => {
+            registry::announce(&state).await;
+            HttpResponse::Ok().json(WebResponse {
+                success: true,
+                message: format!("Configuration reloaded (generation {})", report.generation),
+                total_data: report.routes as i32,
+                data: serde_json::to_value(report).unwrap_or(Value::Null),
+            })
+        }
         Err(e) => {
             log_output("ERROR", "CONFIG-RELOAD", "admin", e.clone(), true);
             json_err(actix_web::http::StatusCode::UNPROCESSABLE_ENTITY, format!("Reload rejected, previous configuration kept: {}", e))
@@ -548,8 +551,12 @@ async fn admin_migrate(state: web::Data<AppState>, req: HttpRequest, query: web:
     let dry_run = flag("dry_run") != Some(false);
     let actor = req.extensions().get::<crate::auth::Claims>().map(|c| c.id.clone()).unwrap_or_default();
     let schemas = registry::current().schemas.clone();
-    let run = crate::nocode::migrate::run(&state.db, state.db_type.as_str(), &schemas, &actor, dry_run, flag("allow_destructive") == Some(true));
-    match run.await {
+    let destructive = flag("allow_destructive") == Some(true);
+    // On a task of its own: a client that hangs up does not cut a statement short.
+    let run = tokio::spawn(async move {
+        crate::nocode::migrate::run(&state.db, state.db_type.as_str(), &schemas, &actor, dry_run, destructive).await
+    });
+    match run.await.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(report) => {
             let done = report.failed.is_none();
             let message = match (&report.failed, dry_run) {
@@ -591,8 +598,15 @@ async fn admin_list_schedules(state: web::Data<AppState>, req: HttpRequest) -> H
     if !is_admin(&state, &req) {
         return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
     }
-    let reg = registry::current();
+    let reg = registry::snapshot();
     let now_utc = chrono::Utc::now();
+    let mut last_runs = std::collections::HashMap::new();
+    for s in reg.schedules.iter() {
+        match crate::nocode::scheduler::runs(&state, Some(&s.name), 1).await {
+            Ok(rows) => last_runs.extend(rows.into_iter().next().map(|r| (s.name.clone(), r))),
+            Err(e) => return crate::error::ApiError::respond_message(&e),
+        }
+    }
     let items: Vec<Value> = reg
         .schedules
         .iter()
@@ -616,6 +630,7 @@ async fn admin_list_schedules(state: web::Data<AppState>, req: HttpRequest) -> H
                 "lock_ttl_secs": s.lock_ttl_secs,
                 "actions_count": s.actions.len(),
                 "next_run_at": next_run,
+                "last_run": last_runs.get(&s.name),
             })
         })
         .collect();
@@ -625,6 +640,23 @@ async fn admin_list_schedules(state: web::Data<AppState>, req: HttpRequest) -> H
         total_data: items.len() as i32,
         data: Value::Array(items),
     })
+}
+
+/// `GET /admin/schedules/{name}/runs?limit=50`: newest first.
+async fn admin_schedule_runs(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    path: Path<String>,
+    query: web::Query<std::collections::HashMap<String, String>>,
+) -> HttpResponse {
+    if !is_admin(&state, &req) {
+        return json_err(actix_web::http::StatusCode::FORBIDDEN, "Admin role required");
+    }
+    let limit = query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
+    match crate::nocode::scheduler::runs(&state, Some(&path.into_inner()), limit).await {
+        Ok(rows) => HttpResponse::Ok().json(WebResponse { success: true, message: "Runs".into(), total_data: rows.len() as i32, data: Value::Array(rows) }),
+        Err(e) => crate::error::ApiError::respond_message(&e),
+    }
 }
 
 async fn admin_run_schedule(
@@ -1152,15 +1184,23 @@ pub fn configure_routes(
                 // Requests are answered without Redis and without a worker, so those do not take
                 // this replica out of service. Watch `status`, or `flx_worker_up`.
                 let silent = crate::workers::silent();
+                let config_error = registry::follow_error();
+                let leaving = crate::shutdown::is_leaving();
                 let body = serde_json::json!({
-                    "status": if db_ok && redis != "down" && silent.is_empty() { "ok" } else { "degraded" },
+                    "status": match db_ok && redis != "down" && silent.is_empty() && config_error.is_none() {
+                        _ if leaving => "stopping",
+                        true => "ok",
+                        false => "degraded",
+                    },
                     "db": if db_ok { "up" } else { "down" },
                     "redis": redis,
                     "silent_workers": silent,
                     "db_type": state.db_type,
                     "config_generation": registry::current().generation,
+                    "config_hash": registry::current().hash,
+                    "config_error": config_error,
                 });
-                if db_ok { HttpResponse::Ok().json(body) } else { HttpResponse::ServiceUnavailable().json(body) }
+                if db_ok && !leaving { HttpResponse::Ok().json(body) } else { HttpResponse::ServiceUnavailable().json(body) }
             }
         }
     };
@@ -1208,6 +1248,7 @@ pub fn configure_routes(
     cfg.service(web::resource("/admin/outbox/{id}").route(web::get().to(admin_outbox_get)));
     cfg.service(web::resource("/admin/outbox/{id}/replay").route(web::post().to(admin_outbox_replay)));
     cfg.service(web::resource("/admin/schedules").route(web::get().to(admin_list_schedules)));
+    cfg.service(web::resource("/admin/schedules/{name}/runs").route(web::get().to(admin_schedule_runs)));
     cfg.service(web::resource("/admin/schedules/{name}/run").route(web::post().to(admin_run_schedule)));
     log_ep(do_log, "CORE ENDPOINT", "POST", host, &port_str, "admin/reload | admin/schedules/{name}/run");
 

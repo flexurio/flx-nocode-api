@@ -310,7 +310,12 @@ cp .env.example .env
 | `DEFAULT_COLLATE` | Default collation for MySQL/MariaDB (e.g. `utf8mb4_bin`). |
 | `MSSQL_ENCRYPTION` / `MSSQL_TRUST_CERT` | TLS options for MSSQL. |
 | `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` / `REDIS_DB` | Redis connection (caching / extension). |
-| `SCHEDULER_ENABLED` / `SCHEDULER_TICK_SECS` / `SCHEDULER_CATCH_UP_SECS` / `SCHEDULER_LOCK_TTL_SECS` / `SCHEDULER_MAX_ROWS` | Built-in cron scheduler (default on, 15 s tick, 1 h catch-up, 900 s lease, 10 000 rows/run). See [§11b](#11b-scheduled-jobs--time-based-workflows-schedules). |
+| `SCHEDULER_ENABLED` / `SCHEDULER_TICK_SECS` / `SCHEDULER_CATCH_UP_SECS` / `SCHEDULER_LOCK_TTL_SECS` / `SCHEDULER_MAX_ROWS` / `SCHEDULER_RUNS_KEEP_DAYS` | Built-in cron scheduler (default on, 15 s tick, 1 h catch-up, 120 s renewed lease, 10 000 rows/run, 90 days of history). See [§11b](#11b-scheduled-jobs--time-based-workflows-schedules). |
+| `BUSINESS_TIMEZONE` | Zone of the date in document numbers, trigger dates and `today()`: `Asia/Jakarta` or `+07:00`. Default: the zone of the machine, which is UTC in a container. `now()` stays UTC. |
+| `CONFIG_FOLLOW_SECS` | How often a replica looks whether another one reloaded the configuration (default 10). |
+| `SCHEMA_DRIFT` | `warn` (default) logs at startup what the tables lack compared with the entity files, `strict` refuses to start, `off` does not look. |
+| `MIGRATE_TIMEOUT_SECS` | How long one statement of `migrate` may take (default 3600). |
+| `SHUTDOWN_DELAY_SECS` | How long requests are still served after `SIGTERM` while `/readyz` answers `503` (default 5). |
 
 ### Logging & observability
 
@@ -365,7 +370,11 @@ curl -X POST -H "Authorization: Bearer <admin jwt>" http://localhost:8080/admin/
 kill -HUP $(pidof flx-nocode-api)
 ```
 
-The reload re-reads the directory, runs the configuration lint, creates tables/indexes for **new or changed** entities (`CREATE … IF NOT EXISTS`; existing columns are never altered), swaps the in-memory registry atomically and drops every cached page. A rejected reload (`422`) leaves the running configuration untouched. `GET /admin/registry` shows the live generation. Admins are users whose JWT roles match `ADMIN_ROLES` (default `admin,Super Admin,Administrator`).
+The reload re-reads the directory, runs the configuration lint, creates tables/indexes for **new or changed** entities (`CREATE … IF NOT EXISTS`; existing columns are never altered), swaps the in-memory registry atomically and drops every cached page. A rejected reload (`422`) leaves the running configuration untouched.
+
+The other replicas on the same database reload within `CONFIG_FOLLOW_SECS`, with or without Redis. Each reads its own `LOC_CONFIG`, so put the new files on all of them first. `/readyz` shows a `config_hash`, which is equal where the configuration is equal, and a `config_error` where the new one could not be used: that replica keeps the old one and is `degraded`.
+
+ `GET /admin/registry` shows the live generation. Admins are users whose JWT roles match `ADMIN_ROLES` (default `admin,Super Admin,Administrator`).
 
 ### Queues on Redis Streams
 
@@ -387,6 +396,10 @@ A replayed job runs as the caller who sent it, with the rights in `rules.json` o
 ### Background workers
 
 A worker that crashes is started again. `GET /readyz` lists the ones that show no sign of life in `silent_workers` and says `"status": "degraded"`, also when Redis is down. It answers `503` only without a database, because requests are served without the rest. `/metrics` has `flx_worker_up{worker=…}` and `flx_worker_restarts{worker=…}`: alert when the first is 0 or the second grows.
+
+### Stopping a replica
+
+On `SIGTERM` `/readyz` answers `503` with `"status": "stopping"`. Requests are still served for `SHUTDOWN_DELAY_SECS`, so that the load balancer can take the replica out. Then running requests and background work get up to 30 s each. Allow the container that time: `stop_grace_period: 70s` in Compose, `terminationGracePeriodSeconds: 70` in Kubernetes. A second signal, or `Ctrl-C`, does not wait. Point liveness checks at `/livez` and readiness checks at `/readyz`.
 
 ### Webhooks and e-mails via transactional outbox
 
@@ -2210,7 +2223,7 @@ All three sources are merged. A schedule `name` must be unique across all of the
 | `actions[]` | array | `[]` | Actions run in order for **each** selected row, inside one transaction per row. |
 | `catch_up_secs` | int | `SCHEDULER_CATCH_UP_SECS` (3600) | A slot missed because of a restart, deploy, or long previous run is still executed if it is at most this many seconds old. `0` means only in the exact minute. Max 7 days. |
 | `max_rows` | int | `SCHEDULER_MAX_ROWS` (10000) | Upper bound on rows per run. Extra rows are left for the next run, and the report shows `truncated: true`. |
-| `lock_ttl_secs` | int | `SCHEDULER_LOCK_TTL_SECS` (900) | Run lease lifetime. Must be longer than the slowest expected run. If a replica dies mid-run, the lease frees itself after this time. |
+| `lock_ttl_secs` | int | `SCHEDULER_LOCK_TTL_SECS` (120) | Run lease lifetime. It is renewed while the run lasts. If a replica dies mid-run, another one can take over after this time. |
 
 ### 11b.4 Cron syntax
 
@@ -2298,11 +2311,12 @@ Every replica runs the worker. It ticks every `SCHEDULER_TICK_SECS` (default 15 
 | Row (`scope`) | `seq_value` | Purpose |
 |---|---|---|
 | `sched:lease:<name>` | lease expiry (unix seconds) | Only one run of a schedule at a time, cron or manual, on any replica. Taken with `UPDATE … WHERE seq_value < now()`. |
-| `sched:slot:<name>` | last executed slot `YYYYMMDDHHMM` (UTC) | Each slot runs exactly once. Claimed with `UPDATE … WHERE seq_value < slot`. |
+| `sched:slot:<name>` | last finished slot `YYYYMMDDHHMM` (UTC) | Written after the run, so that a run cut short is repeated. |
 
 Consequences:
 - **No double runs.** Three pods produce one run per slot.
 - **Missed slots are caught up once.** If the server was down at 01:00 and starts at 01:40, the 01:00 slot runs at 01:40 (within the default 1 h window). It does not run again after a second restart.
+- **A run that was cut short is repeated** inside its catch-up window. Every row leaves a marker in the transaction of its changes, so the rows that were done are skipped and none is done twice. A `select` that fails is tried again with growing pauses.
 - **Overlapping runs wait.** If a run is still holding the lease when the next slot is due, the new slot waits and retries every tick while it is inside its catch-up window.
 - Disable the worker on a replica with `SCHEDULER_ENABLED=false`. For example, run jobs only on dedicated worker pods. Manual runs keep working there.
 
@@ -2328,9 +2342,9 @@ Schedule activity is written to the audit log (`LOC_AUDIT`, JSON lines) with ext
 
 ### 11b.11 Admin endpoints
 
-Both require an admin JWT (see [§5b](#5b-operations-offline-init-hot-reload-queues-webhooks-tokens)).
+All require an admin JWT (see [§5b](#5b-operations-offline-init-hot-reload-queues-webhooks-tokens)).
 
-**`GET /admin/schedules`** lists the configured schedules and their next run:
+**`GET /admin/schedules`** lists the configured schedules, their next run and their `last_run`:
 
 ```json
 { "success": true, "total_data": 1, "data": [
@@ -2338,6 +2352,8 @@ Both require an admin JWT (see [§5b](#5b-operations-offline-init-hot-reload-que
     "owner_route": "plant_capas", "actions_count": 2, "catch_up_secs": null, "max_rows": null,
     "lock_ttl_secs": null, "next_run_at": "2026-11-21T01:00:00+07:00" } ] }
 ```
+
+**`GET /admin/schedules/<name>/runs?limit=`** gives the history, newest first, from the table `flx_schedule_runs`: `status` (`running`, `ok`, `failed`, or `interrupted` when the process died), `started_by`, times, host, row counts and `error`. `/metrics` counts them in `flx_schedule_runs{schedule=…,status=…}`: alert when `failed` grows.
 
 **`POST /admin/schedules/<name>/run`** runs a schedule now. It is meant for UAT and validation evidence, or for a one-off run after fixing data. It takes the same lease as cron, so it never overlaps a cron run. Disabled schedules can still be run manually.
 
@@ -2364,7 +2380,8 @@ Both require an admin JWT (see [§5b](#5b-operations-offline-init-hot-reload-que
 | `SCHEDULER_ENABLED` | `true` | Start the cron worker on this instance. |
 | `SCHEDULER_TICK_SECS` | `15` | Evaluation interval (1–30 s). |
 | `SCHEDULER_CATCH_UP_SECS` | `3600` | Default `catch_up_secs`. |
-| `SCHEDULER_LOCK_TTL_SECS` | `900` | Default `lock_ttl_secs` (min 60). |
+| `SCHEDULER_LOCK_TTL_SECS` | `120` | Default `lock_ttl_secs` (min 60). |
+| `SCHEDULER_RUNS_KEEP_DAYS` | `90` | How long the history of runs is kept. |
 | `SCHEDULER_MAX_ROWS` | `10000` | Default `max_rows`. |
 
 ### 11b.13 Validation (config lint)
@@ -2482,7 +2499,7 @@ When the instrument is recalibrated and `next_calibration_date` moves forward, t
 
 - `insert` and `sql` actions write directly. They do **not** fire the target entity's `on_create` triggers or webhooks, and do not apply its `state_machine`. Use `update` on an entity when the rules must apply.
 - `select` and `sql` statements are trusted configuration written by administrators. They are never built from user input. Restrict write access to `LOC_CONFIG` accordingly.
-- Keep each run well below `lock_ttl_secs`. Use `max_rows` to split large backlogs across runs.
+- Use `max_rows` to split large backlogs across runs.
 - For validation (IQ/OQ), use `POST /admin/schedules/<name>/run` on a test dataset and keep the JSON report together with the audit lines it produced.
 
 ---
@@ -2918,7 +2935,7 @@ Core / system endpoints:
 | `POST /email/send` | Queue an e-mail (needs Redis and `EMAIL_CONSUMER_ENABLED`). |
 | `GET /tasks`, `POST /tasks/{id}` | Approval inbox and answers (see [§11.3](#113-approvals-approval)). |
 | `GET /audit_trail` | Query the structured audit trail (see [§11c](#11c-structured-audit-trail-audit_trail--get-audit_trail)). |
-| `GET /livez` / `GET /readyz` | Liveness (no dependencies) / readiness (database and Redis). |
+| `GET /livez` / `GET /readyz` | Liveness (no dependencies) / readiness (`503` without a database or while stopping). |
 | `GET /healthz` | Health check: `{ "status": "ok", "db": "up\|down", "db_type": "…" }`. Returns `503` if the DB is unreachable. |
 | `GET /metrics` | Prometheus‑format metrics. |
 | `POST /admin/reload` / `GET /admin/registry` | Hot reload / inspect the live configuration (admin). See [§5b](#5b-operations-offline-init-hot-reload-queues-webhooks-tokens). |
@@ -3272,6 +3289,10 @@ For each driver the script runs `cargo build --release --target <triple> --no-de
 | Queued jobs that are refused are set aside at once | They were tried three times. See `GET /admin/queues/write/dead`. |
 | Finished jobs leave the Redis stream | `flx_write_queue_len` is the real backlog now, and so is what `WRITE_QUEUE_MAX_LEN` limits. |
 | Delivered outbox rows are removed after 30 days | `OUTBOX_KEEP_DAYS=0` keeps them. |
+| Dates in document numbers follow `BUSINESS_TIMEZONE` | Set it, e.g. `Asia/Jakarta`. Numbers used UTC; without the setting the zone of the machine counts, as in `today()`. |
+| The server does not start without its system tables or without any route | It started and failed later. The database user needs the right to create tables, or create them first. |
+| `SIGTERM` takes 5 seconds longer | `SHUTDOWN_DELAY_SECS=0` where no load balancer is used. Raise the grace period of the container to 70 s. |
+| A schedule that was cut short runs again | It was lost. Rows that were done are skipped; an action outside the database may repeat. |
 
 ### Upgrading to 0.7.0
 
@@ -3398,6 +3419,8 @@ flx-nocode-api migrate --apply --allow-destructive   # also type changes, NOT NU
 ```
 
 * `POST /admin/migrate` does the same on a running server (admin). It only plans unless `dry_run=false`; `allow_destructive=true` is the second switch. After changing entity files, call `POST /admin/reload` first.
+* One replica migrates at a time; the others wait. A statement may take `MIGRATE_TIMEOUT_SECS`. On PostgreSQL it gives up after 15 s if it cannot get the lock on a table, rather than hold up all writes.
+* At startup the tables are compared too: see `SCHEMA_DRIFT`.
 * Changes that can lose data or fail on existing rows are listed as pending until they are allowed. Read their SQL and take a backup first.
 * A new `NOT NULL` column without a default is added as nullable. Fill it, then apply the remaining step.
 * SQLite cannot alter a column and does not enforce its type; such differences are not reported there. The type of a primary key is never changed.

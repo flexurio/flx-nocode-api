@@ -186,6 +186,37 @@ pub async fn run_table_generation(app_state: &web::Data<AppState>) -> anyhow::Re
     Ok(())
 }
 
+/// Create a table of the engine itself. An account without the right to create tables is fine as
+/// long as the table is there.
+pub async fn ensure_table(app_state: &web::Data<AppState>, schema: &crate::model::TableSchema) -> anyhow::Result<()> {
+    let ds = SqlStore::new(app_state.db.clone(), app_state.db_type.as_str().to_string());
+    let mut why = String::new();
+    for attempt in 0..5 {
+        let (sql_table, sql_indexes) = generate_table(&ds, schema);
+        let (ok, message) = execute_generate_table(schema.table.clone(), app_state, sql_table, sql_indexes).await;
+        if ok || app_state.db.query(&format!("SELECT 1 AS x FROM {} WHERE 1 = 0", schema.table)).await.is_ok() {
+            return Ok(());
+        }
+        why = message;
+        // Another replica may be creating it right now.
+        tokio::time::sleep(std::time::Duration::from_millis(200 << attempt)).await;
+    }
+    Err(anyhow!("could not create {}: {}", schema.table, why))
+}
+
+/// Tables that numbers, keys, approvals, the audit trail, files and messages rely on: without one
+/// of them requests would fail later, one by one.
+pub async fn ensure_system_tables(app_state: &web::Data<AppState>) -> anyhow::Result<()> {
+    use crate::nocode::{approval, audit_trail, config_admin, idempotency, outbox, scheduler};
+    let mut schemas = vec![idempotency::table_schema(), audit_trail::table_schema(), config_admin::table_schema(), outbox::table_schema()];
+    schemas.extend([crate::api_keys::table_schema(), crate::files::table_schema(), scheduler::runs_table_schema()]);
+    schemas.extend(approval::table_schemas());
+    for schema in &schemas {
+        ensure_table(app_state, schema).await?;
+    }
+    Ok(())
+}
+
 // ── Role seeding ──────────────────────────────────────────────────────────────
 
 // /// Spawn a background task that seeds admin roles.

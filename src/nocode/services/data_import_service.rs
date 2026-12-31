@@ -437,6 +437,9 @@ async fn import_rows(
     };
     for (i, body) in bodies.iter().enumerate() {
         crate::files::check_body(state, route, table_schema, body).await.map_err(|e| at_row(i, e))?;
+        crate::nocode::validate::validate_api_formula(&table_schema.post.validate_data, body, insert_req.auth_token, insert_req.claims)
+            .await
+            .map_err(|e| at_row(i, e))?;
     }
     let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
     let mut touched: Vec<String> = Vec::new();
@@ -446,6 +449,7 @@ async fn import_rows(
         let inserted = match prepare_insert(state, table_schema, route, &mut body, actor_id, insert_req.claims) {
             Ok(mut prepared) => {
                 prepared.keep_given(&body);
+                prepared.api_checked = true;
                 data_create_repo::insert_in_tx(state, &mut *tx, table_schema, &body, prepared, insert_req).await
             }
             Err(e) => Err(e.message),

@@ -8,7 +8,7 @@
 //! and causes the entire transaction to rollback (`tx.rollback()`).
 
 use std::collections::HashMap;
-use chrono::{Duration, Local};
+use chrono::Duration;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 
@@ -812,7 +812,7 @@ fn json_val_to_str(v: &Value) -> String {
 
 /// Parse date formulas such as `now:YYYY-MM-DD`, `now+30d:YYYY-MM-DD`, `now()`
 fn format_date_expression(expr: &str) -> String {
-    let now = Local::now();
+    let now = crate::clock::business_now();
     let mut target_date = now;
 
     if expr.contains('+')
@@ -1220,7 +1220,7 @@ mod rfc3339_tests {
 
 /// Parse and expand a sequence pattern (e.g. `INV/{YYYY}/{MM}/{0000ID}`) into prefix, width, and suffix.
 pub fn parse_sequence_pattern(pattern: &str) -> (String, usize, String) {
-    let now = Local::now();
+    let now = crate::clock::business_now();
     let yyyy = now.format("%Y").to_string();
     let yy = now.format("%y").to_string();
     let mm = now.format("%m").to_string();
@@ -2375,6 +2375,7 @@ fn execute_action<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Local;
 
     #[test]
     fn trigger_event_names_are_normalized() {

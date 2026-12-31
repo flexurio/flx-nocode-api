@@ -7,11 +7,12 @@
 //! Guarantees:
 //! - **Exactly one run per cron slot across replicas.** Each schedule owns two
 //!   rows in `flx_sequences` (one per schedule, the table never grows):
-//!   `sched:slot:<name>` (last executed slot, claimed with an atomic
-//!   compare-and-set) and `sched:lease:<name>` (run lease, so cron and manual
-//!   runs of the same schedule never overlap on any replica).
+//!   `sched:slot:<name>` (last finished slot) and `sched:lease:<name>` (run
+//!   lease, so cron and manual runs of the same schedule never overlap on any
+//!   replica).
 //! - **Missed slots are caught up** within `catch_up_secs` (restart, deploy,
-//!   long previous run) — once, never twice.
+//!   long previous run). A run that was cut short is repeated; the rows it had
+//!   finished carry a marker and are left alone.
 //! - **Same write rules as `PUT`:** `update` actions run through
 //!   [`check_transition_guards`] (`state_machine` with role `"system"`,
 //!   `locked_when`), skip soft-deleted rows, stamp `updated_at` /
@@ -21,7 +22,8 @@
 //!   target state) is skipped, including its later actions (no duplicate
 //!   webhook / insert when two runs see the same row).
 //! - **Audited:** every changed row, every failed row and every run is written
-//!   to the audit trail (`SCHEDULE` / `SCHEDULE_FAILED`).
+//!   to the audit trail (`SCHEDULE` / `SCHEDULE_FAILED`); runs are listed in
+//!   `flx_schedule_runs`.
 //! - Hot-reloads with [`crate::registry`]; manual test run via
 //!   `POST /admin/schedules/<name>/run`.
 
@@ -50,7 +52,7 @@ use crate::storage::traits::TxStore;
 /// Role used for `state_machine` checks and as actor of cron runs.
 pub const SYSTEM_ROLE: &str = "system";
 
-const DEFAULT_LEASE_TTL_SECS: u64 = 900;
+const DEFAULT_LEASE_TTL_SECS: u64 = 120;
 const DEFAULT_CATCH_UP_SECS: u64 = 3600;
 const MAX_CATCH_UP_SECS: u64 = 7 * 86_400;
 const DEFAULT_MAX_ROWS: usize = 10_000;
@@ -60,6 +62,8 @@ const DEFAULT_MAX_ROWS: usize = 10_000;
 static LOCAL_LAST_SLOT: Lazy<DashMap<String, i64>> = Lazy::new(DashMap::new);
 /// Schedules with a cron task currently in flight in this process.
 static LOCAL_RUNNING: Lazy<DashMap<String, ()>> = Lazy::new(DashMap::new);
+/// Slot that could not be run, attempts so far and when to try again (unix seconds).
+static RETRY: Lazy<DashMap<String, (i64, u32, i64)>> = Lazy::new(DashMap::new);
 /// `(name, slot)` already warned as "lease busy" (avoid log spam every tick).
 static BUSY_WARNED: Lazy<DashMap<String, i64>> = Lazy::new(DashMap::new);
 
@@ -580,30 +584,131 @@ fn slot_scope(name: &str) -> String {
     format!("sched:slot:{}", name)
 }
 
-/// A held run lease; release it with [`Lease::release`].
-struct Lease {
-    scope: String,
-    expiry: i64,
-}
-
-impl Lease {
-    async fn release(self, state: &AppState) {
-        if let Err(e) = sequences::compare_and_set_eq(state.store.as_ref(), &self.scope, 0, self.expiry).await {
-            log_output("WARN", "SCHEDULER", &self.scope, format!("lease release failed (expires on its own): {}", e), true);
-        }
-    }
-}
-
 /// Take the run lease of `schedule` (`Ok(None)` = another run holds it).
-async fn acquire_lease(state: &AppState, schedule: &ScheduleDef) -> Result<Option<Lease>, String> {
-    let now = Utc::now().timestamp();
-    let expiry = now + lease_ttl(schedule) as i64;
+async fn acquire_lease(state: &AppState, schedule: &ScheduleDef) -> Result<Option<sequences::Lease>, String> {
     let scope = lease_scope(&schedule.name);
-    match sequences::compare_and_set_below(state.store.as_ref(), &scope, expiry, now).await {
-        Ok(true) => Ok(Some(Lease { scope, expiry })),
-        Ok(false) => Ok(None),
-        Err(e) => Err(format!("lease '{}' failed: {}", scope, e)),
+    sequences::Lease::acquire(&state.store, &scope, lease_ttl(schedule)).await.map_err(|e| format!("lease '{}' failed: {}", scope, e))
+}
+
+// ── History (flx_schedule_runs) ──────────────────────────────────────────────
+
+pub const RUNS_TABLE: &str = "flx_schedule_runs";
+
+pub fn runs_table_schema() -> TableSchema {
+    use crate::model::{Column, Index, PrimaryKey};
+    let col = |name: &str, type_data: &str, nullable: bool| Column { name: name.into(), type_data: type_data.into(), nullable, ..Default::default() };
+    TableSchema {
+        table: RUNS_TABLE.into(),
+        primary_key: PrimaryKey { columns: vec!["id".into()] },
+        columns: vec![
+            col("id", "varchar(64)", false),
+            col("schedule", "varchar(190)", false),
+            col("started_by", "varchar(10)", false),
+            col("slot", "bigint", true),
+            col("status", "varchar(12)", false),
+            col("started_at", "varchar(40)", false),
+            col("finished_at", "varchar(40)", true),
+            col("host", "varchar(120)", true),
+            col("actor_id", "varchar(120)", true),
+            col("matched", "int", true),
+            col("succeeded", "int", true),
+            col("skipped", "int", true),
+            col("failed", "int", true),
+            col("error", "text", true),
+        ],
+        indexes: vec![
+            Index { name: "idx_schedule_runs_name".into(), columns: vec!["schedule".into(), "started_at".into()], unique: false },
+            Index { name: "idx_schedule_runs_started".into(), columns: vec!["started_at".into()], unique: false },
+        ],
+        auto_generate: true,
+        ..Default::default()
     }
+}
+
+fn stamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Finished runs of this process per schedule and result, for `/metrics`.
+static FINISHED: Lazy<DashMap<(String, &'static str), u64>> = Lazy::new(DashMap::new);
+
+pub fn render_metrics(out: &mut String) {
+    use std::fmt::Write;
+    let mut rows: Vec<_> = FINISHED.iter().map(|r| (r.key().clone(), *r.value())).collect();
+    rows.sort();
+    let _ = writeln!(out, "# HELP flx_schedule_runs Runs of a schedule by result, on this replica\n# TYPE flx_schedule_runs counter");
+    for ((name, status), count) in rows {
+        let _ = writeln!(out, "flx_schedule_runs{{schedule=\"{}\",status=\"{}\"}} {}", name.replace(['"', '\\'], ""), status, count);
+    }
+    out.push('\n');
+}
+
+/// [`run_schedule`] with its row in [`RUNS_TABLE`]. The caller holds the lease, so a row of the
+/// same schedule that still says `running` belongs to a process that died.
+async fn recorded_run(
+    state: &AppState,
+    schedule: &ScheduleDef,
+    trigger: &str,
+    slot: Option<i64>,
+    actor_id: &str,
+    ip: Option<&str>,
+) -> Result<ScheduleRunReport, String> {
+    use crate::storage::ast::{Filter, Val};
+    let warn = |e: anyhow::Error| log_output("WARN", "SCHEDULER", &schedule.name, format!("history: {}", e), true);
+    let is = |col: &str, v: &str| Filter::Eq(col.into(), Val::Str(v.into()));
+    let dead = Filter::And(vec![is("schedule", &schedule.name), is("status", "running")]);
+    if let Err(e) = state.store.update(RUNS_TABLE, Some(dead), json!({ "status": "interrupted" })).await {
+        warn(e);
+    }
+    let id = crate::auth::new_jti();
+    let started = json!({
+        "id": id, "schedule": schedule.name, "started_by": trigger, "slot": slot, "status": "running",
+        "started_at": stamp(Utc::now()), "host": std::env::var("HOSTNAME").ok(), "actor_id": actor_id,
+    });
+    if let Err(e) = state.store.insert(RUNS_TABLE, started).await {
+        warn(e);
+    }
+    let result = run_schedule(state, schedule, trigger, slot, actor_id, ip).await;
+    let (status, mut end) = match &result {
+        Ok(r) => (
+            if r.failed_rows == 0 { "ok" } else { "failed" },
+            json!({
+                "matched": r.matched_rows, "succeeded": r.succeeded_rows, "skipped": r.skipped_rows, "failed": r.failed_rows,
+                "error": (!r.errors.is_empty()).then(|| r.errors.iter().take(20).cloned().collect::<Vec<_>>().join("\n")),
+            }),
+        ),
+        Err(e) => ("failed", json!({ "error": e })),
+    };
+    end["status"] = status.into();
+    end["finished_at"] = stamp(Utc::now()).into();
+    if let Err(e) = state.store.update(RUNS_TABLE, Some(is("id", &id)), end).await {
+        warn(e);
+    }
+    *FINISHED.entry((schedule.name.clone(), status)).or_default() += 1;
+    let before = Utc::now() - chrono::Duration::days(env_u64("SCHEDULER_RUNS_KEEP_DAYS", 90) as i64);
+    if let Err(e) = state.store.delete(RUNS_TABLE, Some(Filter::Lt("started_at".into(), Val::Str(stamp(before))))).await {
+        warn(e);
+    }
+    result
+}
+
+/// The latest runs, newest first. `name` = `None`: of every schedule.
+pub async fn runs(state: &AppState, name: Option<&str>, limit: u32) -> Result<Vec<Value>, String> {
+    use crate::storage::ast::{Filter, Query, Val};
+    let mut q = Query::from(RUNS_TABLE).order_by("started_at", false).limit(limit.clamp(1, 500));
+    if let Some(name) = name {
+        q = q.r#where(Filter::Eq("schedule".into(), Val::Str(name.into())));
+    }
+    state.store.query(&q).await.map_err(|e| format!("Error executing database query: {}", e))
+}
+
+/// Marker of one selected row in one cron slot, written with its changes: when a run is repeated
+/// after a crash, the rows it had finished are left alone. `seen` counts equal rows.
+fn row_marker(schedule: &str, slot: i64, row: &Map<String, Value>, seen: &mut std::collections::HashMap<String, u32>) -> String {
+    let row = row.get("id").filter(|v| !v.is_null()).map_or_else(|| Value::Object(row.clone()).to_string(), json_val_to_str);
+    let nth = seen.entry(row.clone()).or_default();
+    *nth += 1;
+    format!("sched:{}", crate::nocode::idempotency::sha256_hex(&[schedule, &slot.to_string(), &row, &nth.to_string()]))
 }
 
 // ── Execution engine ─────────────────────────────────────────────────────────
@@ -792,9 +897,11 @@ pub async fn run_schedule(
     };
     let mut touched_routes: HashSet<String> = HashSet::new();
 
+    let mut seen = std::collections::HashMap::new();
     for (idx, row) in rows.iter().enumerate() {
+        let once = slot.map(|slot| row_marker(&schedule.name, slot, row, &mut seen));
         let row_label = row.get("id").map(json_val_to_str).unwrap_or_else(|| format!("#{}", idx));
-        match execute_row_actions(&ctx, row).await {
+        match execute_row_actions(&ctx, row, once.as_deref()).await {
             Ok(RowResult::Skipped) => report.skipped_rows += 1,
             Ok(RowResult::Done(outcome)) => {
                 report.succeeded_rows += 1;
@@ -874,13 +981,13 @@ pub async fn run_now(
         Ok(None) => return Err(RunError::Busy),
         Err(e) => return Err(RunError::Failed(e)),
     };
-    let res = run_schedule(state, schedule, "manual", None, actor_id, ip).await;
-    lease.release(state).await;
+    let res = recorded_run(state, schedule, "manual", None, actor_id, ip).await;
+    lease.release().await;
     res.map_err(RunError::Failed)
 }
 
 /// Run all actions for one selected row inside one transaction.
-async fn execute_row_actions(ctx: &RunCtx<'_>, row: &Map<String, Value>) -> Result<RowResult, String> {
+async fn execute_row_actions(ctx: &RunCtx<'_>, row: &Map<String, Value>, once: Option<&str>) -> Result<RowResult, String> {
     let mut tx = ctx
         .state
         .store
@@ -894,6 +1001,21 @@ async fn execute_row_actions(ctx: &RunCtx<'_>, row: &Map<String, Value>) -> Resu
         last_new_record: row.clone(),
         ..Default::default()
     };
+
+    if let Some(marker) = once {
+        let expires = Utc::now().timestamp() + catch_up_window(ctx.schedule) as i64 + 86_400;
+        match crate::nocode::idempotency::claim(tx.as_mut(), ctx.state.db_type.as_str(), marker, "schedule", expires).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = tx.rollback().await;
+                return Ok(RowResult::Skipped);
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(format!("failed to mark the row: {}", e));
+            }
+        }
+    }
 
     for action in &ctx.schedule.actions {
         match execute_single_action(ctx, tx.as_mut(), action, row, &mut outcome).await {
@@ -1498,20 +1620,34 @@ async fn fire_cron(state: &AppState, schedule: &ScheduleDef, slot: i64) {
         }
     };
 
-    match sequences::compare_and_set_below(state.store.as_ref(), &slot_scope(&schedule.name), slot, slot).await {
-        Ok(true) => {
+    let scope = slot_scope(&schedule.name);
+    match sequences::value(state.store.as_ref(), &scope).await {
+        // Another replica (or this one, before a restart) did it.
+        Ok(Some(done)) if done >= slot => {
             LOCAL_LAST_SLOT.insert(schedule.name.clone(), slot);
-            if let Err(e) = run_schedule(state, schedule, "cron", Some(slot), SYSTEM_ROLE, None).await {
-                log_output("ERROR", "SCHEDULER", &schedule.name, e, true);
+        }
+        Ok(_) => match recorded_run(state, schedule, "cron", Some(slot), SYSTEM_ROLE, None).await {
+            // The slot counts as done after the run, not before: one that is cut short is repeated.
+            Ok(_) => {
+                RETRY.remove(&schedule.name);
+                match sequences::compare_and_set_below(state.store.as_ref(), &scope, slot, slot).await {
+                    Ok(_) => {
+                        LOCAL_LAST_SLOT.insert(schedule.name.clone(), slot);
+                    }
+                    Err(e) => log_output("WARN", "SCHEDULER", &schedule.name, format!("slot not marked as done: {}", e), true),
+                }
             }
-        }
-        Ok(false) => {
-            // Already executed by another replica (or by us before a restart).
-            LOCAL_LAST_SLOT.insert(schedule.name.clone(), slot);
-        }
-        Err(e) => log_output("WARN", "SCHEDULER", &schedule.name, format!("slot claim failed: {}", e), true),
+            // Nothing was selected, e.g. because the database was away.
+            Err(e) => {
+                let attempts = RETRY.get(&schedule.name).filter(|r| r.0 == slot).map_or(0, |r| r.1) + 1;
+                let pause = (30_i64 << attempts.min(5)).min(900);
+                RETRY.insert(schedule.name.clone(), (slot, attempts, Utc::now().timestamp() + pause));
+                log_output("ERROR", "SCHEDULER", &schedule.name, format!("{}; trying again in {}s", e, pause), true);
+            }
+        },
+        Err(e) => log_output("WARN", "SCHEDULER", &schedule.name, format!("slot not read: {}", e), true),
     }
-    lease.release(state).await;
+    lease.release().await;
 }
 
 /// Start the background cron worker.
@@ -1548,6 +1684,9 @@ pub fn start_worker(state: Arc<AppState>) {
                     let Some(due) = cron.latest_due(now, &tz, catch_up_window(sched)) else { continue };
                     let slot = slot_id(due);
                     if LOCAL_LAST_SLOT.get(&sched.name).is_some_and(|v| *v >= slot) {
+                        continue;
+                    }
+                    if RETRY.get(&sched.name).is_some_and(|r| r.0 == slot && r.2 > now.timestamp()) {
                         continue;
                     }
                     if LOCAL_RUNNING.insert(sched.name.clone(), ()).is_some() {

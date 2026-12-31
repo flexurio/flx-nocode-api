@@ -245,9 +245,11 @@ pub async fn uniform_errors(
     let json_rpc = crate::mcp::MCP_CONFIG.is_mcp_path(req.path());
     #[cfg(not(feature = "mcp"))]
     let json_rpc = false;
+    let req_path = req.path().to_string();
     let res = next.call(req).await?;
     let status = res.status();
-    if status.as_u16() < 400 || json_rpc {
+    // The probes say why they refuse.
+    if status.as_u16() < 400 || json_rpc || matches!(req_path.as_str(), "/readyz" | "/healthz") {
         return Ok(res);
     }
     let (request, res) = res.into_parts();

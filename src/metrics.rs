@@ -329,11 +329,13 @@ impl AppMetrics {
         gauge("flx_write_queue_pending", "Write entries delivered but not yet acknowledged (XPENDING)", self.write_queue_pending.load(Ordering::Relaxed) as f64);
         gauge("flx_email_queue_len", "E-mails that are waiting or being sent", self.email_queue_len.load(Ordering::Relaxed) as f64);
         gauge("flx_email_queue_pending", "Email entries delivered but not yet acknowledged", self.email_queue_pending.load(Ordering::Relaxed) as f64);
+        gauge("flx_audit_file_lost", "Audit lines that did not reach LOC_AUDIT (they are in the log)", crate::audit::lost_lines() as f64);
         gauge("flx_write_queue_dead", "Write jobs that were given up (GET /admin/queues/write/dead)", self.write_queue_dead.load(Ordering::Relaxed) as f64);
         gauge("flx_email_queue_dead", "E-mails that were given up (GET /admin/queues/email/dead)", self.email_queue_dead.load(Ordering::Relaxed) as f64);
         gauge("flx_outbox_pending", "Webhook events waiting for delivery", self.outbox_pending.load(Ordering::Relaxed) as f64);
 
         crate::workers::render(&mut out);
+        crate::nocode::scheduler::render_metrics(&mut out);
         self.http_duration.render(&mut out);
         self.db_duration.render(&mut out);
         out

@@ -1109,6 +1109,22 @@ pub struct UpdateRequest<'a> {
     /// Nesting level of route actions fired by triggers (0 = the HTTP request itself).
     pub depth: usize,
     pub scope: crate::nocode::row_scope::WriteScope,
+    /// `validate_data: "API:…"` was asked before the transaction.
+    pub api_checked: bool,
+}
+
+/// `body` with the key from the path, for `{request.*}`.
+fn formula_body<'a>(table_schema: &TableSchema, id_raw: &str, body: &'a Value) -> std::borrow::Cow<'a, Value> {
+    let keys = &table_schema.primary_key.columns;
+    if body.as_object().is_none_or(|m| m.contains_key("id") && keys.iter().all(|c| m.contains_key(c))) {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut m = body.as_object().cloned().unwrap_or_default();
+    for (col, val) in keys.iter().zip(parse_pk_values(id_raw, keys.len())) {
+        m.entry(col.clone()).or_insert(Value::String(val));
+    }
+    m.entry("id".to_string()).or_insert_with(|| Value::String(id_raw.to_string()));
+    std::borrow::Cow::Owned(Value::Object(m))
 }
 
 /// Result of an update.
@@ -1126,8 +1142,13 @@ pub struct UpdateOutcome {
 pub async fn perform_update(
     state: &AppState,
     table_schema: &TableSchema,
-    req: UpdateRequest<'_>,
+    mut req: UpdateRequest<'_>,
 ) -> Result<UpdateOutcome, String> {
+    if table_schema.put.validate_data.starts_with("API:") {
+        let body = formula_body(table_schema, req.id_raw, req.body);
+        crate::nocode::validate::validate_api_formula(&table_schema.put.validate_data, &body, req.auth_token, req.claims).await?;
+        req.api_checked = true;
+    }
     super::retry_tx(async || {
         let mut tx = state.store.begin_tx().await.map_err(|e| format!("Error starting transaction: {}", e))?;
         match update_in_tx(state, &mut *tx, table_schema, req.clone()).await {
@@ -1174,6 +1195,7 @@ pub async fn update_in_tx(
         audit_ctx,
         depth,
         scope,
+        api_checked,
     } = req;
     crate::nocode::pk_utils::check_key_types(table_schema, id_raw)?;
 
@@ -1381,32 +1403,10 @@ pub async fn update_in_tx(
         }
     }
 
-    // Ensure path PK columns (and `id`) are available to `{request.*}` placeholders
-    // even when the PUT/PATCH JSON body omits them.
-    let formula_body: std::borrow::Cow<'_, Value> = {
-        let pk_vals = parse_pk_values(id_raw, table_schema.primary_key.columns.len());
-        let needs_pk = body.as_object().is_some_and(|m| {
-            !m.contains_key("id")
-                || table_schema
-                    .primary_key
-                    .columns
-                    .iter()
-                    .any(|c| !m.contains_key(c))
-        });
-        if needs_pk {
-            let mut m = body.as_object().cloned().unwrap_or_default();
-            for (col, val) in table_schema.primary_key.columns.iter().zip(pk_vals.iter()) {
-                m.entry(col.clone()).or_insert_with(|| Value::String(val.clone()));
-            }
-            m.entry("id".to_string()).or_insert_with(|| Value::String(id_raw.to_string()));
-            std::borrow::Cow::Owned(Value::Object(m))
-        } else {
-            std::borrow::Cow::Borrowed(body)
-        }
-    };
+    let formula_body = formula_body(table_schema, id_raw, body);
 
     // Validate Data Formula (API based)
-    if table_schema.put.validate_data.starts_with("API:") {
+    if !api_checked && table_schema.put.validate_data.starts_with("API:") {
          crate::nocode::validate::validate_api_formula(&table_schema.put.validate_data, formula_body.as_ref(), auth_token, claims).await?;
     }
 

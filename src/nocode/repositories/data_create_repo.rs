@@ -357,6 +357,9 @@ pub struct PreparedInsert {
     /// `(column, number)` the client gave for a generated column (import).
     pub given: Vec<(String, String)>,
     pub details: Vec<PreparedDetailBatch>,
+    /// `validate_data: "API:…"` was asked before the transaction, which would hold a connection
+    /// and its locks while the other server thinks.
+    pub api_checked: bool,
 }
 
 impl PreparedInsert {
@@ -446,7 +449,7 @@ pub async fn generate_brace_id(
     body: &Value,
     auth_token: Option<&str>,
 ) -> Result<String, String> {
-    let id = pattern.resolve(body, chrono::Utc::now())?;
+    let id = pattern.resolve(body, crate::clock::business_now())?;
     let number = if !id_col.function_endpoint.trim().is_empty() {
         let path = match id_col.function_endpoint_path.trim() {
             "" => "data",
@@ -482,7 +485,7 @@ pub async fn generate_custom_id(
     if let Some(pattern) = IdPattern::parse(&col.function)? {
         return generate_brace_id(state, tx, &table_schema.table, col, &pattern, body, auth_token).await;
     }
-    let slash = SlashId::resolve(&col.function, body, chrono::Utc::now());
+    let slash = SlashId::resolve(&col.function, body, crate::clock::business_now());
     let table = table_schema.table.as_str();
     let next_num: i64 = if !col.function_endpoint.trim().is_empty() {
         // Get the running number from the configured endpoint (no fallback).
@@ -512,7 +515,7 @@ struct SlashId {
 }
 
 impl SlashId {
-    fn resolve(function: &str, body: &Value, now: chrono::DateTime<chrono::Utc>) -> Self {
+    fn resolve(function: &str, body: &Value, now: chrono::DateTime<chrono::FixedOffset>) -> Self {
         let tokens: Vec<&str> = function.split('/').collect();
 
         // Build parts without leading slash; join with '/'
@@ -588,7 +591,7 @@ async fn count_given_number(
     if !col.function_endpoint.trim().is_empty() {
         return Ok(());
     }
-    let now = chrono::Utc::now();
+    let now = crate::clock::business_now();
     let (id, scope) = match IdPattern::parse(&col.function)? {
         // A row without a field of the pattern belongs to none of its counters.
         Some(pattern) => match pattern.resolve(body, now) {
@@ -611,10 +614,21 @@ pub async fn perform_insert(
     state: &AppState,
     table_schema: &TableSchema,
     body: &Value,
-    prepared: PreparedInsert,
+    mut prepared: PreparedInsert,
     req: &InsertRequest<'_>,
     once: Option<&crate::nocode::idempotency::IdemKey>,
 ) -> Result<InsertOutcome, String> {
+    if table_schema.post.validate_data.starts_with("API:") {
+        // A repetition gets its first answer, whatever the other server says today.
+        let repeated = match once {
+            Some(key) => key.is_used(state).await?,
+            None => false,
+        };
+        if !repeated {
+            crate::nocode::validate::validate_api_formula(&table_schema.post.validate_data, body, req.auth_token, req.claims).await?;
+            prepared.api_checked = true;
+        }
+    }
     let mut tx = state
         .store
         .begin_tx()
@@ -672,7 +686,7 @@ pub async fn insert_in_tx(
     prepared: PreparedInsert,
     req: &InsertRequest<'_>,
 ) -> Result<InsertOutcome, String> {
-    let PreparedInsert { mut insert_fields, mut doc_map, fk_checks, generated, given, details } = prepared;
+    let PreparedInsert { mut insert_fields, mut doc_map, fk_checks, generated, given, details, api_checked } = prepared;
     let InsertRequest { route, auth_token, claims, audit_ctx, depth, scope } = req;
     let (route, auth_token, claims) = (*route, *auth_token, *claims);
 
@@ -713,7 +727,7 @@ pub async fn insert_in_tx(
     let ds = SqlStore::new(state.db.clone(), state.db_type.as_str().to_string());
 
     // VALIDATE_DATA (API based)
-    if table_schema.post.validate_data.starts_with("API:") {
+    if !api_checked && table_schema.post.validate_data.starts_with("API:") {
         crate::nocode::validate::validate_api_formula(&table_schema.post.validate_data, body, auth_token, claims).await?;
     }
 

@@ -349,7 +349,7 @@ async fn save(state: &AppState, after: Documents, note: Option<String>, base: Op
         let _ = crate::registry::reload(state).await;
         return Err(failed("Error recording the change; it was undone", e));
     }
-    crate::nocode::events::announce_config(state);
+    crate::registry::announce(state).await;
     Ok(json!({ "change": last_change(state).await?, "documents": documents, "warnings": warnings, "reload": report }))
 }
 
